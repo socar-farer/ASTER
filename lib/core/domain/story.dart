@@ -1,0 +1,612 @@
+import 'dart:convert';
+
+import 'common.dart';
+import 'story_state.dart' show normalizePath, validatePath;
+
+/// One field rendered by the in-chat status bar.
+///
+/// The bar is a view over [StoryState]: [path] is the canonical dotted path the
+/// model patches and the user edits, so the bar never drifts from the truth the
+/// narrator sees. [label] is purely the reader-facing name.
+class StatusBarItem {
+  const StatusBarItem({required this.label, required this.path});
+
+  final String label;
+  final String path;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'label': label,
+        'path': path,
+      };
+
+  static StatusBarItem? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final String label = ((raw['label'] ?? '') as Object).toString().trim();
+    final String path = normalizePath(((raw['path'] ?? '') as Object).toString().trim());
+    if (path.isEmpty || validatePath(path) != null) return null;
+    return StatusBarItem(label: label.isEmpty ? path : label, path: path);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is StatusBarItem && other.label == label && other.path == path;
+
+  @override
+  int get hashCode => Object.hash(label, path);
+}
+
+/// Built-in fields used until the reader customises the bar.
+///
+/// They match the demo world's bootstrap state (`scene.location/time/weather`),
+/// so a fresh install shows a useful bar immediately.
+const List<StatusBarItem> kDefaultStatusBarItems = <StatusBarItem>[
+  StatusBarItem(label: '地点', path: 'scene.location'),
+  StatusBarItem(label: '时间', path: 'scene.time'),
+  StatusBarItem(label: '天气', path: 'scene.weather'),
+];
+
+/// Per-story generation defaults. Stored as one JSON column so adding a knob
+/// never needs a migration.
+class StorySettings {
+  const StorySettings({
+    this.maxContextTokens = 6000,
+    this.reservedOutputTokens = 900,
+    this.temperature = 0.9,
+    this.topP = 0.95,
+    this.maxOutputTokens = 900,
+    this.suggestionsEnabled = true,
+    this.suggestionCount = 3,
+    this.autoContinue = false,
+    this.narratorVoice = NarratorVoice.secondPerson,
+    this.memoryRecallLimit = 12,
+    this.summarizeEveryTurns = 12,
+    this.allowModelStateWrites = true,
+    this.autoImagePrompt = false,
+    this.streamingEnabled = true,
+    this.styleProfileId,
+    this.narratorCharacterId,
+    this.stateWriteMode = StateWriteMode.autoCommit,
+    this.regexEnabled = true,
+    this.lorebookScanDepth = 4,
+    this.providerId,
+    this.modelId,
+    this.chatBackgroundPath,
+    this.chatBackgroundOpacity = 0.18,
+    this.frequencyPenalty = 0,
+    this.presencePenalty = 0,
+    this.minP = 0,
+    this.stopSequences = const <String>[],
+    this.utilityProviderId,
+    this.utilityModelId,
+    this.useUtilityModel = false,
+    this.greetings = const <String>[],
+    this.scrollAvg = true,
+    this.narrationFontScale = 1.0,
+    this.narrationLineHeight = 1.9,
+    this.narrationParagraphSpacing = 1.0,
+    this.readingTheme = 0,
+    this.pacing = 5,
+    this.groupMaxSpeakers = 3,
+    this.statusBarEnabled = true,
+    this.statusBarItems = const <StatusBarItem>[],
+    this.statusBarItemsCustomized = false,
+  });
+
+  final int maxContextTokens;
+
+  /// Headroom kept for the reply so the prompt never squeezes the output.
+  final int reservedOutputTokens;
+
+  final double temperature;
+  final double topP;
+  final int maxOutputTokens;
+
+  /// Whether to precompute tappable "what could I say" options.
+  final bool suggestionsEnabled;
+  final int suggestionCount;
+
+  final bool autoContinue;
+
+  /// Narrator addressing: second person ("you") or third person.
+  final NarratorVoice narratorVoice;
+
+  final int memoryRecallLimit;
+  final int summarizeEveryTurns;
+
+  /// When false, model state patches are recorded but never applied.
+  final bool allowModelStateWrites;
+
+  final bool autoImagePrompt;
+  final bool streamingEnabled;
+  final String? styleProfileId;
+  final String? narratorCharacterId;
+  final StateWriteMode stateWriteMode;
+  final bool regexEnabled;
+
+  /// How many recent messages the keyword lorebook scanner inspects.
+  final int lorebookScanDepth;
+
+  /// Last used provider/model so a story reopens where it left off.
+  final String? providerId;
+  final String? modelId;
+
+  /// Art used behind the transcript: an asset key, an absolute file path, or
+  /// null for the plain surface colour.
+  final String? chatBackgroundPath;
+
+  /// 0..1 strength of the background image; low keeps text readable.
+  final double chatBackgroundOpacity;
+
+  /// Advanced sampling knobs. Anything the provider does not support is simply
+  /// omitted from the request body rather than sent as a default.
+  final double frequencyPenalty;
+  final double presencePenalty;
+  final double minP;
+  final List<String> stopSequences;
+
+  /// Utility (secondary) model used for state extraction, summaries and style
+  /// extraction. When [useUtilityModel] is false everything goes to the main
+  /// model, which is the zero-configuration path.
+  final String? utilityProviderId;
+  final String? utilityModelId;
+  final bool useUtilityModel;
+
+  /// Alternate greetings. The first usable one seeds a new story's first
+  /// message; the play screen lets the reader swipe between them.
+  final List<String> greetings;
+
+  /// Reading presentation: scroll-AVG (narration + speech cards) versus the
+  /// classic chat bubbles. Purely visual, so it can be flipped at any time.
+  final bool scrollAvg;
+  final double narrationFontScale;
+  final double narrationLineHeight;
+  final double narrationParagraphSpacing;
+  final int readingTheme;
+
+  /// How fast the narrator pushes the plot, 1 (slow burn) .. 10 (fast forward).
+  /// With an outline this controls how quickly nodes complete; without one it
+  /// still steers overall scene pacing. 5 is the neutral default and adds no
+  /// prompt text at all.
+  final int pacing;
+
+  /// How many characters speak in one group-chat beat (1..4).
+  final int groupMaxSpeakers;
+
+  /// Maximum number of speakers one group-chat beat may contain.
+  static const int maxGroupSpeakersCap = 4;
+
+  /// Whether the in-chat status bar is shown. Optional per story.
+  final bool statusBarEnabled;
+
+  /// Reader-defined fields for the status bar. Meaningful only once
+  /// [statusBarItemsCustomized] is true, so an explicitly empty list is
+  /// distinguishable from "never edited, use defaults".
+  final List<StatusBarItem> statusBarItems;
+  final bool statusBarItemsCustomized;
+
+  /// Fields actually shown in the bar.
+  List<StatusBarItem> get effectiveStatusBarItems =>
+      statusBarItemsCustomized ? statusBarItems : kDefaultStatusBarItems;
+
+  static const int maxStatusBarItems = 12;
+
+  static const StorySettings defaults = StorySettings();
+
+  StorySettings copyWith({
+    int? maxContextTokens,
+    int? reservedOutputTokens,
+    double? temperature,
+    double? topP,
+    int? maxOutputTokens,
+    bool? suggestionsEnabled,
+    int? suggestionCount,
+    bool? autoContinue,
+    NarratorVoice? narratorVoice,
+    int? memoryRecallLimit,
+    int? summarizeEveryTurns,
+    bool? allowModelStateWrites,
+    bool? autoImagePrompt,
+    bool? streamingEnabled,
+    String? styleProfileId,
+    String? narratorCharacterId,
+    bool clearNarratorCharacter = false,
+    StateWriteMode? stateWriteMode,
+    bool? regexEnabled,
+    int? lorebookScanDepth,
+    String? providerId,
+    bool clearProviderId = false,
+    String? modelId,
+    bool clearModelId = false,
+    String? chatBackgroundPath,
+    bool clearChatBackground = false,
+    double? chatBackgroundOpacity,
+    double? frequencyPenalty,
+    double? presencePenalty,
+    double? minP,
+    List<String>? stopSequences,
+    String? utilityProviderId,
+    String? utilityModelId,
+    bool clearUtilityProvider = false,
+    bool clearUtilityModelId = false,
+    bool? useUtilityModel,
+    List<String>? greetings,
+    bool? scrollAvg,
+    double? narrationFontScale,
+    double? narrationLineHeight,
+    double? narrationParagraphSpacing,
+    int? readingTheme,
+    int? pacing,
+    int? groupMaxSpeakers,
+    bool? statusBarEnabled,
+    List<StatusBarItem>? statusBarItems,
+    bool? statusBarItemsCustomized,
+  }) {
+    return StorySettings(
+      maxContextTokens: maxContextTokens ?? this.maxContextTokens,
+      reservedOutputTokens: reservedOutputTokens ?? this.reservedOutputTokens,
+      temperature: temperature ?? this.temperature,
+      topP: topP ?? this.topP,
+      maxOutputTokens: maxOutputTokens ?? this.maxOutputTokens,
+      suggestionsEnabled: suggestionsEnabled ?? this.suggestionsEnabled,
+      suggestionCount: suggestionCount ?? this.suggestionCount,
+      autoContinue: autoContinue ?? this.autoContinue,
+      narratorVoice: narratorVoice ?? this.narratorVoice,
+      memoryRecallLimit: memoryRecallLimit ?? this.memoryRecallLimit,
+      summarizeEveryTurns: summarizeEveryTurns ?? this.summarizeEveryTurns,
+      allowModelStateWrites: allowModelStateWrites ?? this.allowModelStateWrites,
+      autoImagePrompt: autoImagePrompt ?? this.autoImagePrompt,
+      streamingEnabled: streamingEnabled ?? this.streamingEnabled,
+      styleProfileId: styleProfileId ?? this.styleProfileId,
+      narratorCharacterId: clearNarratorCharacter
+          ? null
+          : (narratorCharacterId ?? this.narratorCharacterId),
+      stateWriteMode: stateWriteMode ?? this.stateWriteMode,
+      regexEnabled: regexEnabled ?? this.regexEnabled,
+      lorebookScanDepth: lorebookScanDepth ?? this.lorebookScanDepth,
+      providerId: clearProviderId ? null : (providerId ?? this.providerId),
+      modelId: clearModelId ? null : (modelId ?? this.modelId),
+      chatBackgroundPath: clearChatBackground ? null : (chatBackgroundPath ?? this.chatBackgroundPath),
+      chatBackgroundOpacity: chatBackgroundOpacity ?? this.chatBackgroundOpacity,
+      frequencyPenalty: frequencyPenalty ?? this.frequencyPenalty,
+      presencePenalty: presencePenalty ?? this.presencePenalty,
+      minP: minP ?? this.minP,
+      stopSequences: stopSequences ?? this.stopSequences,
+      utilityProviderId: clearUtilityProvider ? null : (utilityProviderId ?? this.utilityProviderId),
+      utilityModelId: clearUtilityProvider || clearUtilityModelId
+          ? null
+          : (utilityModelId ?? this.utilityModelId),
+      useUtilityModel: useUtilityModel ?? this.useUtilityModel,
+      greetings: greetings ?? this.greetings,
+      scrollAvg: scrollAvg ?? this.scrollAvg,
+      narrationFontScale: narrationFontScale ?? this.narrationFontScale,
+      narrationLineHeight: narrationLineHeight ?? this.narrationLineHeight,
+      narrationParagraphSpacing: narrationParagraphSpacing ?? this.narrationParagraphSpacing,
+      readingTheme: readingTheme ?? this.readingTheme,
+      pacing: pacing ?? this.pacing,
+      groupMaxSpeakers: (groupMaxSpeakers ?? this.groupMaxSpeakers).clamp(1, maxGroupSpeakersCap),
+      statusBarEnabled: statusBarEnabled ?? this.statusBarEnabled,
+      statusBarItems: statusBarItems ?? this.statusBarItems,
+      statusBarItemsCustomized: statusBarItemsCustomized ?? this.statusBarItemsCustomized,
+    );
+  }
+
+  Json toJson() => <String, Object?>{
+        'maxContextTokens': maxContextTokens,
+        'reservedOutputTokens': reservedOutputTokens,
+        'temperature': temperature,
+        'topP': topP,
+        'maxOutputTokens': maxOutputTokens,
+        'suggestionsEnabled': suggestionsEnabled,
+        'suggestionCount': suggestionCount,
+        'autoContinue': autoContinue,
+        'narratorVoice': narratorVoice.name,
+        'memoryRecallLimit': memoryRecallLimit,
+        'summarizeEveryTurns': summarizeEveryTurns,
+        'allowModelStateWrites': allowModelStateWrites,
+        'autoImagePrompt': autoImagePrompt,
+        'streamingEnabled': streamingEnabled,
+        'styleProfileId': styleProfileId,
+        'narratorCharacterId': narratorCharacterId,
+        'stateWriteMode': stateWriteMode.name,
+        'regexEnabled': regexEnabled,
+        'lorebookScanDepth': lorebookScanDepth,
+        'providerId': providerId,
+        'modelId': modelId,
+        'chatBackgroundPath': chatBackgroundPath,
+        'chatBackgroundOpacity': chatBackgroundOpacity,
+        'frequencyPenalty': frequencyPenalty,
+        'presencePenalty': presencePenalty,
+        'minP': minP,
+        'stopSequences': stopSequences,
+        'utilityProviderId': utilityProviderId,
+        'utilityModelId': utilityModelId,
+        'useUtilityModel': useUtilityModel,
+        'greetings': greetings,
+        'scrollAvg': scrollAvg,
+        'narrationFontScale': narrationFontScale,
+        'narrationLineHeight': narrationLineHeight,
+        'narrationParagraphSpacing': narrationParagraphSpacing,
+        'readingTheme': readingTheme,
+        'pacing': pacing,
+        'groupMaxSpeakers': groupMaxSpeakers,
+        'statusBarEnabled': statusBarEnabled,
+        'statusBarItems': statusBarItems.map((StatusBarItem e) => e.toJson()).toList(growable: false),
+        'statusBarItemsCustomized': statusBarItemsCustomized,
+      };
+
+  static StorySettings fromJson(Json j) {
+    if (j.isEmpty) return defaults;
+    final StorySettings d = defaults;
+    return StorySettings(
+      maxContextTokens: intOr(j['maxContextTokens'], d.maxContextTokens),
+      reservedOutputTokens: intOr(j['reservedOutputTokens'], d.reservedOutputTokens),
+      temperature: ((j['temperature'] as num?)?.toDouble() ?? d.temperature)
+          .clamp(0.0, 2.0)
+          .toDouble(),
+      topP: ((j['topP'] as num?)?.toDouble() ?? d.topP).clamp(0.0, 1.0).toDouble(),
+      maxOutputTokens: intOr(j['maxOutputTokens'], d.maxOutputTokens).clamp(16, 32000),
+      suggestionsEnabled: j['suggestionsEnabled'] is bool ? j['suggestionsEnabled']! as bool : d.suggestionsEnabled,
+      suggestionCount: intOr(j['suggestionCount'], d.suggestionCount).clamp(1, 4),
+      autoContinue: j['autoContinue'] is bool ? j['autoContinue']! as bool : d.autoContinue,
+      narratorVoice: NarratorVoice.values.firstWhere(
+        (NarratorVoice v) => v.name == j['narratorVoice'],
+        orElse: () => d.narratorVoice,
+      ),
+      memoryRecallLimit: intOr(j['memoryRecallLimit'], d.memoryRecallLimit),
+      summarizeEveryTurns: intOr(j['summarizeEveryTurns'], d.summarizeEveryTurns),
+      allowModelStateWrites:
+          j['allowModelStateWrites'] is bool ? j['allowModelStateWrites']! as bool : d.allowModelStateWrites,
+      autoImagePrompt: j['autoImagePrompt'] is bool ? j['autoImagePrompt']! as bool : d.autoImagePrompt,
+      streamingEnabled: j['streamingEnabled'] is bool ? j['streamingEnabled']! as bool : d.streamingEnabled,
+      styleProfileId: strOrNull(j['styleProfileId']),
+      narratorCharacterId: strOrNull(j['narratorCharacterId']),
+      stateWriteMode: StateWriteMode.values.firstWhere(
+        (StateWriteMode v) => v.name == j['stateWriteMode'],
+        orElse: () => d.stateWriteMode,
+      ),
+      regexEnabled: j['regexEnabled'] is bool ? j['regexEnabled']! as bool : d.regexEnabled,
+      lorebookScanDepth: intOr(j['lorebookScanDepth'], d.lorebookScanDepth),
+      providerId: strOrNull(j['providerId']),
+      modelId: strOrNull(j['modelId']),
+      chatBackgroundPath: strOrNull(j['chatBackgroundPath']),
+      chatBackgroundOpacity: ((j['chatBackgroundOpacity'] as num?)?.toDouble() ?? d.chatBackgroundOpacity)
+          .clamp(0.0, 1.0)
+          .toDouble(),
+      frequencyPenalty: ((j['frequencyPenalty'] as num?)?.toDouble() ?? d.frequencyPenalty)
+          .clamp(-2.0, 2.0)
+          .toDouble(),
+      presencePenalty: ((j['presencePenalty'] as num?)?.toDouble() ?? d.presencePenalty)
+          .clamp(-2.0, 2.0)
+          .toDouble(),
+      minP: ((j['minP'] as num?)?.toDouble() ?? d.minP).clamp(0.0, 1.0).toDouble(),
+      stopSequences: stringsOf(j['stopSequences']),
+      utilityProviderId: strOrNull(j['utilityProviderId']),
+      utilityModelId: strOrNull(j['utilityModelId']),
+      useUtilityModel: j['useUtilityModel'] is bool ? j['useUtilityModel']! as bool : d.useUtilityModel,
+      greetings: stringsOf(j['greetings']),
+      scrollAvg: j['scrollAvg'] is bool ? j['scrollAvg']! as bool : d.scrollAvg,
+      narrationFontScale:
+          ((j['narrationFontScale'] as num?)?.toDouble() ?? d.narrationFontScale).clamp(0.8, 1.6).toDouble(),
+      narrationLineHeight: ((j['narrationLineHeight'] as num?)?.toDouble() ?? d.narrationLineHeight)
+          .clamp(1.4, 2.6)
+          .toDouble(),
+      narrationParagraphSpacing:
+          ((j['narrationParagraphSpacing'] as num?)?.toDouble() ?? d.narrationParagraphSpacing)
+              .clamp(0.0, 2.0)
+              .toDouble(),
+      readingTheme: intOr(j['readingTheme'], d.readingTheme).clamp(0, 3),
+      pacing: intOr(j['pacing'], d.pacing).clamp(1, 10),
+      groupMaxSpeakers:
+          intOr(j['groupMaxSpeakers'], d.groupMaxSpeakers).clamp(1, maxGroupSpeakersCap),
+      statusBarEnabled:
+          j['statusBarEnabled'] is bool ? j['statusBarEnabled']! as bool : d.statusBarEnabled,
+      statusBarItems: _statusBarItemsFromJson(j['statusBarItems']),
+      statusBarItemsCustomized: j['statusBarItemsCustomized'] is bool
+          ? j['statusBarItemsCustomized']! as bool
+          : false,
+    );
+  }
+
+  static List<StatusBarItem> _statusBarItemsFromJson(Object? raw) {
+    if (raw is! List) return const <StatusBarItem>[];
+    final List<StatusBarItem> out = <StatusBarItem>[];
+    for (final Object? entry in raw) {
+      final StatusBarItem? item = StatusBarItem.fromJson(entry);
+      if (item == null) continue;
+      if (out.any((StatusBarItem e) => e.path == item.path)) continue;
+      out.add(item);
+      if (out.length >= maxStatusBarItems) break;
+    }
+    return out;
+  }
+}
+
+enum NarratorVoice { secondPerson, thirdPerson }
+
+/// Who decides when a model-proposed state patch lands.
+enum StateWriteMode {
+  /// Apply automatically after validation; the user can still revert.
+  autoCommit,
+
+  /// Queue the patch and wait for one-tap confirmation.
+  confirm,
+}
+
+class Story {
+  const Story({
+    required this.id,
+    required this.worldId,
+    required this.title,
+    required this.personaId,
+    required this.createdAt,
+    required this.updatedAt,
+    this.synopsis = '',
+    this.activeBranchId,
+    this.coverPath,
+    this.status = EntityStatus.active,
+    this.settings = StorySettings.defaults,
+    this.lastPlayedAt,
+  });
+
+  final String id;
+  final String worldId;
+  final String title;
+  final String personaId;
+  final String synopsis;
+  final String? activeBranchId;
+  final String? coverPath;
+  final EntityStatus status;
+  final StorySettings settings;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+  final DateTime? lastPlayedAt;
+
+  Story copyWith({
+    String? title,
+    String? synopsis,
+    String? personaId,
+    String? activeBranchId,
+    String? coverPath,
+    EntityStatus? status,
+    StorySettings? settings,
+    DateTime? updatedAt,
+    DateTime? lastPlayedAt,
+  }) {
+    return Story(
+      id: id,
+      worldId: worldId,
+      title: title ?? this.title,
+      personaId: personaId ?? this.personaId,
+      synopsis: synopsis ?? this.synopsis,
+      activeBranchId: activeBranchId ?? this.activeBranchId,
+      coverPath: coverPath ?? this.coverPath,
+      status: status ?? this.status,
+      settings: settings ?? this.settings,
+      createdAt: createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      lastPlayedAt: lastPlayedAt ?? this.lastPlayedAt,
+    );
+  }
+
+  static Story fromRow(Row r) => Story(
+        id: r['id']! as String,
+        worldId: r['world_id']! as String,
+        title: (r['title'] as String?) ?? '',
+        personaId: (r['persona_id'] as String?) ?? '',
+        synopsis: (r['synopsis'] as String?) ?? '',
+        activeBranchId: strOrNull(r['active_branch_id']),
+        coverPath: strOrNull(r['cover_path']),
+        status: statusFrom(r['status'] as String?),
+        settings: r['settings'] is String
+            ? StorySettings.fromJson(_decode(r['settings']! as String))
+            : StorySettings.defaults,
+        createdAt: dtOf(r['created_at'] as int?),
+        updatedAt: dtOf(r['updated_at'] as int?),
+        lastPlayedAt: r['last_played_at'] == null ? null : dtOf(r['last_played_at'] as int?),
+      );
+
+  Row toRow() => <String, Object?>{
+        'id': id,
+        'world_id': worldId,
+        'title': title,
+        'persona_id': personaId,
+        'synopsis': synopsis,
+        'active_branch_id': activeBranchId,
+        'cover_path': coverPath,
+        'status': kStatusName[status],
+        'settings': jsonEncode(settings.toJson()),
+        'created_at': msOf(createdAt),
+        'updated_at': msOf(updatedAt),
+        'last_played_at': lastPlayedAt == null ? null : msOf(lastPlayedAt!),
+      };
+}
+
+/// A linear message timeline inside a story. Branches fork from a message, so
+/// exploring an alternative never mutates history.
+class Branch {
+  const Branch({
+    required this.id,
+    required this.storyId,
+    required this.name,
+    required this.createdAt,
+    this.parentBranchId,
+    this.forkMessageId,
+    this.headVersion = 0,
+    this.headMessageId,
+    this.isMain = false,
+    this.archived = false,
+  });
+
+  final String id;
+  final String storyId;
+  final String name;
+  final String? parentBranchId;
+
+  /// The message in the parent branch this branch diverged after.
+  final String? forkMessageId;
+
+  /// Monotonic commit counter; the CAS token for turn commits.
+  final int headVersion;
+
+  final String? headMessageId;
+  final bool isMain;
+  final bool archived;
+  final DateTime createdAt;
+
+  Branch copyWith({
+    String? name,
+    int? headVersion,
+    String? headMessageId,
+    bool? archived,
+    bool? isMain,
+  }) {
+    return Branch(
+      id: id,
+      storyId: storyId,
+      name: name ?? this.name,
+      parentBranchId: parentBranchId,
+      forkMessageId: forkMessageId,
+      headVersion: headVersion ?? this.headVersion,
+      headMessageId: headMessageId ?? this.headMessageId,
+      isMain: isMain ?? this.isMain,
+      archived: archived ?? this.archived,
+      createdAt: createdAt,
+    );
+  }
+
+  static Branch fromRow(Row r) => Branch(
+        id: r['id']! as String,
+        storyId: r['story_id']! as String,
+        name: (r['name'] as String?) ?? '',
+        parentBranchId: strOrNull(r['parent_branch_id']),
+        forkMessageId: strOrNull(r['fork_message_id']),
+        headVersion: intOr(r['head_version'], 0),
+        headMessageId: strOrNull(r['head_message_id']),
+        isMain: intOr(r['is_main'], 0) != 0,
+        archived: intOr(r['archived'], 0) != 0,
+        createdAt: dtOf(r['created_at'] as int?),
+      );
+
+  Row toRow() => <String, Object?>{
+        'id': id,
+        'story_id': storyId,
+        'name': name,
+        'parent_branch_id': parentBranchId,
+        'fork_message_id': forkMessageId,
+        'head_version': headVersion,
+        'head_message_id': headMessageId,
+        'is_main': isMain ? 1 : 0,
+        'archived': archived ? 1 : 0,
+        'created_at': msOf(createdAt),
+      };
+}
+
+Json _decode(String raw) {
+  try {
+    final Object? v = jsonDecode(raw);
+    if (v is Map) return v.map((Object? k, Object? val) => MapEntry(k.toString(), val));
+  } on FormatException {
+    return <String, Object?>{};
+  }
+  return <String, Object?>{};
+}
