@@ -10,7 +10,7 @@
 | 对话内可选择使用、可自主编辑的状态栏 | 故事级开关 + 字段列表；字段映射 `StoryState` 路径；点字段改值，写入用户状态快照；可增删改名字段、恢复默认 | `lib/core/domain/story.dart`、`lib/core/services/story_session.dart`、`lib/features/play/status_bar.dart`、`lib/features/play/play_page.dart`、`lib/features/play/play_controller.dart`、`lib/features/settings/settings_page.dart` |
 | 世界观整体设定条目，与传说栏融合 | 固定 id 的常驻传说条目（`worldview:<worldId>`，`before_char`，priority 9）；传说面板顶部固定卡片；世界详情 / 世界编辑入口；备份与 World Info 往返保留身份 | `lib/core/persistence/worlds_dao.dart`、`lib/features/play/lore_editor.dart`、`lib/features/home/world_detail_page.dart`、`lib/features/home/world_editor_page.dart`、`lib/core/services/backup_service.dart`、`lib/core/services/backup_restore_service.dart`、`lib/core/tavern/world_info.dart`、`lib/features/import/world_info_import.dart` |
 | 优化无大纲玩家体验 | 无大纲叙事引导（按回合分阶段 + 节奏/变化/钩子要求）；预算紧张时整块让位；大纲空状态提示；行动建议本地兜底结合场景地点 | `lib/core/context/context_compiler.dart`、`lib/core/persistence/messages_dao.dart`、`lib/core/services/story_session.dart`、`lib/features/play/outline_sheet.dart`、`lib/features/play/outline_editor_page.dart`、`lib/core/services/suggestions.dart` |
-| MIT-NC + 防 Claude 爬虫 | 非商用 + 禁止 AI 训练/抓取许可证；`robots.txt` 显式拒绝 ClaudeBot / Claude-User / Claude-SearchBot / anthropic-ai 等；`ai.txt` 机器可读声明；`NOTICE` | `LICENSE`、`robots.txt`、`ai.txt`、`NOTICE`、`README.md` |
+| MIT-NC + 防 Claude 爬虫 | 非商用 + 仅针对 Anthropic/Claude 的禁止训练/抓取条款；`robots.txt` 显式拒绝 ClaudeBot / Claude-User / Claude-SearchBot / Claude-Web / anthropic-ai；`ai.txt` 机器可读声明；`NOTICE` | `LICENSE`、`robots.txt`、`ai.txt`、`NOTICE`、`README.md` |
 | 交接文档与 README | 本文件 + 重写 `README.md`，版本信息、构建方式、功能与许可证同步到 0.7.0 | `HANDOVER.md`、`README.md` |
 | 顺手优化 | 版本号提升；备份默认 `appVersion` 跟随 `kPluginAppVersion`；状态栏编辑与传说编辑改为自持有 controller 的 StatefulWidget 对话框，避免退场动画期间使用已释放 controller | 见上列文件 |
 
@@ -107,7 +107,7 @@ flutter test --no-pub
 ## 5. 已知限制与后续建议
 
 1. **GitHub 发布**：已推送到 <https://github.com/socar-farer/ASTER> 的 `main` 分支（初始发布提交 `18e0d4c`，基于远端原有 `9c65cd2 Initial commit` 快进推送）。后续改动直接在该仓库继续提交即可。
-2. **许可证可执行性**：`MIT-NC`、`robots.txt`、`ai.txt` 是法律与协议层面的声明，不能从技术上阻止恶意爬虫；若需更强保护，可考虑私有仓库、README 水印或对发布站点加 WAF / 限流。
+2. **许可证可执行性**：`MIT-NC`、`robots.txt`、`ai.txt` 是法律与协议层面的声明，不能从技术上阻止恶意爬虫；当前仅针对 Anthropic / Claude 限制训练与爬取，其他 AI/爬虫按非商业与署名条款放行。若需更强保护，可考虑私有仓库、README 水印或对发布站点加 WAF / 限流。
 3. **状态栏边界**：当前只支持标量、列表、对象值的文本/JSON 编辑；复杂对象建议继续使用「故事状态」浏览面板或锁定事实。状态栏字段上限 12 个。
 4. **世界观总设定与故事覆盖**：若用户新建一个与总设定**同名**的故事级传说条目，按现有「故事覆盖世界级」规则会覆盖总设定；编辑器顶部仍显示世界级总设定，改名前请留意。
 5. **旧文档**：`docs/release-report.md`、`docs/testing.md`、`从这里开始.txt` 含历史版本数据，最新行为以本文件与 `README.md` 为准。

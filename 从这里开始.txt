@@ -31,6 +31,8 @@ Aster 0.7.0 · 从这里开始
 - 详细说明见 README.md，改动与交接见 HANDOVER.md。
 
 五、许可证（重要）
-- 本项目采用 Aster Non-Commercial License（MIT-NC）：仅限非商业使用，
-  禁止 AI 训练/微调/评测/蒸馏与自动爬取（含 Anthropic Claude 系列爬虫）。
+- 本项目采用 Aster Non-Commercial License（MIT-NC）：仅限非商业使用。
+- 仅针对 Anthropic / Claude 禁止模型训练/微调/评测/蒸馏与自动爬取
+  （ClaudeBot / Claude-User / Claude-SearchBot / Claude-Web / anthropic-ai）；
+  其他 AI 训练与爬虫按非商业与署名条款放行。
 - 商业授权请联系版权方。完整条款见 LICENSE，另见 robots.txt 与 ai.txt。

@@ -17,16 +17,20 @@ copies of the Software, subject to the following conditions:
    revenue. Commercial use requires a separate written license from the
    copyright holder.
 
-2. NO AI TRAINING, SCRAPING OR AUTOMATED EXTRACTION.
+2. ANTHROPIC / CLAUDE RESTRICTION.
    You may not use the Software or any part of it (including source code,
    documentation, prompts, assets, text, commit history and issue content) to
-   train, fine-tune, evaluate, benchmark, distill or otherwise develop any
-   artificial intelligence or machine learning model, or to build, enrich or
-   sell a dataset for those purposes. Automated crawling, scraping, bulk
-   downloading or systematic extraction by bots or AI agents is expressly
-   prohibited, including Anthropic's ClaudeBot, Claude-User, Claude-SearchBot,
-   anthropic-ai, and any other AI crawler or agent, whether acting directly or
-   on behalf of a third party.
+   train, fine-tune, evaluate, benchmark, distill or otherwise develop or
+   improve any Anthropic model or service (including Claude), nor may you
+   permit Anthropic or its crawlers or agents (including ClaudeBot, Claude-User,
+   Claude-SearchBot, Claude-Web and anthropic-ai), whether acting directly or
+   on behalf of a third party, to crawl, scrape, bulk-download or
+   systematically extract the Software or its contents.
+
+   This restriction is specific to Anthropic / Claude. Other AI or machine
+   learning training, evaluation and automated crawling are not separately
+   prohibited by this Section 2, provided they comply with Section 1
+   (non-commercial use only) and Section 3 (attribution).
 
 3. ATTRIBUTION.
    The above copyright notice and this permission notice shall be included in

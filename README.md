@@ -10,7 +10,7 @@ Aster 把世界设定、角色卡、故事状态与四层记忆当作一等公�
 - 架构与承重线：[docs/architecture.md](docs/architecture.md)
 - 测试策略与结果：[docs/testing.md](docs/testing.md)
 - 0.7.0 交接文档：[HANDOVER.md](HANDOVER.md)
-- 许可证（MIT-NC，禁止商用与 AI 训练/爬取）：[LICENSE](LICENSE)
+- 许可证（MIT-NC，禁止商用；禁止 Anthropic/Claude 训练与爬取）：[LICENSE](LICENSE)
 
 ## 截图
 
@@ -45,8 +45,9 @@ Aster 把世界设定、角色卡、故事状态与四层记忆当作一等公�
 
 ### 4. 许可证与反爬虫
 
-- 许可证从 MIT 改为 **MIT-NC（Aster Non-Commercial License）**：仅限非商业使用，明确禁止 AI 训练、微调、评测、蒸馏与自动抓取（含 Anthropic ClaudeBot / Claude-User / Claude-SearchBot / anthropic-ai）。
-- 仓库根目录附带 `robots.txt` 与 `ai.txt`，提供机器可读的反爬虫 / 禁止训练声明。商业授权需另行联系版权方。
+- 许可证从 MIT 改为 **MIT-NC（Aster Non-Commercial License）**：仅限非商业使用；针对 **Anthropic / Claude** 明确禁止训练、微调、评测、蒸馏与自动抓取（含 ClaudeBot / Claude-User / Claude-SearchBot / Claude-Web / anthropic-ai）。
+- 其他 AI 训练与爬虫不再额外禁止，但须遵守非商业与署名条款；商业使用仍需另行联系版权方。
+- 仓库根目录附带 `robots.txt` 与 `ai.txt`，仅针对 Anthropic / Claude 爬虫与训练进行限制。
 
 ## 核心功能
 
@@ -160,7 +161,7 @@ tool/           基准、本地假接口、构建脚本
 
 - 仓库未包含真实 API Key；未配置文字接口时仍可浏览世界、故事、状态与设置。
 - 本仓库的自动化验证覆盖单元 / Widget / 端到端测试与静态分析；APK 真机安装与发布签名需在具备 Android SDK 的环境中完成。
-- 反爬虫措施由许可证、`robots.txt` 与 `ai.txt` 共同声明，无法从技术上阻止恶意抓取；发现侵权请联系版权方。
+- 针对 Anthropic / Claude 的限制由许可证、`robots.txt` 与 `ai.txt` 共同声明，无法从技术上阻止恶意抓取；发现侵权请联系版权方。
 - `docs/release-report.md` 与 `docs/testing.md` 记录了 0.2.0 时期的历史验证数据，最新改动与验证见 [HANDOVER.md](HANDOVER.md)。
 
 ## 许可证
@@ -168,8 +169,8 @@ tool/           基准、本地假接口、构建脚本
 本项目采用 **Aster Non-Commercial License (MIT-NC)**：
 
 - 仅允许**非商业**使用、修改与分发；
-- **禁止**将本项目及其任何部分用于 AI / 机器学习模型的训练、微调、评测、蒸馏或数据集构建；
-- **禁止**任何机器人或 AI Agent（包括 Anthropic ClaudeBot / Claude-User / Claude-SearchBot / anthropic-ai）自动爬取、抓取或批量下载；
+- **禁止 Anthropic / Claude** 将本项目及其任何部分用于模型训练、微调、评测、蒸馏或数据集构建，也禁止其爬虫（ClaudeBot / Claude-User / Claude-SearchBot / Claude-Web / anthropic-ai）抓取或批量下载；
+- 其他 AI 训练与爬虫不在此条款额外禁止范围内，但须遵守非商业与署名要求；
 - 商业使用需获得版权方另行书面授权。
 
 完整条款见 [LICENSE](LICENSE)，机器可读声明见 [robots.txt](robots.txt) 与 [ai.txt](ai.txt)。
