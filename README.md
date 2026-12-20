@@ -6,6 +6,7 @@
 
 Aster 把世界设定、角色卡、故事状态与四层记忆当作一等公民保存在本机 SQLite 里：模型只负责写正文和提交**状态补丁**，补丁经过校验、版本比对与（可配置的）用户确认才会落到世界状态上。外发数据按**故事 × 接口 × 类别**授权，API Key 只进系统钥匙串。
 
+- 仓库地址：<https://github.com/socar-farer/ASTER>
 - 架构与承重线：[docs/architecture.md](docs/architecture.md)
 - 测试策略与结果：[docs/testing.md](docs/testing.md)
 - 0.7.0 交接文档：[HANDOVER.md](HANDOVER.md)
