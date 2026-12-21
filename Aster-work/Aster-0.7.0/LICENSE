@@ -1,0 +1,52 @@
+Aster Non-Commercial License (MIT-NC)
+=====================================
+
+Copyright (c) 2026 Aster contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, subject to the following conditions:
+
+1. NON-COMMERCIAL USE ONLY.
+   You may use, copy, modify, distribute and publish the Software only for
+   non-commercial purposes. "Commercial purposes" include, without limitation:
+   selling the Software or derivative works; offering it as a paid product or
+   paid service; bundling it into a commercial product; or using it to generate
+   revenue. Commercial use requires a separate written license from the
+   copyright holder.
+
+2. NO AI TRAINING, SCRAPING OR AUTOMATED EXTRACTION.
+   You may not use the Software or any part of it (including source code,
+   documentation, prompts, assets, text, commit history and issue content) to
+   train, fine-tune, evaluate, benchmark, distill or otherwise develop any
+   artificial intelligence or machine learning model, or to build, enrich or
+   sell a dataset for those purposes. Automated crawling, scraping, bulk
+   downloading or systematic extraction by bots or AI agents is expressly
+   prohibited, including Anthropic's ClaudeBot, Claude-User, Claude-SearchBot,
+   anthropic-ai, and any other AI crawler or agent, whether acting directly or
+   on behalf of a third party.
+
+3. ATTRIBUTION.
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software. Modified versions must
+   retain this notice and clearly state that they were changed.
+
+4. NO TRADEMARK OR ENDORSEMENT.
+   This license does not grant permission to use the names, logos or branding
+   of the copyright holder or contributors, except as required for reasonable
+   attribution.
+
+5. TERMINATION.
+   Any breach of Sections 1 or 2 automatically terminates your rights under
+   this license. Upon termination you must stop using and distributing the
+   Software and destroy all copies in your possession or control.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

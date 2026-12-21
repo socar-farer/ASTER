@@ -1,0 +1,15 @@
+# AI usage policy for Aster
+# See LICENSE (MIT-NC) for the full terms.
+
+Do-Not-Train: yes
+Do-Not-Scrape: yes
+Do-Not-Ingest: yes
+License: MIT-NC (non-commercial, no AI training/scraping)
+
+The source code, documentation, prompts, assets and text in this repository
+may not be used to train, fine-tune, evaluate or improve any AI/ML model, nor
+may they be crawled, scraped or bulk-downloaded by bots or AI agents, including
+Anthropic Claude crawlers (ClaudeBot, Claude-User, Claude-SearchBot,
+anthropic-ai) and other AI crawlers.
+
+Commercial use requires a separate written license.

@@ -1,0 +1,71 @@
+{
+  "generatedAt": "2026-11-24T18:05:00+08:00",
+  "workflow": "anima",
+  "worker": "local",
+  "model": "anima-base-v1.0.safetensors (Qwen-Image VAE + qwen_3_06b_base CLIP), sampler er_sde, cfg 4",
+  "styleBible": "1927 southern Chinese fog harbour, night rain, cast-iron gas lamps, brick warehouses and wet stone quay; oil-paint impasto brushwork; deep teal shadows with ochre amber highlights and oxblood accents; cinematic volumetric fog; film grain; absolutely no lettering of any kind inside the frame.",
+  "items": [
+    {
+      "file": "world_fog_harbor.webp",
+      "role": "worldCover",
+      "prompt": "Wide panoramic oil painting, 1927 southern Chinese fog harbour at night in heavy rain, rain-soaked stone quay, iron mooring bollards, wooden sampans and a rusted freighter, warm gas lamp halos dissolving into fog, a lone figure in a long raincoat holding a lantern seen from behind, brick warehouses, thick impasto brushwork, deep teal shadows with ochre amber glow and a touch of oxblood red, cinematic volumetric fog, film grain, muted painterly palette",
+      "negativePrompt": "text, watermark, signature, logo, letters, chinese characters, kanji, numbers, lowres, blurry, jpeg artifacts, cartoon, anime, flat vector, plastic skin, extra limbs, extra fingers, deformed hands, modern city, cars, neon signs, oversaturated, hdr",
+      "seed": 19271101,
+      "bytes": 38642,
+      "width": 768,
+      "height": 432,
+      "steps": 20,
+      "verified": "pass",
+      "description": "Banner panorama of the fog harbour at night: brick warehouses and bollards at the quay, sampans and a moored steamer in mist, two gas lamps glowing amber, a raincoated figure with a lantern seen from behind.",
+      "note": "Re-encoded from the PNG master to lossy WebP (q90) for shipping; pixels unchanged."
+    },
+    {
+      "file": "story_third_rainy_night.webp",
+      "role": "storyCover",
+      "prompt": "moody painterly book cover illustration, night rain on a deserted harbour dock, a single cast-iron lamp casting warm amber light over black water, rain streaks catching the light, a woman in a dark qipao with a red umbrella seen from behind at the edge of the pier, distant fog swallowing the town, wet planks reflecting the lamp, deep teal shadows with oxblood accents, heavy impasto brushwork, cinematic noir atmosphere, subtle vignette, no text, no watermark",
+      "negativePrompt": "text, watermark, signature, logo, letters, blurry, lowres, cartoon, anime, neon, modern city, cars, extra fingers, deformed hands",
+      "seed": 2234362494,
+      "bytes": 147228,
+      "width": 768,
+      "height": 1024,
+      "steps": 30,
+      "verified": "pass",
+      "description": "Portrait cover: deserted wet pier under rain, one cast-iron lamp with a warm halo, a woman with a red umbrella in a dark qipao seen from behind, fog eating the far shore.",
+      "note": "Rendered at 1024x1024 by the Anima template, then centre-cropped to 768x1024 portrait in post (no regeneration). Re-encoded from the PNG master to lossy WebP (q90) for shipping; pixels unchanged."
+    },
+    {
+      "file": "char_linhe.png",
+      "role": "characterAvatar",
+      "prompt": "Half-length oil portrait of a forty-year-old Han Chinese police detective, East Asian facial features, thin gaunt weathered face, narrow tired but sharp eyes, high cheekbones, stubble, black hair under a dark fedora, dark wool overcoat, rain beads on his shoulders, blurred fog harbour lights behind him, single amber gas lamp rim light, deep teal shadow, thick impasto brushwork, realistic human face, photographic likeness, film grain",
+      "negativePrompt": "text, watermark, signature, logo, letters, chinese characters, kanji, numbers, lowres, blurry, jpeg artifacts, cartoon, anime, flat vector, plastic skin, smooth airbrushed skin, caucasian, european face, extra limbs, extra fingers, deformed hands, distorted face, asymmetric eyes, modern clothing, neon signs, oversaturated, hdr",
+      "seed": 4011931,
+      "bytes": 908767,
+      "width": 832,
+      "height": 832,
+      "steps": 22,
+      "verified": "pass (minor artifact: glossy bead-like highlights down the coat front)",
+      "description": "Half-length portrait of detective Lin He: gaunt East Asian face, tired sharp eyes, stubble, dark fedora and wool overcoat, harbour lights blurred behind."
+    },
+    {
+      "file": "char_ayuan.webp",
+      "role": "characterAvatar",
+      "prompt": "Half-length oil portrait of a Chinese woman in her early twenties, short dark bob hair, dark crossed-collar jacket of the 1920s, stubborn determined eyes, mature realistic face without makeup, both hands holding a flat bamboo-framed paper kite with a dangling tail, standing under a rain-soaked wooden eave at night, single amber gas lamp lighting her cheek, deep teal shadow behind, thick impasto brushwork, photographic likeness, film grain",
+      "negativePrompt": "text, watermark, signature, logo, letters, chinese characters, kanji, numbers, lowres, blurry, jpeg artifacts, cartoon, anime, chibi, child, flat vector, plastic skin, caucasian, extra limbs, extra fingers, deformed hands, glowing lantern, modern clothing, neon signs, oversaturated, hdr",
+      "seed": 4091933,
+      "bytes": 79008,
+      "width": 832,
+      "height": 832,
+      "steps": 22,
+      "verified": "pass",
+      "description": "Half-length portrait of A Yuan: young woman in a dark crossed-collar jacket with a bob cut, holding a bamboo-framed paper kite, under a rain-soaked eave in amber lamplight.",
+      "note": "2nd attempt; the 1st read like a glowing paper lantern instead of a kite. Re-encoded from the PNG master to lossy WebP (q90) for shipping; pixels unchanged."
+    }
+  ],
+  "missing": [
+    "persona_shenmo.png (personaAvatar)",
+    "ambience_dock_rain.png (ambience)",
+    "keyvisual_aster.png (keyVisual)",
+    "emblem_aster.png (emblem)"
+  ],
+  "limitations": "One-shot generations from a single base model; no character LoRA, no seed-locked identity, no multi-view sheets. Faces of the same character across future images are not guaranteed to match these portraits."
+}
