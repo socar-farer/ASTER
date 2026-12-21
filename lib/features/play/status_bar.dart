@@ -26,6 +26,7 @@ class StatusBarView extends ConsumerWidget {
     required this.strings,
     required this.onEditValue,
     required this.onManage,
+    this.speakerId,
   });
 
   final String storyId;
@@ -34,12 +35,21 @@ class StatusBarView extends ConsumerWidget {
   final void Function(String path, Object? value) onEditValue;
   final VoidCallback onManage;
 
+  /// Active speaker for character-bound fields. Null during narration/solo
+  /// turns, which hides character-bound chips instead of showing another
+  /// character's values.
+  final String? speakerId;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final AppRuntime runtime = ref.read(runtimeProvider);
     final StorySettings settings =
         runtime.stories.byId(storyId)?.settings ?? StorySettings.defaults;
-    final List<StatusBarItem> items = settings.effectiveStatusBarItems;
+    final List<StatusBarItem> allItems = settings.effectiveStatusBarItems;
+    final List<StatusBarItem> items = allItems.where((StatusBarItem item) {
+      if (!item.isCharacterBound) return true;
+      return speakerId != null && item.characterId == speakerId;
+    }).toList(growable: false);
     final ThemeData theme = Theme.of(context);
     final ColorScheme scheme = theme.colorScheme;
 
@@ -63,11 +73,12 @@ class StatusBarView extends ConsumerWidget {
                 separatorBuilder: (_, __) => const SizedBox(width: 6),
                 itemBuilder: (BuildContext context, int index) {
                   final StatusBarItem item = items[index];
-                  final String value = _displayValue(state.read(item.path));
+                  final String path = item.resolvePath(speakerId);
+                  final String value = _displayValue(state.read(path));
                   return _StatusChip(
                     label: item.label,
                     value: value,
-                    onTap: () => _editValue(context, item),
+                    onTap: () => _editValue(context, item, path),
                   );
                 },
               ),
@@ -84,19 +95,20 @@ class StatusBarView extends ConsumerWidget {
     );
   }
 
-  Future<void> _editValue(BuildContext context, StatusBarItem item) async {
-    final Object? existing = state.read(item.path);
+  Future<void> _editValue(BuildContext context, StatusBarItem item, String path) async {
+    final Object? existing = state.read(path);
     final String? next = await showDialog<String>(
       context: context,
       builder: (BuildContext context) => _StatusValueDialog(
         item: item,
+        path: path,
         existing: existing,
         strings: strings,
       ),
     );
     if (next == null || !context.mounted) return;
     try {
-      onEditValue(item.path, parseStatusBarValue(next, existing: existing));
+      onEditValue(path, parseStatusBarValue(next, existing: existing));
     } on AppException catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -133,11 +145,13 @@ class StatusBarView extends ConsumerWidget {
 class _StatusValueDialog extends StatefulWidget {
   const _StatusValueDialog({
     required this.item,
+    required this.path,
     required this.existing,
     required this.strings,
   });
 
   final StatusBarItem item;
+  final String path;
   final Object? existing;
   final AppStrings strings;
 
@@ -165,7 +179,7 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Text(
-            widget.item.path,
+            widget.path,
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),
@@ -295,11 +309,13 @@ class _StatusFieldDialog extends StatefulWidget {
     required this.existing,
     required this.paths,
     required this.strings,
+    this.cast = const <dynamic>[],
   });
 
   final StatusBarItem? existing;
   final List<String> paths;
   final AppStrings strings;
+  final List<dynamic> cast;
 
   @override
   State<_StatusFieldDialog> createState() => _StatusFieldDialogState();
@@ -310,6 +326,13 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
       TextEditingController(text: widget.existing?.label ?? '');
   late final TextEditingController _path =
       TextEditingController(text: widget.existing?.path ?? '');
+  String? _characterId;
+
+  @override
+  void initState() {
+    super.initState();
+    _characterId = widget.existing?.characterId;
+  }
 
   @override
   void dispose() {
@@ -340,6 +363,27 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
                 helperText: s['statusBar.pathHint'],
               ),
             ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String?>(
+              initialValue: _characterId,
+              isDense: true,
+              decoration: InputDecoration(
+                labelText: s['experts.memory.character'],
+                helperText: s['statusBar.characterHint'],
+              ),
+              items: <DropdownMenuItem<String?>>[
+                DropdownMenuItem<String?>(
+                  value: null,
+                  child: Text(s['statusBar.storyLevel']),
+                ),
+                for (final dynamic c in widget.cast)
+                  DropdownMenuItem<String?>(
+                    value: c.id as String,
+                    child: Text(c.name as String),
+                  ),
+              ],
+              onChanged: (String? value) => setState(() => _characterId = value),
+            ),
             if (widget.paths.isNotEmpty) ...<Widget>[
               const SizedBox(height: 14),
               Text(
@@ -369,7 +413,7 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
         ),
         FilledButton(
           onPressed: () => Navigator.of(context).pop(
-            (label: _label.text, path: _path.text),
+            (label: _label.text, path: _path.text, characterId: _characterId),
           ),
           child: Text(s['common.save']),
         ),
@@ -438,19 +482,29 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
 
   Future<void> _editItem(StatusBarItem? existing) async {
     final AppStrings s = ref.read(stringsProvider);
-    final ({String label, String path})? saved = await showDialog<({String label, String path})>(
+    final AppRuntime runtime = ref.read(runtimeProvider);
+    final Story? story = _story;
+    final List<dynamic> cast = story == null
+        ? const <dynamic>[]
+        : runtime.worlds.characters(story.worldId);
+    final ({String label, String path, String? characterId})? saved =
+        await showDialog<({String label, String path, String? characterId})>(
       context: context,
       builder: (BuildContext context) => _StatusFieldDialog(
         existing: existing,
         paths: _paths,
         strings: s,
+        cast: cast,
       ),
     );
     if (saved == null) return;
     final String labelText = saved.label.trim();
     final String rawPath = saved.path.trim();
     final String normalized = normalizePath(rawPath);
-    final String? error = validatePath(normalized);
+    // A template path is validated with a placeholder character id; the
+    // concrete id is substituted at render/edit time.
+    final String probe = normalizePath(normalized.replaceAll('{characterId}', 'placeholder'));
+    final String? error = validatePath(probe);
     if (error != null) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -458,21 +512,27 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
       );
       return;
     }
+    final String? characterId =
+        saved.characterId == null || saved.characterId!.trim().isEmpty
+            ? null
+            : saved.characterId!.trim();
     final StatusBarItem next = StatusBarItem(
       label: labelText.isEmpty ? normalized : labelText,
       path: normalized,
+      characterId: characterId,
     );
     final List<StatusBarItem> updated = List<StatusBarItem>.of(_items);
+    bool sameBinding(StatusBarItem a, StatusBarItem b) =>
+        a.path == b.path && a.characterId == b.characterId;
     if (existing == null) {
-      if (updated.any((StatusBarItem e) => e.path == next.path)) {
-        updated[updated.indexWhere((StatusBarItem e) => e.path == next.path)] = next;
+      final int index = updated.indexWhere((StatusBarItem e) => sameBinding(e, next));
+      if (index >= 0) {
+        updated[index] = next;
       } else {
         updated.add(next);
       }
     } else {
-      final int index = updated.indexWhere(
-        (StatusBarItem e) => e.path == existing.path && e.label == existing.label,
-      );
+      final int index = updated.indexWhere((StatusBarItem e) => sameBinding(e, existing));
       if (index >= 0) {
         updated[index] = next;
       } else {
@@ -559,7 +619,11 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
             ListTile(
               dense: true,
               title: Text(item.label),
-              subtitle: Text(item.path),
+              subtitle: Text(
+                item.isCharacterBound
+                    ? '${item.path} · ${item.characterId}'
+                    : item.path,
+              ),
               onTap: () => _editItem(item),
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,

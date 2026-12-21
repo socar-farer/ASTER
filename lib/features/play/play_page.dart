@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -454,6 +455,12 @@ class _PlayPageState extends ConsumerState<PlayPage> {
               strings: s,
               onEditValue: controller.setUserStateValue,
               onManage: () => unawaited(showStatusBarSheet(context, storyId: widget.storyId)),
+              speakerId: state.streamingSpeaker?.id ??
+                  state.messages.reversed
+                      .where((Message m) =>
+                          m.role == MessageRole.character && m.characterId != null)
+                      .map((Message m) => m.characterId)
+                      .firstOrNull,
             ),
           if (state.anchorSeq != null)
             Container(

@@ -1127,18 +1127,44 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
     ];
     return Column(
       children: <Widget>[
-        _LabeledSlider(
-          label: strings['settings.contextBudget'],
-          valueLabel: '${settings.maxContextTokens} tokens',
-          value: settings.maxContextTokens.toDouble().clamp(2000, 128000),
-          min: 2000,
-          max: 128000,
-          divisions: 63,
-          onChanged: (double value) => _preview(
-            settings.copyWith(maxContextTokens: (value / 2000).round() * 2000),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+          child: DropdownButtonFormField<ContextBudgetMode>(
+            initialValue: settings.contextMode,
+            isDense: true,
+            decoration: InputDecoration(
+              labelText: strings['settings.contextMode'],
+              helperText: strings['settings.contextModeHint'],
+            ),
+            items: <DropdownMenuItem<ContextBudgetMode>>[
+              DropdownMenuItem<ContextBudgetMode>(
+                value: ContextBudgetMode.auto,
+                child: Text(strings['settings.contextModeAuto']),
+              ),
+              DropdownMenuItem<ContextBudgetMode>(
+                value: ContextBudgetMode.manual,
+                child: Text(strings['settings.contextModeManual']),
+              ),
+            ],
+            onChanged: (ContextBudgetMode? value) {
+              if (value == null) return;
+              _commit(settings.copyWith(contextMode: value));
+            },
           ),
-          onChangeEnd: (_) => _commit(_settings),
         ),
+        if (settings.contextMode == ContextBudgetMode.manual)
+          _LabeledSlider(
+            label: strings['settings.contextBudget'],
+            valueLabel: '${settings.maxContextTokens} tokens',
+            value: settings.maxContextTokens.toDouble().clamp(2000, 128000),
+            min: 2000,
+            max: 128000,
+            divisions: 63,
+            onChanged: (double value) => _preview(
+              settings.copyWith(maxContextTokens: (value / 2000).round() * 2000),
+            ),
+            onChangeEnd: (_) => _commit(_settings),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
           child: Align(
@@ -1147,12 +1173,18 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               effectiveProvider == null
                   ? strings['settings.contextBudgetHint']
                   : strings.t('settings.contextBudgetEffective', <String, Object?>{
-                      'budget': settings.maxContextTokens,
+                      'budget': settings.contextMode == ContextBudgetMode.auto
+                          ? SamplingPlan.resolveContextBudget(
+                              settings,
+                              providerContextWindow: effectiveProvider.contextWindow,
+                            )
+                          : settings.maxContextTokens,
                       'window': effectiveProvider.contextWindow,
-                      'effective': SamplingPlan.effectiveContextBudget(
+                      'effective': SamplingPlan.resolveContextBudget(
                         settings,
                         providerContextWindow: effectiveProvider.contextWindow,
-                      ),
+                      ) -
+                          SamplingPlan.effectiveReservedOutputTokens(settings),
                     }),
               style: Theme.of(context).textTheme.labelSmall?.copyWith(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,

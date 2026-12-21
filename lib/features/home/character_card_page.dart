@@ -381,6 +381,7 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
         MemoryStatus.active => s['card.status.active'],
         MemoryStatus.pending => s['card.status.pending'],
         MemoryStatus.conflict => s['card.status.conflict'],
+        MemoryStatus.superseded => '已取代',
       };
 
   Future<void> _save(Character character) async {

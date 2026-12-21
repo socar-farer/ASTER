@@ -286,14 +286,46 @@ class WorldDao {
   }
 
   void deleteCharacter(String id) {
-    // Embedded book entries stay in the world lore (the player may still want
-    // them) but lose their now-dangling card owner.
     db.write(() {
+      final Map<String, Object?>? row = db.queryOne(
+        'SELECT COALESCE(NULLIF(identity_id, \'\'), id) AS memory_key FROM characters WHERE id = ?',
+        <Object?>[id],
+      );
+      final String? memoryKey = row?['memory_key'] as String?;
+      // Embedded book entries stay in the world lore (the player may still want
+      // them) but lose their now-dangling card owner.
       db.db.execute(
         'UPDATE lore_entries SET character_id = NULL WHERE character_id = ?',
         <Object?>[id],
       );
+      // Character-private data would otherwise be a dead reference: nobody can
+      // ever be the speaker for it again, and UI pickers cannot resolve the id.
+      db.db.execute(
+        'DELETE FROM knowledge_entries WHERE character_id = ?',
+        <Object?>[id],
+      );
+      db.db.execute(
+        "DELETE FROM memory_records WHERE scope = 'story' AND cognition = 'character' "
+        'AND character_id = ?',
+        <Object?>[id],
+      );
+      db.db.execute('DELETE FROM character_links WHERE source_character_id = ?', <Object?>[id]);
       db.db.execute('DELETE FROM characters WHERE id = ?', <Object?>[id]);
+      // Shared facts belong to the identity, not one row: only drop them when
+      // no remaining character still carries that identity.
+      if (memoryKey != null && memoryKey.isNotEmpty) {
+        final int remaining = db.scalarInt(
+          'SELECT count(*) FROM characters '
+          "WHERE COALESCE(NULLIF(identity_id, ''), id) = ?",
+          <Object?>[memoryKey],
+        );
+        if (remaining == 0) {
+          db.db.execute(
+            "DELETE FROM memory_records WHERE scope = 'character' AND owner_character_id = ?",
+            <Object?>[memoryKey],
+          );
+        }
+      }
     });
   }
 
@@ -396,8 +428,9 @@ class WorldDao {
     db.db.execute(
       'INSERT INTO lore_entries(id, world_id, story_id, title, content, keys, secondary_keys, '
       'priority, enabled, constant, case_sensitive, probability, position, depth, recursive, '
-      'insertion_order, selective, selective_logic, match_whole_words, character_id) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'insertion_order, selective, selective_logic, match_whole_words, character_id, '
+      'source_kind, source_ref) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(id) DO UPDATE SET world_id = excluded.world_id, story_id = excluded.story_id, '
       'title = excluded.title, content = excluded.content, keys = excluded.keys, '
       'secondary_keys = excluded.secondary_keys, '
@@ -406,7 +439,8 @@ class WorldDao {
       'position = excluded.position, depth = excluded.depth, recursive = excluded.recursive, '
       'insertion_order = excluded.insertion_order, selective = excluded.selective, '
       'selective_logic = excluded.selective_logic, match_whole_words = excluded.match_whole_words, '
-      'character_id = excluded.character_id',
+      'character_id = excluded.character_id, source_kind = excluded.source_kind, '
+      'source_ref = excluded.source_ref',
       <Object?>[
         r['id'],
         r['world_id'],
@@ -428,8 +462,24 @@ class WorldDao {
         r['selective_logic'],
         r['match_whole_words'],
         r['character_id'],
+        r['source_kind'],
+        r['source_ref'],
       ],
     );
+  }
+
+  /// Deletes entries previously written by one import batch (e.g. a card's
+  /// embedded book re-imported after the author edited it). Manual entries are
+  /// never touched, even if they share the same character binding.
+  int deleteLoreBySource(String worldId, {required String sourceKind, String? sourceRef}) {
+    int removed = 0;
+    for (final LoreEntry entry in lore(worldId, onlyEnabled: false)) {
+      if (entry.sourceKind != sourceKind) continue;
+      if (sourceRef != null && entry.sourceRef != sourceRef) continue;
+      deleteLore(entry.id);
+      removed += 1;
+    }
+    return removed;
   }
 
   /// Entries embedded from one card's `character_book`.

@@ -77,6 +77,11 @@ class ContextBlock {
     this.slot = 0,
     this.atDepth,
     this.trimOnBudget = true,
+    this.afterTranscript = false,
+    this.budgetGroup,
+    this.pluginId,
+    this.traceNote,
+    this.diagnosticOnly = false,
   });
 
   final ContextSection section;
@@ -108,6 +113,25 @@ class ContextBlock {
   /// cutting half a directive is worse than omitting it.
   final bool trimOnBudget;
 
+  /// Volatile narrative summaries (scene/arc/immediate) render *after* the
+  /// transcript so the stable prefix (guardrails/world/canon/state) stays
+  /// byte-identical between turns and prompt caches keep hitting.
+  final bool afterTranscript;
+
+  /// Budget category ("memory", "lore", "plugin"). Each category gets its own
+  /// share cap so one kind of block cannot evict every other kind.
+  final String? budgetGroup;
+
+  /// Plugin attribution for trace / diagnostics.
+  final String? pluginId;
+
+  /// Extra trace explanation copied into the trace entry.
+  final String? traceNote;
+
+  /// Diagnostic-only row: never rendered or budgeted, only recorded in the
+  /// trace as a dropped candidate with [traceNote] as its reason.
+  final bool diagnosticOnly;
+
   int tokens(TokenEstimator e) => e.estimate(text);
 }
 
@@ -124,6 +148,12 @@ class TraceEntry {
     this.messageId,
     this.seq,
     this.note,
+    this.id,
+    this.score,
+    this.reason,
+    this.candidateKind,
+    this.pluginId,
+    this.originalSource,
   });
 
   final ContextSection section;
@@ -135,6 +165,25 @@ class TraceEntry {
   final int? seq;
   final String? note;
 
+  /// Memory id / lore id / plugin note id this row refers to (when any).
+  final String? id;
+
+  /// Relevance or recall score, for memory candidates.
+  final double? score;
+
+  /// Machine-readable skip reason: `below_relevance_threshold`, `over_limit`,
+  /// `duplicate_content`, `probability_miss`, `keyword_miss`, `budget`,
+  /// `category_cap`, `branch`, `stale` ...
+  final String? reason;
+
+  /// `memory` / `lore` / `plugin` / `plugin-candidate`.
+  final String? candidateKind;
+
+  final String? pluginId;
+
+  /// Original owner tag before dedupe/normalisation (e.g. shared vs story).
+  final String? originalSource;
+
   Map<String, Object?> toJson() => <String, Object?>{
         'section': section.name,
         'source': source,
@@ -144,7 +193,51 @@ class TraceEntry {
         if (messageId != null) 'messageId': messageId,
         if (seq != null) 'seq': seq,
         if (note != null) 'note': note,
+        if (id != null) 'id': id,
+        if (score != null) 'score': score,
+        if (reason != null) 'reason': reason,
+        if (candidateKind != null) 'candidateKind': candidateKind,
+        if (pluginId != null) 'pluginId': pluginId,
+        if (originalSource != null) 'originalSource': originalSource,
       };
+
+  static TraceEntry fromJson(Map<String, Object?> j) {
+    final String sectionName = (j['section'] ?? '').toString();
+    final String decisionName = (j['decision'] ?? '').toString();
+    return TraceEntry(
+      section: ContextSection.values.firstWhere(
+        (ContextSection s) => s.name == sectionName,
+        orElse: () => ContextSection.narrative,
+      ),
+      source: (j['source'] ?? '').toString(),
+      decision: BlockDecision.values.firstWhere(
+        (BlockDecision d) => d.name == decisionName,
+        orElse: () => BlockDecision.dropped,
+      ),
+      tokens: (j['tokens'] as num?)?.toInt() ?? 0,
+      originalTokens: (j['originalTokens'] as num?)?.toInt(),
+      messageId: j['messageId']?.toString(),
+      seq: (j['seq'] as num?)?.toInt(),
+      note: j['note']?.toString(),
+      id: j['id']?.toString(),
+      score: (j['score'] as num?)?.toDouble(),
+      reason: j['reason']?.toString(),
+      candidateKind: j['candidateKind']?.toString(),
+      pluginId: j['pluginId']?.toString(),
+      originalSource: j['originalSource']?.toString(),
+    );
+  }
+}
+
+/// Destination category a trace entry belongs to (shown in the "why sent"
+/// panel next to the section, without changing the section enum).
+String? traceDestination(TraceEntry e) {
+  if (e.candidateKind == 'plugin' || e.pluginId != null) return 'plugin';
+  if (e.section == ContextSection.lorebook) return 'lore';
+  if (e.source.startsWith('mem.') || e.candidateKind == 'memory') return 'memory';
+  if (e.section == ContextSection.transcript) return 'transcript';
+  if (e.section == ContextSection.playerInput || e.section == ContextSection.ooc) return 'user';
+  return 'system';
 }
 
 /// Rendered message in the final request.
@@ -197,6 +290,31 @@ class GenerationTrace {
         'warnings': warnings,
       };
 
+  /// Inverse of [toJson]. Unknown section/decision names degrade gracefully so
+  /// a trace written by a newer build never breaks an older reader.
+  static GenerationTrace fromJson(Map<String, Object?> j) {
+    final Object? rawEntries = j['entries'];
+    final List<TraceEntry> parsed = <TraceEntry>[];
+    if (rawEntries is List) {
+      for (final Object? raw in rawEntries) {
+        if (raw is Map) {
+          parsed.add(TraceEntry.fromJson(
+            raw.map((Object? k, Object? v) => MapEntry(k.toString(), v)),
+          ));
+        }
+      }
+    }
+    return GenerationTrace(
+      budgetTokens: (j['budgetTokens'] as num?)?.toInt() ?? 0,
+      reservedOutputTokens: (j['reservedOutputTokens'] as num?)?.toInt() ?? 0,
+      entries: parsed,
+      warnings: <String>[
+        for (final Object? w in (j['warnings'] is List ? j['warnings']! as List : const <Object?>[]))
+          w.toString(),
+      ],
+    );
+  }
+
   /// Human-readable summary for the "why was this sent?" panel.
   String summarize() {
     final StringBuffer b = StringBuffer();
@@ -217,6 +335,52 @@ class GenerationTrace {
     }
     return b.toString().trimRight();
   }
+}
+
+/// A structured system note contributed by a plugin (or a feature with plugin
+/// semantics) so the trace can attribute dispatching decisions back to the
+/// plugin and candidate that produced them.
+class PromptNote {
+  const PromptNote({
+    required this.text,
+    this.source = '',
+    this.pluginId,
+    this.pluginName,
+    this.candidateId,
+    this.originalSource,
+    this.order = 0,
+  });
+
+  final String text;
+
+  /// Logical group inside the plugin, e.g. `memory` / `lore` / `preset`.
+  final String source;
+  final String? pluginId;
+  final String? pluginName;
+  final String? candidateId;
+  final String? originalSource;
+  final int order;
+}
+
+/// A memory recall candidate as passed to the compiler for trace diagnostics.
+class MemoryTraceCandidate {
+  const MemoryTraceCandidate({
+    required this.id,
+    required this.layer,
+    required this.reason,
+    required this.selected,
+    this.score = 0,
+    this.contentPreview = '',
+    this.shared = false,
+  });
+
+  final String id;
+  final MemoryLayer layer;
+  final String reason;
+  final bool selected;
+  final double score;
+  final String contentPreview;
+  final bool shared;
 }
 
 /// Everything the compiler needs; all data is fetched by the caller so this stays
@@ -243,6 +407,10 @@ class CompileRequest {
     this.extraSystemNotes = const <String>[],
     this.directorNote,
     this.now,
+    this.knowledge = const <KnowledgeEntry>[],
+    this.awayCharacterIds = const <String>{},
+    this.promptNotes = const <PromptNote>[],
+    this.memoryDiagnostics = const <MemoryTraceCandidate>[],
   });
 
   final Story story;
@@ -287,6 +455,19 @@ class CompileRequest {
   /// Deliberately not baked into the cacheable prefix: passing a fresh `now`
   /// every turn must not change the opening `system` message.
   final DateTime? now;
+
+  /// Per-character knowledge / beliefs visible to the active speaker only.
+  final List<KnowledgeEntry> knowledge;
+
+  /// Characters currently off stage; their private memories/knowledge stay out
+  /// of the prompt and their cast line is marked as absent.
+  final Set<String> awayCharacterIds;
+
+  /// Structured notes (plugins etc.) with attribution.
+  final List<PromptNote> promptNotes;
+
+  /// Full recall candidate list with accept/skip reasons, appended to trace.
+  final List<MemoryTraceCandidate> memoryDiagnostics;
 
   StorySettings get settings => story.settings;
 }
@@ -390,9 +571,36 @@ class ContextCompiler {
     }
 
     // 3. Static blocks, in priority order.
+    //
+    // Transcript protection: the transcript reserve is carved out *before*
+    // optional blocks compete, so memory/lore/plugin blocks can never evict the
+    // whole recent conversation. The reserve only applies when there is a
+    // transcript to protect; an empty history should not idle budget.
+    final bool hasTranscript = req.transcript.any((Message m) =>
+        m.includeInPrompt && !m.deleted && m.content.trim().isNotEmpty);
+    final int transcriptReserve = hasTranscript
+        ? (limit * req.settings.effectiveTranscriptReserveRatio).round()
+        : 0;
+    final int optionalCeiling = math.max(used, limit - transcriptReserve);
+    final Map<String, int> categoryCaps = <String, int>{
+      if (req.settings.memoryBudgetRatio > 0)
+        'memory': (limit * req.settings.memoryBudgetRatio).round(),
+      if (req.settings.loreBudgetRatio > 0)
+        'lore': (limit * req.settings.loreBudgetRatio).round(),
+      if (req.settings.pluginBudgetRatio > 0)
+        'plugin': (limit * req.settings.pluginBudgetRatio).round(),
+    };
+    final Map<String, int> categoryUsed = <String, int>{};
+
+    final int stateLeafCount = groupState(req.state)
+        .fold<int>(0, (int sum, StateGroup g) => sum + g.leaves.length);
+    if (stateLeafCount > 60) {
+      warnings.add('state snapshot truncated to 60/$stateLeafCount leaves (priority: scene, speaker, inventory)');
+    }
+
     final List<ContextBlock> blocks = <ContextBlock>[
       ..._fixedBlocks(req, prefixCtx),
-      ..._loreBlocks(req, prefixCtx),
+      ..._loreBlocks(req, prefixCtx, warnings),
       ..._memoryBlocks(req, prefixCtx),
     ]..sort(_compare);
 
@@ -400,9 +608,46 @@ class ContextCompiler {
         <ContextSection, List<ContextBlock>>{};
 
     for (final ContextBlock b in blocks) {
+      if (b.diagnosticOnly) {
+        entries.add(TraceEntry(
+          section: b.section,
+          source: b.source,
+          decision: BlockDecision.dropped,
+          tokens: 0,
+          originalTokens: 0,
+          note: b.traceNote,
+          reason: b.traceNote,
+          candidateKind: b.budgetGroup,
+          pluginId: b.pluginId,
+        ));
+        continue;
+      }
       final int t = b.tokens(_estimator);
-      if (used + t <= limit) {
+      final String? group = b.budgetGroup;
+      final int? cap = group == null ? null : categoryCaps[group];
+      final int groupUsed = group == null ? 0 : (categoryUsed[group] ?? 0);
+      final int groupRoom = cap == null ? limit : cap - groupUsed;
+      final int ceiling = b.required ? limit : optionalCeiling;
+      if (!b.required && groupRoom <= 0) {
+        entries.add(TraceEntry(
+          section: b.section,
+          source: b.source,
+          decision: BlockDecision.dropped,
+          tokens: 0,
+          originalTokens: t,
+          messageId: b.messageId,
+          seq: b.seq,
+          note: '$group budget cap reached',
+          candidateKind: group,
+          pluginId: b.pluginId,
+        ));
+        continue;
+      }
+      final int effectiveCeiling =
+          b.required ? limit : math.min(ceiling, used + groupRoom);
+      if (used + t <= effectiveCeiling) {
         used += t;
+        if (group != null) categoryUsed[group] = groupUsed + t;
         (keptSections[b.section] ??= <ContextBlock>[]).add(b);
         entries.add(TraceEntry(
           section: b.section,
@@ -411,12 +656,16 @@ class ContextCompiler {
           tokens: t,
           messageId: b.messageId,
           seq: b.seq,
+          note: b.traceNote,
+          candidateKind: group,
+          pluginId: b.pluginId,
         ));
         continue;
       }
       if (b.required) {
         // Safety text is never cut; spend the budget and record the overflow.
         used += t;
+        if (group != null) categoryUsed[group] = groupUsed + t;
         (keptSections[b.section] ??= <ContextBlock>[]).add(b);
         entries.add(TraceEntry(
           section: b.section,
@@ -430,11 +679,13 @@ class ContextCompiler {
       }
       // Optional long-form block: keep its tail, because the end of a digest is
       // the part the model is about to act on.
-      final int room = limit - used;
-      if (room > 120 && b.section == ContextSection.narrative && b.trimOnBudget) {
-        final String cut = _estimator.truncateTail(b.text, room);
+      final int room = math.min(effectiveCeiling, limit) - used;
+      final int trimRoom = math.min(room, groupRoom);
+      if (trimRoom > 120 && b.section == ContextSection.narrative && b.trimOnBudget) {
+        final String cut = _estimator.truncateTail(b.text, trimRoom);
         final int cutTokens = _estimator.estimate(cut);
         used += cutTokens;
+        if (group != null) categoryUsed[group] = groupUsed + cutTokens;
         (keptSections[b.section] ??= <ContextBlock>[]).add(ContextBlock(
           section: b.section,
           text: cut,
@@ -442,6 +693,9 @@ class ContextCompiler {
           messageId: b.messageId,
           seq: b.seq,
           order: b.order,
+          afterTranscript: b.afterTranscript,
+          budgetGroup: b.budgetGroup,
+          pluginId: b.pluginId,
         ));
         entries.add(TraceEntry(
           section: b.section,
@@ -451,9 +705,12 @@ class ContextCompiler {
           originalTokens: t,
           messageId: b.messageId,
           seq: b.seq,
-          note: 'budget remaining $room',
+          note: 'budget remaining $trimRoom${cap != null ? ' ($group cap)' : ''}',
+          candidateKind: group,
+          pluginId: b.pluginId,
         ));
       } else {
+        final String reason = groupRoom < room ? 'category_cap:$group' : 'budget';
         entries.add(TraceEntry(
           section: b.section,
           source: b.source,
@@ -462,8 +719,32 @@ class ContextCompiler {
           originalTokens: t,
           messageId: b.messageId,
           seq: b.seq,
+          reason: reason,
+          note: b.traceNote ?? (group != null ? '$group budget: $reason' : null),
+          candidateKind: group,
+          pluginId: b.pluginId,
         ));
       }
+    }
+
+    // Memory recall candidates that never became blocks (filtered by relevance,
+    // limit, duplicate hash, branch, etc.) still appear in the trace so the
+    // "why wasn't this used?" question has an answer.
+    for (final MemoryTraceCandidate c in req.memoryDiagnostics) {
+      if (c.selected) continue;
+      entries.add(TraceEntry(
+        section: ContextSection.narrative,
+        source: c.shared ? 'mem.shared.${c.layer.name}' : 'mem.${c.layer.name}',
+        decision: BlockDecision.dropped,
+        tokens: 0,
+        originalTokens: 0,
+        note: c.reason,
+        id: c.id,
+        score: c.score,
+        reason: c.reason,
+        candidateKind: 'memory',
+        originalSource: c.shared ? 'shared' : 'story',
+      ));
     }
 
     // 4. Transcript, newest first: keep the freshest turns, drop the oldest, and
@@ -546,6 +827,11 @@ class ContextCompiler {
 
     messages.addAll(_insertAtDepth(_mergePieces(pieces), keptSections));
 
+    // Volatile summaries (scene/arc/immediate) go after the transcript and
+    // before the player's newest line, keeping the static prefix cacheable.
+    final String tail = _renderTail(keptSections);
+    if (tail.isNotEmpty) messages.add(PromptMessage('system', tail));
+
     // Player input is the last user turn, and appears exactly once — when the
     // transcript already ends on a player line the two are merged rather than
     // sent as two consecutive user turns.
@@ -595,9 +881,28 @@ class ContextCompiler {
     final List<ContextBlock> blocks = <ContextBlock>[
       for (final List<ContextBlock> list in kept.values)
         for (final ContextBlock b in list)
-          if (b.atDepth == null) b,
+          if (b.atDepth == null && !b.afterTranscript) b,
     ];
     blocks.sort((ContextBlock a, ContextBlock b) {
+      final int bySlot = a.slot.compareTo(b.slot);
+      if (bySlot != 0) return bySlot;
+      return a.order.compareTo(b.order);
+    });
+    return blocks
+        .map((ContextBlock blk) => blk.text.trim())
+        .where((String t) => t.isNotEmpty)
+        .join('\n\n');
+  }
+
+  String _renderTail(Map<ContextSection, List<ContextBlock>> kept) {
+    final List<ContextBlock> blocks = <ContextBlock>[
+      for (final List<ContextBlock> list in kept.values)
+        for (final ContextBlock b in list)
+          if (b.atDepth == null && b.afterTranscript) b,
+    ];
+    blocks.sort((ContextBlock a, ContextBlock b) {
+      final int byPriority = a.section.priority.compareTo(b.section.priority);
+      if (byPriority != 0) return byPriority;
       final int bySlot = a.slot.compareTo(b.slot);
       if (bySlot != 0) return bySlot;
       return a.order.compareTo(b.order);
@@ -775,6 +1080,20 @@ class ContextCompiler {
       text: applyMacros(_worldFacts(req), ctx),
     ));
 
+    // Knowledge is stable per scene / active speaker, so it belongs in the
+    // cacheable prefix right before the state snapshot.
+    final String knowledgeText = _knowledgeBlock(req);
+    if (knowledgeText.isNotEmpty) {
+      out.add(ContextBlock(
+        section: ContextSection.worldFacts,
+        source: 'knowledge.${req.activeSpeaker?.name ?? 'narrator'}',
+        slot: _Slot.stateSnapshot,
+        order: -2,
+        text: applyMacros(knowledgeText, ctx),
+        traceNote: 'speaker-scoped knowledge / secrets',
+      ));
+    }
+
     final String stateText = _stateSnapshot(req);
     if (stateText.isNotEmpty) {
       out.add(ContextBlock(
@@ -782,6 +1101,18 @@ class ContextCompiler {
         source: 'state',
         slot: _Slot.stateSnapshot,
         text: applyMacros(stateText, ctx),
+      ));
+    }
+
+    final String dynamicState = _dynamicSpeakerState(req);
+    if (dynamicState.isNotEmpty) {
+      out.add(ContextBlock(
+        section: ContextSection.stateSnapshot,
+        source: 'state.dynamic',
+        slot: _Slot.stateSnapshot,
+        order: 5,
+        text: applyMacros(dynamicState, ctx),
+        traceNote: 'active speaker state variables',
       ));
     }
 
@@ -840,6 +1171,31 @@ class ContextCompiler {
       ));
     }
 
+    // Plugin-contributed notes carry their owning plugin id so trace entries
+    // and the preview can answer "which plugin put this here?".
+    for (int i = 0; i < req.promptNotes.length; i += 1) {
+      final PromptNote note = req.promptNotes[i];
+      final String text = applyMacros(note.text.trim(), ctx);
+      if (text.isEmpty) continue;
+      final String pluginId = note.pluginId ?? '';
+      final String pluginSource = note.source.trim();
+      final String pluginTag = pluginId.isEmpty
+          ? ''
+          : (pluginSource.isEmpty ? pluginId : '$pluginId:$pluginSource');
+      final String noteSource = note.source.trim();
+      final String noteKey = noteSource.isEmpty ? '$i' : '$noteSource.$i';
+      out.add(ContextBlock(
+        section: ContextSection.narrative,
+        source: 'note.$noteKey',
+        slot: _Slot.authorNote,
+        text: text,
+        order: 60 + i + note.order,
+        budgetGroup: 'plugin',
+        pluginId: note.pluginId,
+        traceNote: pluginTag.isEmpty ? null : 'plugin=$pluginTag',
+      ));
+    }
+
     // The transcript is not a static block: it renders as real chat turns below.
     return out;
   }
@@ -848,8 +1204,31 @@ class ContextCompiler {
   ///
   /// `at_depth` entries travel as ordinary budgeted blocks but render as their
   /// own `system` message inside the transcript, so `_renderPrefix` skips them.
-  List<ContextBlock> _loreBlocks(CompileRequest req, MacroContext ctx) {
+  List<ContextBlock> _loreBlocks(CompileRequest req, MacroContext ctx, List<String> warnings) {
     if (req.lore.isEmpty) return const <ContextBlock>[];
+
+    // Scan the same text the model will see once: recent transcript, player
+    // input, and (optionally) state/scene/present names/memory summaries so a
+    // location or NPC named only in the state panel still triggers lore.
+    final StringBuffer extra = StringBuffer();
+    if (req.settings.lorebookScanState) {
+      for (final StateGroup group in groupState(req.state)) {
+        for (final StateLeaf leaf in group.leaves) {
+          extra.write(' ${leaf.path} ${leaf.text}');
+        }
+      }
+      for (final Character c in req.characters) {
+        if (c.isNarrator || req.awayCharacterIds.contains(c.id)) continue;
+        extra.write(' ${c.name} ${c.aliases.join(' ')}');
+      }
+      for (final MemoryRecord m in <MemoryRecord>[
+        ...req.sharedMemories,
+        ...req.memories,
+      ]) {
+        if (m.stale || m.isSuperseded) continue;
+        extra.write(' ${m.content}');
+      }
+    }
 
     final LoreScanResult scan = scanLore(
       entries: req.lore,
@@ -857,6 +1236,7 @@ class ContextCompiler {
       playerInput: req.playerInput,
       scanDepth: req.settings.lorebookScanDepth,
       seedSeq: _seedSeq(req),
+      extraText: extra.toString(),
     );
 
     final List<ContextBlock> out = <ContextBlock>[];
@@ -870,9 +1250,26 @@ class ContextCompiler {
           slot: slot,
           atDepth: atDepth,
           required: e.constant && e.priority >= 5,
+          budgetGroup: 'lore',
           text: applyMacros('[${e.title}]\n${e.content}', ctx),
         ));
       }
+    }
+
+    for (final LoreSkip skip in scan.skipped) {
+      if (skip.reason == 'probability_miss') {
+        warnings.add('lore "${skip.title}" was rolled out (probability)');
+      }
+      out.add(ContextBlock(
+        section: ContextSection.lorebook,
+        source: 'lore.scan:${skip.title}',
+        order: 900,
+        slot: _Slot.loreAfterNote,
+        text: '',
+        traceNote: skip.reason,
+        budgetGroup: 'lore',
+        diagnosticOnly: true,
+      ));
     }
 
     add(scan.beforeChar, _Slot.loreBeforeChar);
@@ -897,23 +1294,112 @@ class ContextCompiler {
 
   List<ContextBlock> _memoryBlocks(CompileRequest req, MacroContext ctx) {
     final List<ContextBlock> out = <ContextBlock>[];
-    for (int i = 0; i < req.sharedMemories.length; i += 1) {
-      final MemoryRecord m = req.sharedMemories[i];
-      final String body = applyMacros('· ${m.content}', ctx);
+    final Set<String> seenHashes = <String>{};
+
+    String renderBody(MemoryRecord m, {bool withSeq = false}) {
+      final String statusTag = m.needsConfirmation
+          ? (m.status == MemoryStatus.pending ? '【待确认】' : '【存在冲突版本】')
+          : '';
+      final String seq = withSeq && m.fromSeq != null
+          ? '（seq ${m.fromSeq}-${m.toSeq ?? m.fromSeq}）'
+          : '';
+      final String content = m.content.trim().replaceAll('\n', '\n  ');
+      return applyMacros('· $statusTag$content$seq', ctx);
+    }
+
+    int layerOrder(MemoryLayer layer) => switch (layer) {
+          MemoryLayer.canon => 0,
+          MemoryLayer.arc => 1,
+          MemoryLayer.scene => 2,
+          MemoryLayer.immediate => 3,
+        };
+
+    final List<MemoryRecord> shared = <MemoryRecord>[];
+    for (final MemoryRecord m in req.sharedMemories) {
+      if (m.stale || m.isSuperseded) continue;
+      if (m.cognition == CognitionLayer.character &&
+          (req.activeSpeaker == null || m.characterId != req.activeSpeaker!.id)) {
+        continue;
+      }
+      if (m.cognition == CognitionLayer.character &&
+          m.characterId != null &&
+          req.awayCharacterIds.contains(m.characterId)) {
+        continue;
+      }
+      if (!seenHashes.add(m.contentHash)) continue;
+      shared.add(m);
+    }
+    shared.sort((MemoryRecord a, MemoryRecord b) {
+      final int byLayer = layerOrder(a.layer).compareTo(layerOrder(b.layer));
+      if (byLayer != 0) return byLayer;
+      return a.createdAt.compareTo(b.createdAt);
+    });
+    for (int i = 0; i < shared.length; i += 1) {
+      final MemoryRecord m = shared[i];
+      final bool stablePrefix = m.layer == MemoryLayer.canon || m.pinned;
+      final String body = renderBody(m);
       out.add(ContextBlock(
         section: ContextSection.narrative,
         source: 'mem.shared.${m.layer.name}',
         order: i,
+        slot: _Slot.narrative,
+        budgetGroup: 'memory',
+        afterTranscript: !stablePrefix,
         text: i == 0 ? '【角色长期记忆（跨故事共享）】\n$body' : body,
+        traceNote: 'shared from ${m.ownerCharacterId ?? 'character'}',
       ));
     }
-    for (int i = 0; i < req.memories.length; i += 1) {
-      final MemoryRecord m = req.memories[i];
+
+    final List<MemoryRecord> storyMemories = <MemoryRecord>[];
+    for (final MemoryRecord m in req.memories) {
+      if (m.stale || m.isSuperseded) continue;
+      if (m.cognition == CognitionLayer.character &&
+          m.characterId != null &&
+          req.awayCharacterIds.contains(m.characterId)) {
+        continue;
+      }
+      if (!seenHashes.add(m.contentHash)) continue;
+      storyMemories.add(m);
+    }
+    storyMemories.sort((MemoryRecord a, MemoryRecord b) {
+      final int byLayer = layerOrder(a.layer).compareTo(layerOrder(b.layer));
+      if (byLayer != 0) return byLayer;
+      final int byPinned = (b.pinned ? 1 : 0).compareTo(a.pinned ? 1 : 0);
+      if (byPinned != 0) return byPinned;
+      final int byImportance = b.importance.compareTo(a.importance);
+      if (byImportance != 0) return byImportance;
+      return (a.fromSeq ?? 0).compareTo(b.fromSeq ?? 0);
+    });
+
+    bool canonHeaderEmitted = false;
+    String? lastHeaderLayer;
+    for (int i = 0; i < storyMemories.length; i += 1) {
+      final MemoryRecord m = storyMemories[i];
+      final bool stablePrefix = m.layer == MemoryLayer.canon || m.pinned;
+      final String? header = m.layer == MemoryLayer.canon
+          ? (canonHeaderEmitted ? null : '【正史（用户确认，不可违背）】')
+          : m.layer == MemoryLayer.arc
+              ? (lastHeaderLayer == 'arc' ? null : '【故事弧摘要】')
+              : m.layer == MemoryLayer.scene
+                  ? (lastHeaderLayer == 'scene' ? null : '【场景摘要】')
+                  : m.layer == MemoryLayer.immediate
+                      ? (lastHeaderLayer == 'immediate' ? null : '【最近交流摘要】')
+                      : null;
+      if (m.layer == MemoryLayer.canon) {
+        canonHeaderEmitted = true;
+      } else {
+        lastHeaderLayer = m.layer.name;
+      }
+      final String body = renderBody(m, withSeq: true);
       out.add(ContextBlock(
         section: ContextSection.narrative,
         source: 'mem.${m.layer.name}',
         order: 10 + i,
-        text: applyMacros('· ${m.content}', ctx),
+        slot: _Slot.narrative,
+        budgetGroup: 'memory',
+        afterTranscript: !stablePrefix,
+        text: header == null ? body : '$header\n$body',
+        traceNote: m.pinned ? 'pinned' : null,
       ));
     }
     return out;
@@ -935,6 +1421,10 @@ class ContextCompiler {
     b.writeln('6. 结尾停在一个可回应的动作、话语或悬念上，把下一步留给玩家；不要总结或预告后续剧情。');
     int n = 7;
     b.writeln('$n. 角色一致性优先：姓名、别名、身份、外貌、关系、目标、禁区与口吻须与前文和档案一致，核心角色不可被配角顶替；冲突时以世界规则、世界大纲和已提交状态为准。');
+    n += 1;
+    b.writeln('$n. 信息权限：每个角色只知道其知识范围与亲眼所见，不得让配角全知；冲突时按「当前状态快照 > 正史/角色设定 > 场景与剧情摘要」的优先级判断，较新的已提交状态覆盖旧摘要。');
+    n += 1;
+    b.writeln('$n. 已离场/不在场的角色不主动出场、不隔空喊话；需要其出现时先用合理理由让其返回，或以电话/传讯等符合世界观的方式交代。');
     n += 1;
     final List<String> banned = req.style?.bannedPhrases ?? const <String>[];
     if (banned.isNotEmpty) {
@@ -995,26 +1485,36 @@ path 只能使用字母、数字、下划线与短横线组成的层级路径。
     if (cast.isNotEmpty) {
       b.writeln('\n登场角色（按重要度排序；姓名、别名、外貌、禁区与口吻必须全程一致）：');
       final Character? speaker = req.activeSpeaker;
+      bool isAway(Character c) => req.awayCharacterIds.contains(c.id);
+      String lineFor(Character c, {bool full = true, bool withExamples = true}) {
+        if (isAway(c)) {
+          return '【离场/不在场】${CastDossier.compact(c)}（本回合不主动出场）';
+        }
+        return full
+            ? CastDossier.full(c, withExamples: withExamples)
+            : CastDossier.compact(c);
+      }
+
       if (speaker != null && cast.any((Character c) => c.id == speaker.id)) {
         b.writeln('【本回合主视角角色 — 必须保持其口吻与行为逻辑】');
-        b.writeln(CastDossier.full(speaker, withExamples: true));
+        b.writeln(lineFor(speaker, withExamples: true));
         for (final Character c in cast) {
           if (c.id == speaker.id) continue;
           if (c.importance >= 4) {
-            b.writeln(CastDossier.full(c, withExamples: c.importance >= 5));
+            b.writeln(lineFor(c, withExamples: c.importance >= 5));
           } else {
-            b.writeln(CastDossier.compact(c));
+            b.writeln(lineFor(c, full: false));
           }
         }
       } else {
         int expanded = 0;
         for (final Character c in cast) {
-          final bool full = c.importance >= 4 && expanded < 3;
+          final bool full = c.importance >= 4 && expanded < 3 && !isAway(c);
           if (full) {
             expanded += 1;
-            b.writeln(CastDossier.full(c, withExamples: c.importance >= 4 && expanded <= 2));
+            b.writeln(lineFor(c, withExamples: c.importance >= 4 && expanded <= 2));
           } else {
-            b.writeln(CastDossier.compact(c));
+            b.writeln(lineFor(c, full: false));
           }
         }
       }
@@ -1033,16 +1533,108 @@ path 只能使用字母、数字、下划线与短横线组成的层级路径。
     if (st.root.isEmpty) return '';
     final List<StateGroup> groups = groupState(st);
     if (groups.isEmpty) return '';
+    final Character? speaker = req.activeSpeaker;
+    final int leafLimit = 60;
     final List<String> lines = <String>[];
+    // Prioritise what the narrator needs this turn: scene, speaker variables,
+    // then inventory and everything else. Every line still carries its real
+    // patchable path.
+    int priority(StateLeaf leaf) {
+      final String p = leaf.path;
+      if (p.startsWith('scene.') || p == 'scene') return 0;
+      if (speaker != null &&
+          (p.contains(speaker.name) ||
+              (speaker.id.isNotEmpty && p.contains(speaker.id)))) {
+        return 1;
+      }
+      if (p.startsWith('inventory.') || p.startsWith('items.')) return 2;
+      return 3;
+    }
+
+    final List<StateLeaf> allLeaves = <StateLeaf>[
+      for (final StateGroup g in groups) ...g.leaves,
+    ];
+    final Map<String, int> originalIndex = <String, int>{
+      for (int i = 0; i < allLeaves.length; i += 1) allLeaves[i].path: i,
+    };
+    final List<StateLeaf> ordered = List<StateLeaf>.of(allLeaves)
+      ..sort((StateLeaf a, StateLeaf b) {
+        final int byPriority = priority(a).compareTo(priority(b));
+        if (byPriority != 0) return byPriority;
+        return (originalIndex[a.path] ?? 0).compareTo(originalIndex[b.path] ?? 0);
+      });
+    final List<StateLeaf> kept = ordered.take(leafLimit).toList(growable: false);
+    final Set<String> keptPaths = kept.map((StateLeaf e) => e.path).toSet();
     for (final StateGroup group in groups) {
+      final List<StateLeaf> groupLeaves = group.leaves
+          .where((StateLeaf leaf) => keptPaths.contains(leaf.path))
+          .toList(growable: false);
+      if (groupLeaves.isEmpty) continue;
       lines.add('## ${group.label}');
-      for (final StateLeaf leaf in group.leaves) {
+      for (final StateLeaf leaf in groupLeaves) {
         // `path: value` — the path is what the model has to echo back in a
         // patch, so it is never traded for a prettier label.
         lines.add('- ${leaf.path}: ${leaf.text}');
       }
     }
-    return '# 当前世界状态（v${st.revision}）\n${lines.take(60).join('\n')}';
+    final StringBuffer out = StringBuffer('# 当前世界状态（v${st.revision}）');
+    if (allLeaves.length > kept.length) {
+      out.write('\n（状态共 ${allLeaves.length} 项，此处仅列出前 ${kept.length} 项；其余仍可读取/回写）');
+    }
+    if (lines.isNotEmpty) out.write('\n${lines.join('\n')}');
+    return out.toString();
+  }
+
+  /// Knowledge/secrets scoped to the active speaker. Other characters' private
+  /// knowledge never enters the prompt; objective facts are already in world
+  /// facts / state.
+  String _knowledgeBlock(CompileRequest req) {
+    final Character? speaker = req.activeSpeaker;
+    if (speaker == null || req.knowledge.isEmpty) return '';
+    final List<KnowledgeEntry> own = req.knowledge
+        .where((KnowledgeEntry k) => k.characterId == speaker.id)
+        .toList(growable: false);
+    if (own.isEmpty) return '';
+    final StringBuffer b = StringBuffer();
+    b.writeln('# ${speaker.name} 的知识与认知（仅该角色知晓，其他角色不得无故引用）');
+    for (final KnowledgeEntry k in own.take(24)) {
+      final String certainty = (k.certainty * 100).round().toString();
+      final String secretTag = k.secret ? '【秘密·不可主动暴露】' : '';
+      final String subject = k.subject.trim().isEmpty ? '' : '${k.subject}：';
+      b.writeln('- $secretTag[$certainty%] $subject${k.statement}'
+          '${k.knownSinceSeq == null ? '' : '（seq ${k.knownSinceSeq} 起）'}');
+    }
+    return b.toString().trimRight();
+  }
+
+  /// Current dynamic values for the active speaker, pulled from the state tree
+  /// (e.g. `characters.<name|id>.*`). State wins over stale summaries.
+  String _dynamicSpeakerState(CompileRequest req) {
+    final Character? speaker = req.activeSpeaker;
+    if (speaker == null) return '';
+    final Object? node = req.state.read('characters.${speaker.name}') ??
+        req.state.read('characters.${speaker.id}');
+    if (node == null) return '';
+    final List<String> lines = <String>[];
+    final String prefix = req.state.read('characters.${speaker.name}') != null
+        ? 'characters.${speaker.name}'
+        : 'characters.${speaker.id}';
+    void walk(Object? value, String path) {
+      if (value is Map) {
+        for (final MapEntry<Object?, Object?> e in value.entries) {
+          walk(e.value, '$path.${e.key}');
+        }
+      } else if (value is List) {
+        lines.add('- $path: ${value.join('、')}');
+      } else if (value != null) {
+        lines.add('- $path: $value');
+      }
+    }
+
+    walk(node, prefix);
+    if (lines.isEmpty) return '';
+    return '# 本回合视角角色当前状态（${speaker.name}，以状态为准，覆盖旧摘要）\n'
+        '${lines.take(20).join('\n')}';
   }
 }
 

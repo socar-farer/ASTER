@@ -10,7 +10,9 @@ import '../domain/asset.dart';
 import '../domain/image_task.dart';
 import '../domain/memory.dart';
 import '../domain/message.dart';
+import '../domain/message_swipe.dart';
 import '../domain/narrative.dart';
+import '../domain/narrative_segments.dart';
 import '../domain/outline.dart';
 import '../domain/plugin.dart';
 import '../domain/story.dart';
@@ -23,6 +25,21 @@ import 'app_runtime.dart';
 import 'backup_codec.dart';
 
 /// Everything needed to rebuild one story outside this app.
+/// One branch (with its transcript and head state) inside a story export.
+class BranchExport {
+  const BranchExport({
+    required this.branch,
+    required this.messages,
+    required this.state,
+    required this.isActive,
+  });
+
+  final Branch branch;
+  final List<Message> messages;
+  final StoryState state;
+  final bool isActive;
+}
+
 class StoryExport {
   StoryExport({
     required this.story,
@@ -43,6 +60,14 @@ class StoryExport {
     this.outline,
     this.outlineNodes = const <OutlineNode>[],
     this.worldLore = const <LoreEntry>[],
+    this.branches = const <BranchExport>[],
+    this.knowledge = const <KnowledgeEntry>[],
+    this.offscreen = const <OffscreenEvent>[],
+    this.allThreads = const <NarrativeThread>[],
+    this.beats = const <NarrativeBeat>[],
+    this.memoryPrefs = const <String, Object?>{},
+    this.swipesByMessage = const <String, List<Map<String, Object?>>>{},
+    this.revisionsByMessage = const <String, List<Map<String, Object?>>>{},
   });
 
   final Story story;
@@ -75,6 +100,26 @@ class StoryExport {
 
   /// World lorebook + story overrides, so a restored story keeps its book.
   final List<LoreEntry> worldLore;
+
+  /// Every branch with its own transcript/head state. Empty means legacy
+  /// single-branch export (`branch` + `messages` + `state` above).
+  final List<BranchExport> branches;
+
+  /// Per-character knowledge / secrets, knowledge-scoped offscreen events and
+  /// every narrative thread/beat, so a restore does not leave the story
+  /// half-empty (only the active transcript used to survive).
+  final List<KnowledgeEntry> knowledge;
+  final List<OffscreenEvent> offscreen;
+  final List<NarrativeThread> allThreads;
+  final List<NarrativeBeat> beats;
+
+  /// Story-level memory preferences: shared inheritance switch and exclusions.
+  final Map<String, Object?> memoryPrefs;
+
+  /// Per-message candidate swipes and edit history, keyed by message id.
+  final Map<String, List<Map<String, Object?>>> swipesByMessage;
+  final Map<String, List<Map<String, Object?>>> revisionsByMessage;
+
   final DateTime exportedAt;
   final String appVersion;
 
@@ -102,9 +147,62 @@ class StoryExport {
     return null;
   }
 
+  Map<String, Object?> _messageJson(Message m) => <String, Object?>{
+        'id': m.id,
+        'seq': m.seq,
+        'role': m.role.name,
+        'kind': m.kind.name,
+        'speaker': _speakerName(m),
+        'characterName': _castNameById(m.characterId),
+        'content': m.content,
+        'createdAt': m.createdAt.toIso8601String(),
+        'edited': m.edited,
+        'deleted': m.deleted,
+        'version': m.version,
+        'includeInPrompt': m.includeInPrompt,
+        'reasoning': m.reasoning,
+        'segments': segmentsToJson(m.segments),
+        'meta': m.meta,
+        'images': m.imagePaths,
+        'activeSwipeIndex': m.activeSwipeIndex,
+        'swipes': swipesByMessage[m.id] ?? const <Object?>[],
+        'revisions': revisionsByMessage[m.id] ?? const <Object?>[],
+      };
+
+  Map<String, Object?> _memoryJson(MemoryRecord m, {bool shared = false}) =>
+      <String, Object?>{
+        'id': m.id,
+        'branchId': m.branchId,
+        'layer': m.layer.name,
+        'cognition': m.cognition.name,
+        'content': m.content,
+        'fromSeq': m.fromSeq,
+        'toSeq': m.toSeq,
+        'importance': m.importance,
+        'pinned': m.pinned,
+        'stale': m.stale,
+        'scope': m.scope.name,
+        'characterId': m.characterId,
+        'characterName': _castNameById(m.characterId),
+        'ownerCharacterId': m.ownerCharacterId,
+        'ownerName': _charName(m.ownerCharacterId),
+        'sourceStoryId': m.sourceStoryId,
+        'sourceBranchId': m.sourceBranchId,
+        'sourceMessageId': m.sourceMessageId,
+        'sourceTurnId': m.sourceTurnId,
+        'conflictKey': m.conflictKey,
+        'status': m.status.name,
+        'tags': m.tags,
+        'meta': m.meta,
+        'supersedesId': m.supersedesId,
+        'createdAt': m.createdAt.toIso8601String(),
+        'updatedAt': (m.updatedAt ?? m.createdAt).toIso8601String(),
+        if (shared) 'ownerKey': m.ownerCharacterId,
+      };
+
   Map<String, Object?> toJson() => <String, Object?>{
         'format': 'aster.story',
-        'formatVersion': 1,
+        'formatVersion': 3,
         'appVersion': appVersion,
         'exportedAt': exportedAt.toUtc().toIso8601String(),
         'story': <String, Object?>{
@@ -158,6 +256,8 @@ class StoryExport {
                     'characterName': _castNameById(e.characterId),
                     'storyScoped': e.storyId != null,
                     'worldview': e.id == WorldDao.worldviewId(world.id),
+                    'sourceKind': e.sourceKind,
+                    'sourceRef': e.sourceRef,
                   })
               .toList(growable: false),
           'persona': persona == null
@@ -172,53 +272,79 @@ class StoryExport {
           'headVersion': branch.headVersion,
         },
         'state': state.toJson(),
-        'messages': messages
-            .map((Message m) => <String, Object?>{
-                  'seq': m.seq,
-                  'role': m.role.name,
-                  'kind': m.kind.name,
-                  'speaker': _speakerName(m),
-                  'content': m.content,
-                  'createdAt': m.createdAt.toIso8601String(),
-                  'edited': m.edited,
-                  'images': m.imagePaths,
-                })
-            .toList(growable: false),
-        'memories': memories
-            .map((MemoryRecord m) => <String, Object?>{
-                  'layer': m.layer.name,
-                  'cognition': m.cognition.name,
-                  'content': m.content,
-                  'fromSeq': m.fromSeq,
-                  'toSeq': m.toSeq,
-                  'importance': m.importance,
-                  'pinned': m.pinned,
-                  'scope': m.scope.name,
-                  'characterId': m.characterId,
-                  'ownerCharacterId': m.ownerCharacterId,
-                  'conflictKey': m.conflictKey,
-                  'status': m.status.name,
-                  'tags': m.tags,
-                  'createdAt': m.createdAt.toIso8601String(),
-                })
-            .toList(growable: false),
-        'sharedMemories': <Object?>[
-          for (final MemoryRecord m in sharedMemories)
+        'messages': messages.map(_messageJson).toList(growable: false),
+        'branches': <Object?>[
+          for (final BranchExport entry in branches)
             <String, Object?>{
-              'layer': m.layer.name,
-              'cognition': m.cognition.name,
-              'content': m.content,
-              'importance': m.importance,
-              'pinned': m.pinned,
-              'status': m.status.name,
-              'conflictKey': m.conflictKey,
-              'tags': m.tags,
-              'ownerName': _charName(m.ownerCharacterId),
-              'ownerKey': m.ownerCharacterId,
-              'sourceBranchId': m.sourceBranchId,
-              'createdAt': m.createdAt.toIso8601String(),
+              'id': entry.branch.id,
+              'name': entry.branch.name,
+              'isMain': entry.branch.isMain,
+              'isActive': entry.isActive,
+              'archived': entry.branch.archived,
+              'headVersion': entry.branch.headVersion,
+              'createdAt': entry.branch.createdAt.toIso8601String(),
+              'state': entry.state.toJson(),
+              'messages': entry.messages.map(_messageJson).toList(growable: false),
             },
         ],
+        'memories': memories
+            .map((MemoryRecord m) => _memoryJson(m))
+            .toList(growable: false),
+        'sharedMemories': <Object?>[
+          for (final MemoryRecord m in sharedMemories) _memoryJson(m, shared: true),
+        ],
+        'knowledge': <Object?>[
+          for (final KnowledgeEntry k in knowledge)
+            <String, Object?>{
+              'characterName': _castNameById(k.characterId),
+              'subject': k.subject,
+              'statement': k.statement,
+              'certainty': k.certainty,
+              'knownSinceSeq': k.knownSinceSeq,
+              'secret': k.secret,
+              'createdAt': k.createdAt.toIso8601String(),
+            },
+        ],
+        'offscreen': <Object?>[
+          for (final OffscreenEvent e in offscreen)
+            <String, Object?>{
+              'threadId': e.threadId,
+              'actorId': e.actorId,
+              'actorName': _castNameById(e.actorId),
+              'description': e.description,
+              'dueSeq': e.dueSeq,
+              'resolved': e.resolved,
+              'createdAt': e.createdAt.toIso8601String(),
+            },
+        ],
+        'narrativeThreads': <Object?>[
+          for (final NarrativeThread t in allThreads)
+            <String, Object?>{
+              'id': t.id,
+              'title': t.title,
+              'summary': t.summary,
+              'status': t.status.name,
+              'priority': t.priority,
+              'openedSeq': t.openedSeq,
+              'closedSeq': t.closedSeq,
+              'stakes': t.stakes,
+              'nextBeatHint': t.nextBeatHint,
+              'tags': t.tags,
+              'createdAt': t.createdAt.toIso8601String(),
+            },
+        ],
+        'narrativeBeats': <Object?>[
+          for (final NarrativeBeat b in beats)
+            <String, Object?>{
+              'threadId': b.threadId,
+              'kind': b.kind.name,
+              'note': b.note,
+              'seq': b.seq,
+              'turnId': b.turnId,
+              'createdAt': b.createdAt.toIso8601String(),
+            },
+        ],
+        'memoryPrefs': memoryPrefs,
         'assets': <Object?>[
           for (final ArtAsset a in assets)
             <String, Object?>{
@@ -381,21 +507,13 @@ class BackupService {
 
   static const int _defaultIterations = BackupCodec.defaultIterations;
 
-  StoryExport exportStory(String storyId, {bool includeDeleted = false}) {
-    final Story? story = runtime.stories.byId(storyId);
-    if (story == null) throw AppException(FailureKind.storage, '故事不存在');
-    final Branch? branch = story.activeBranchId == null
-        ? runtime.stories.mainBranch(story.id)
-        : runtime.stories.branchById(story.activeBranchId!);
-    if (branch == null) throw AppException(FailureKind.storage, '故事没有分支');
-    final World? world = runtime.worlds.byId(story.worldId);
-
+  List<Message> _allMessages(String branchId, {bool includeDeleted = false}) {
     final List<Message> messages = <Message>[];
     int cursor = kSeqInfinity;
     while (true) {
       final List<Message> page = runtime.messages
           .pageBefore(
-            branchId: branch.id,
+            branchId: branchId,
             beforeSeq: cursor,
             limit: 400,
             includeDeleted: includeDeleted,
@@ -405,6 +523,58 @@ class BackupService {
       messages.insertAll(0, page.reversed);
       cursor = page.last.seq;
       if (page.length < 400) break;
+    }
+    return messages;
+  }
+
+  StoryExport exportStory(String storyId, {bool includeDeleted = true}) {
+    final Story? story = runtime.stories.byId(storyId);
+    if (story == null) throw AppException(FailureKind.storage, '故事不存在');
+    final Branch? branch = story.activeBranchId == null
+        ? runtime.stories.mainBranch(story.id)
+        : runtime.stories.branchById(story.activeBranchId!);
+    if (branch == null) throw AppException(FailureKind.storage, '故事没有分支');
+    final World? world = runtime.worlds.byId(story.worldId);
+
+    final List<Message> messages = _allMessages(branch.id, includeDeleted: includeDeleted);
+    final List<Branch> allBranches = runtime.stories.branches(story.id, includeArchived: true);
+    final List<BranchExport> branchExports = <BranchExport>[
+      for (final Branch b in allBranches)
+        BranchExport(
+          branch: b,
+          messages: b.id == branch.id
+              ? messages
+              : _allMessages(b.id, includeDeleted: includeDeleted),
+          state: runtime.states.latest(b.id) ?? StoryState(<String, Object?>{}),
+          isActive: b.id == branch.id,
+        ),
+    ];
+    final Map<String, List<Map<String, Object?>>> swipesByMessage =
+        <String, List<Map<String, Object?>>>{};
+    final Map<String, List<Map<String, Object?>>> revisionsByMessage =
+        <String, List<Map<String, Object?>>>{};
+    for (final BranchExport entry in branchExports) {
+      for (final Message m in entry.messages) {
+        swipesByMessage[m.id] = <Map<String, Object?>>[
+          for (final MessageSwipe s in runtime.swipes.forMessage(m.id))
+            <String, Object?>{
+              'swipeIndex': s.swipeIndex,
+              'content': s.content,
+              'segments': segmentsToJson(s.segments),
+              'reasoning': s.reasoning,
+              'createdAt': s.createdAt.toIso8601String(),
+            },
+        ];
+        revisionsByMessage[m.id] = <Map<String, Object?>>[
+          for (final MessageRevision r in runtime.messages.revisions(m.id))
+            <String, Object?>{
+              'content': r.content,
+              'reason': r.reason,
+              'editedBy': r.editedBy.name,
+              'createdAt': r.createdAt.toIso8601String(),
+            },
+        ];
+      }
     }
 
     final List<Character> cast = runtime.worlds.characters(story.worldId);
@@ -419,6 +589,15 @@ class BackupService {
         shared[m.id] = m;
       }
     }
+    final List<NarrativeThread> allThreads = runtime.narrative.threads(
+      story.id,
+      statuses: ThreadStatus.values.toSet(),
+      limit: 1000,
+    );
+    final List<NarrativeBeat> beats = <NarrativeBeat>[
+      for (final NarrativeThread t in allThreads)
+        ...runtime.narrative.beats(t.id, limit: 500),
+    ];
 
     return StoryExport(
       story: story,
@@ -437,6 +616,17 @@ class BackupService {
       outline: runtime.outlineService.outline(storyId),
       outlineNodes: runtime.outlineService.nodes(storyId),
       worldLore: runtime.worlds.lore(story.worldId, storyId: story.id, onlyEnabled: false),
+      branches: branchExports,
+      knowledge: runtime.knowledge.forStory(story.id),
+      offscreen: runtime.narrative.due(story.id, kSeqInfinity, limit: 1000),
+      allThreads: allThreads,
+      beats: beats,
+      memoryPrefs: <String, Object?>{
+        'inheritsShared': runtime.memory.storyInheritsShared(story.id),
+        'excludedSharedIds': runtime.memory.excludedIds(story.id).toList(growable: false),
+      },
+      swipesByMessage: swipesByMessage,
+      revisionsByMessage: revisionsByMessage,
       exportedAt: runtime.clock.nowUtc(),
       appVersion: appVersion,
     );

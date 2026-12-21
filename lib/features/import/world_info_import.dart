@@ -174,6 +174,7 @@ LoreWriteResult writeLoreEntries(
   required String worldId,
   required List<TavernLoreEntry> entries,
   String? characterId,
+  String? sourceRef,
 }) {
   final Map<String, LoreEntry> byTitle = <String, LoreEntry>{
     for (final LoreEntry existing in runtime.worlds.lore(worldId, onlyEnabled: false))
@@ -181,15 +182,18 @@ LoreWriteResult writeLoreEntries(
   };
   int written = 0;
   int overwritten = 0;
+  final Set<String> writtenIds = <String>{};
   for (final TavernLoreEntry entry in entries) {
     final String title = _entryTitle(entry);
     if (title.isEmpty) continue;
     final LoreEntry? previous = byTitle[title];
     if (previous != null) overwritten++;
+    final String id = previous?.id ??
+        (entry.worldview ? WorldDao.worldviewId(worldId) : runtime.newId());
+    writtenIds.add(id);
     runtime.worlds.upsertLore(
       LoreEntry(
-        id: previous?.id ??
-            (entry.worldview ? WorldDao.worldviewId(worldId) : runtime.newId()),
+        id: id,
         worldId: worldId,
         title: title,
         content: entry.content,
@@ -209,9 +213,21 @@ LoreWriteResult writeLoreEntries(
         matchWholeWords: entry.matchWholeWords,
         caseSensitive: entry.caseSensitive,
         characterId: characterId ?? previous?.characterId,
+        sourceKind: characterId != null ? kLoreSourceCard : kLoreSourceImport,
+        sourceRef: sourceRef ?? previous?.sourceRef ?? '',
       ),
     );
     written++;
+  }
+  // Re-importing the same card replaces the entries it generated before, but
+  // never touches manual entries or entries owned by another import batch.
+  if (characterId != null && sourceRef != null && sourceRef.isNotEmpty) {
+    for (final LoreEntry existing in runtime.worlds.loreOfCharacter(characterId)) {
+      if (existing.sourceKind != kLoreSourceCard) continue;
+      if (existing.sourceRef != sourceRef) continue;
+      if (writtenIds.contains(existing.id)) continue;
+      runtime.worlds.deleteLore(existing.id);
+    }
   }
   return LoreWriteResult(written: written, overwritten: overwritten);
 }

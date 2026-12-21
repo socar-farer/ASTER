@@ -55,7 +55,7 @@ enum MemoryScope { story, character }
 /// [pending] marks a fact whose source branch changed and that now needs the
 /// user's confirmation; [conflict] marks two competing versions of the same
 /// fact. Neither is silently treated as canon.
-enum MemoryStatus { active, pending, conflict }
+enum MemoryStatus { active, pending, conflict, superseded }
 
 MemoryStatus _statusFrom(Object? raw) => MemoryStatus.values.firstWhere(
       (MemoryStatus s) => s.name == raw,
@@ -98,6 +98,8 @@ class MemoryRecord {
     this.status = MemoryStatus.active,
     this.conflictKey,
     this.updatedAt,
+    this.meta = const <String, Object?>{},
+    this.supersedesId,
   });
 
   final String id;
@@ -150,9 +152,20 @@ class MemoryRecord {
 
   final DateTime? updatedAt;
 
+  /// Structured payload produced by the summarizer (events / facts / promises /
+  /// foreshadowing / relationships / knowledge / quotes). Empty for legacy rows.
+  /// Injected as readable text in [content]; this keeps the machine-readable
+  /// copy for debugging, backup and future tooling.
+  final Json meta;
+
+  /// Id of the older fact this record replaced (same story/conflict key).
+  final String? supersedesId;
+
   bool get isShared => scope == MemoryScope.character;
 
   bool get needsConfirmation => status != MemoryStatus.active;
+
+  bool get isSuperseded => status == MemoryStatus.superseded;
 
   String get contentHash => memoryContentHash(content);
 
@@ -171,7 +184,14 @@ class MemoryRecord {
     MemoryScope? scope,
     String? sourceStoryId,
     String? sourceBranchId,
+    String? sourceTurnId,
+    MemoryLayer? layer,
+    CognitionLayer? cognition,
+    String? characterId,
+    bool clearCharacter = false,
     DateTime? updatedAt,
+    Json? meta,
+    String? supersedesId,
     bool clearOwner = false,
     bool clearConflictKey = false,
   }) =>
@@ -179,16 +199,16 @@ class MemoryRecord {
         id: id,
         storyId: storyId,
         branchId: branchId,
-        layer: layer,
-        cognition: cognition,
-        characterId: characterId,
+        layer: layer ?? this.layer,
+        cognition: cognition ?? this.cognition,
+        characterId: clearCharacter ? null : (characterId ?? this.characterId),
         content: content ?? this.content,
         importance: importance ?? this.importance,
         pinned: pinned ?? this.pinned,
         stale: stale ?? this.stale,
         fromSeq: fromSeq,
         toSeq: toSeq,
-        sourceTurnId: sourceTurnId,
+        sourceTurnId: sourceTurnId ?? this.sourceTurnId,
         tags: tags ?? this.tags,
         createdAt: createdAt,
         scope: scope ?? this.scope,
@@ -199,6 +219,8 @@ class MemoryRecord {
         status: status ?? this.status,
         conflictKey: clearConflictKey ? null : (conflictKey ?? this.conflictKey),
         updatedAt: updatedAt ?? this.updatedAt,
+        meta: meta ?? this.meta,
+        supersedesId: supersedesId ?? this.supersedesId,
       );
 
   static MemoryRecord fromRow(Row r) => MemoryRecord(
@@ -228,6 +250,8 @@ class MemoryRecord {
         status: _statusFrom(r['status']),
         conflictKey: strOrNull(r['conflict_key']),
         updatedAt: r['updated_at'] == null ? null : dtOf(r['updated_at'] as int?),
+        meta: _jsonMap(r['meta_json']),
+        supersedesId: strOrNull(r['supersedes_id']),
       );
 
   Row toRow() => <String, Object?>{
@@ -255,7 +279,22 @@ class MemoryRecord {
         'conflict_key': conflictKey,
         'content_hash': contentHash,
         'updated_at': msOf(updatedAt ?? createdAt),
+        'meta_json': jsonEncode(meta),
+        'supersedes_id': supersedesId,
       };
+}
+
+Json _jsonMap(Object? raw) {
+  if (raw is! String || raw.trim().isEmpty) return const <String, Object?>{};
+  try {
+    final Object? v = jsonDecode(raw);
+    if (v is Map) {
+      return v.map((Object? k, Object? val) => MapEntry(k.toString(), val));
+    }
+  } on FormatException {
+    return const <String, Object?>{};
+  }
+  return const <String, Object?>{};
 }
 
 /// World lore ("lorebook") entry, injected by keyword match or always-on.
@@ -289,6 +328,8 @@ class LoreEntry {
     this.selectiveLogic = 0,
     this.matchWholeWords = false,
     this.characterId,
+    this.sourceKind = kLoreSourceManual,
+    this.sourceRef = '',
   });
 
   final String id;
@@ -340,6 +381,15 @@ class LoreEntry {
   /// Owning card when this entry came from a card's embedded `character_book`.
   final String? characterId;
 
+  /// `manual` for user-authored entries, `card` for embedded book imports,
+  /// `import` for World Info files. Used to clean up only what an import owns.
+  final String sourceKind;
+
+  /// Import batch/owner tag (e.g. the importing character id) for safe cleanup.
+  final String sourceRef;
+
+  bool get isImported => sourceKind != kLoreSourceManual;
+
   LoreEntry copyWith({
     String? title,
     String? content,
@@ -361,6 +411,8 @@ class LoreEntry {
     bool? matchWholeWords,
     String? characterId,
     bool clearCharacter = false,
+    String? sourceKind,
+    String? sourceRef,
   }) {
     return LoreEntry(
       id: id,
@@ -383,6 +435,8 @@ class LoreEntry {
       selectiveLogic: (selectiveLogic ?? this.selectiveLogic).clamp(0, 3),
       matchWholeWords: matchWholeWords ?? this.matchWholeWords,
       characterId: clearCharacter ? null : (characterId ?? this.characterId),
+      sourceKind: sourceKind ?? this.sourceKind,
+      sourceRef: sourceRef ?? this.sourceRef,
     );
   }
 
@@ -408,6 +462,10 @@ class LoreEntry {
         selectiveLogic: intOr(r['selective_logic'], 0).clamp(0, 3),
         matchWholeWords: intOr(r['match_whole_words'], 0) != 0,
         characterId: strOrNull(r['character_id']),
+        sourceKind: (r['source_kind'] as String?)?.trim().isNotEmpty == true
+            ? r['source_kind']! as String
+            : kLoreSourceManual,
+        sourceRef: (r['source_ref'] as String?) ?? '',
       );
 
   Row toRow() => <String, Object?>{
@@ -431,8 +489,14 @@ class LoreEntry {
         'selective_logic': selectiveLogic.clamp(0, 3),
         'match_whole_words': matchWholeWords ? 1 : 0,
         'character_id': characterId,
+        'source_kind': sourceKind,
+        'source_ref': sourceRef,
       };
 }
+
+const String kLoreSourceManual = 'manual';
+const String kLoreSourceCard = 'card';
+const String kLoreSourceImport = 'import';
 
 /// One belief held by one character ("knows", "suspects", "believes falsely").
 class KnowledgeEntry {

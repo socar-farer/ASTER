@@ -15,6 +15,7 @@ class LoreScanResult {
     this.atDepth = const <int, List<LoreEntry>>{},
     this.selected = const <LoreEntry>[],
     this.notes = const <String>[],
+    this.skipped = const <LoreSkip>[],
   });
 
   /// Entries injected before the character/world definition.
@@ -39,6 +40,14 @@ class LoreScanResult {
   /// Diagnostics only: probability misses, recursion rounds, unknown positions.
   /// Empty on a clean scan, so callers may treat it as "nothing to say".
   final List<String> notes;
+
+  /// Entries that were considered but not injected, with a machine-readable
+  /// reason (`disabled`, `keyword_miss`, `probability_miss`). Shown in the
+  /// trace so "why didn't this lore trigger?" is answerable.
+  final List<LoreSkip> skipped;
+
+  List<LoreSkip> skippedWithReason(String reason) =>
+      skipped.where((LoreSkip s) => s.reason == reason).toList(growable: false);
 
   bool get isEmpty => beforeChar.isEmpty &&
       afterChar.isEmpty &&
@@ -67,8 +76,27 @@ class LoreScanResult {
             '${e.key}': e.value.map((LoreEntry l) => l.id).toList(),
         },
         'notes': notes,
+        'skipped': skipped
+            .map((LoreSkip s) => <String, Object?>{'id': s.id, 'title': s.title, 'reason': s.reason})
+            .toList(growable: false),
       };
 }
+
+/// One considered-but-not-injected lore entry with the reason it was skipped.
+class LoreSkip {
+  const LoreSkip({required this.id, required this.title, required this.reason});
+
+  final String id;
+  final String title;
+  final String reason;
+}
+
+String loreSkipReasonLabel(String reason) => switch (reason) {
+      'disabled' => '已禁用',
+      'keyword_miss' => '未命中关键词',
+      'probability_miss' => '概率未触发',
+      _ => reason,
+    };
 
 /// Deterministic 0–99 roll for an entry under a given scan seed.
 ///
@@ -107,13 +135,24 @@ LoreScanResult scanLore({
   int scanDepth = 4,
   int maxDepth = 3,
   int? seedSeq,
+  String extraText = '',
 }) {
   final List<LoreEntry> pool = entries.where((LoreEntry e) => e.enabled).toList()
     ..sort(_compareEntries);
+  final List<LoreSkip> skipped = <LoreSkip>[
+    for (final LoreEntry e in entries)
+      if (!e.enabled) LoreSkip(id: e.id, title: e.title, reason: 'disabled'),
+  ];
+  final Set<String> missedReasons = <String>{};
 
-  final String haystack = _buildHaystack(recent, playerInput, scanDepth);
+  final String haystack = _buildHaystack(recent, playerInput, scanDepth, extraText);
   if (haystack.trim().isEmpty && !pool.any((LoreEntry e) => e.constant)) {
-    return const LoreScanResult();
+    for (final LoreEntry e in pool) {
+      if (!e.constant) {
+        skipped.add(LoreSkip(id: e.id, title: e.title, reason: 'keyword_miss'));
+      }
+    }
+    return LoreScanResult(skipped: skipped);
   }
 
   final List<String> notes = <String>[];
@@ -133,6 +172,7 @@ LoreScanResult scanLore({
       if (!hit) continue;
       if (!entry.constant && !_rollHits(entry, seedSeq)) {
         notes.add('probability miss "${entry.title}" (${entry.probability}%)');
+        missedReasons.add(entry.id);
         continue;
       }
       selected.add(entry);
@@ -190,6 +230,12 @@ LoreScanResult scanLore({
     for (final int depth in atDepth.keys.toList()..sort()) depth: atDepth[depth]!,
   };
 
+  for (final LoreEntry e in pool) {
+    if (selectedIds.contains(e.id)) continue;
+    final String reason = missedReasons.contains(e.id) ? 'probability_miss' : 'keyword_miss';
+    skipped.add(LoreSkip(id: e.id, title: e.title, reason: reason));
+  }
+
   return LoreScanResult(
     beforeChar: beforeChar,
     afterChar: afterChar,
@@ -198,6 +244,7 @@ LoreScanResult scanLore({
     atDepth: sortedAtDepth,
     selected: selected,
     notes: notes,
+    skipped: skipped,
   );
 }
 
@@ -214,7 +261,12 @@ int _compareEntries(LoreEntry a, LoreEntry b) {
   return a.id.compareTo(b.id);
 }
 
-String _buildHaystack(List<Message> recent, String playerInput, int scanDepth) {
+String _buildHaystack(
+  List<Message> recent,
+  String playerInput,
+  int scanDepth,
+  String extraText,
+) {
   final List<Message> usable = recent
       .where((Message m) => !m.deleted && m.includeInPrompt && m.content.trim().isNotEmpty)
       .toList();
@@ -224,6 +276,7 @@ String _buildHaystack(List<Message> recent, String playerInput, int scanDepth) {
   return <String>[
     for (final Message m in window) m.content,
     if (playerInput.trim().isNotEmpty) playerInput,
+    if (extraText.trim().isNotEmpty) extraText,
   ].join('\n');
 }
 

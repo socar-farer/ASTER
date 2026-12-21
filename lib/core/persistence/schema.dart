@@ -10,7 +10,7 @@
 library;
 
 /// Bump this and append a [kMigrations] entry when changing DDL.
-const int kSchemaVersion = 8;
+const int kSchemaVersion = 9;
 
 /// Sentinel `story_id` for art that belongs to no story: character portraits
 /// and world/story covers generated from an editor screen.
@@ -806,5 +806,24 @@ const List<Migration> kMigrations = <Migration>[
     'ALTER TABLE lore_entries ADD COLUMN match_whole_words INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE lore_entries ADD COLUMN character_id TEXT',
     'CREATE INDEX idx_lore_character ON lore_entries(character_id)',
+  ]),
+
+  // v9 — memory/context overhaul.
+  //
+  // Purely additive columns and indexes: existing rows keep working, old
+  // backups restore with defaults, and no table is rebuilt. `meta_json` carries
+  // structured summary payloads; `supersedes_id` links a newer canon fact to
+  // the version it replaced; `trace_json` finally persists the generation trace
+  // that `turns.trace_id` only named; lore source columns let card re-imports
+  // clean up only the entries they previously owned.
+  Migration(9, 'memory_context_trace_lore_sources', <String>[
+    "ALTER TABLE memory_records ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'",
+    'ALTER TABLE memory_records ADD COLUMN supersedes_id TEXT',
+    "ALTER TABLE turns ADD COLUMN trace_json TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE lore_entries ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'manual'",
+    "ALTER TABLE lore_entries ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''",
+    'CREATE INDEX idx_memory_recall ON memory_records(story_id, branch_id, stale, layer, importance DESC)',
+    'CREATE INDEX idx_memory_owner_recall ON memory_records(scope, owner_character_id, stale, layer, importance DESC)',
+    'CREATE INDEX idx_memory_meta_story ON memory_records(story_id, branch_id, to_seq)',
   ]),
 ];

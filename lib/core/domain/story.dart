@@ -9,30 +9,66 @@ import 'story_state.dart' show normalizePath, validatePath;
 /// model patches and the user edits, so the bar never drifts from the truth the
 /// narrator sees. [label] is purely the reader-facing name.
 class StatusBarItem {
-  const StatusBarItem({required this.label, required this.path});
+  const StatusBarItem({
+    required this.label,
+    required this.path,
+    this.characterId,
+  });
 
   final String label;
+
+  /// Canonical dotted state path. When [characterId] is set, `{characterId}`
+  /// is substituted with the bound character before reading/writing state
+  /// (e.g. `characters.{characterId}.affection`).
   final String path;
+
+  /// Null = story-level field. Non-null = rendered only while that character is
+  /// the active speaker (or selected in the sheet).
+  final String? characterId;
+
+  bool get isCharacterBound => characterId != null && characterId!.isNotEmpty;
+  bool get hasTemplate => path.contains('{characterId}');
+
+  /// Concrete state path for [characterId].
+  String resolvePath([String? characterId]) {
+    final String id = characterId ?? this.characterId ?? '';
+    final String substituted = path.replaceAll('{characterId}', id);
+    return normalizePath(substituted);
+  }
 
   Map<String, Object?> toJson() => <String, Object?>{
         'label': label,
         'path': path,
+        if (characterId != null) 'characterId': characterId,
       };
 
   static StatusBarItem? fromJson(Object? raw) {
     if (raw is! Map) return null;
     final String label = ((raw['label'] ?? '') as Object).toString().trim();
-    final String path = normalizePath(((raw['path'] ?? '') as Object).toString().trim());
-    if (path.isEmpty || validatePath(path) != null) return null;
-    return StatusBarItem(label: label.isEmpty ? path : label, path: path);
+    final String rawPath = ((raw['path'] ?? '') as Object).toString().trim();
+    final String path = normalizePath(rawPath);
+    final String charId = ((raw['characterId'] ?? '') as Object).toString().trim();
+    if (path.isEmpty) return null;
+    // `{characterId}` itself is not a valid path segment; validate the template
+    // after substituting a placeholder so templates survive a JSON round-trip.
+    final String probe = normalizePath(path.replaceAll('{characterId}', 'placeholder'));
+    if (validatePath(probe) != null) return null;
+    return StatusBarItem(
+      label: label.isEmpty ? path : label,
+      path: path,
+      characterId: charId.isEmpty ? null : charId,
+    );
   }
 
   @override
   bool operator ==(Object other) =>
-      other is StatusBarItem && other.label == label && other.path == path;
+      other is StatusBarItem &&
+      other.label == label &&
+      other.path == path &&
+      other.characterId == characterId;
 
   @override
-  int get hashCode => Object.hash(label, path);
+  int get hashCode => Object.hash(label, path, characterId);
 }
 
 /// Built-in fields used until the reader customises the bar.
@@ -90,6 +126,13 @@ class StorySettings {
     this.statusBarEnabled = true,
     this.statusBarItems = const <StatusBarItem>[],
     this.statusBarItemsCustomized = false,
+    this.contextMode = ContextBudgetMode.auto,
+    this.transcriptReserveRatio = 0.4,
+    this.memoryBudgetRatio = 0.2,
+    this.loreBudgetRatio = 0.2,
+    this.pluginBudgetRatio = 0.12,
+    this.awayCharacterIds = const <String>[],
+    this.lorebookScanState = true,
   });
 
   final int maxContextTokens;
@@ -190,6 +233,32 @@ class StorySettings {
 
   static const int maxStatusBarItems = 12;
 
+  /// How the effective input budget is derived. [auto] follows the selected
+  /// provider's `contextWindow` (minus reply reservation) and only uses
+  /// [maxContextTokens] as a manual cap; [manual] keeps the historical
+  /// `min(maxContextTokens, contextWindow)` behaviour.
+  final ContextBudgetMode contextMode;
+
+  /// Share of the input budget reserved for the recent transcript so memory /
+  /// lore / plugin blocks can never evict the whole conversation.
+  final double transcriptReserveRatio;
+
+  /// Per-category caps as a share of the input budget (0 disables the cap).
+  final double memoryBudgetRatio;
+  final double loreBudgetRatio;
+  final double pluginBudgetRatio;
+
+  /// Characters the reader marked as off stage. Persisted with the story so the
+  /// compiler can exclude their private memories/knowledge and mark them in
+  /// the cast block.
+  final List<String> awayCharacterIds;
+
+  /// Whether the lorebook scanner also looks at the current state snapshot,
+  /// scene location and present character names (not just recent messages).
+  final bool lorebookScanState;
+
+  double get effectiveTranscriptReserveRatio => transcriptReserveRatio.clamp(0.0, 0.8).toDouble();
+
   static const StorySettings defaults = StorySettings();
 
   StorySettings copyWith({
@@ -240,6 +309,13 @@ class StorySettings {
     bool? statusBarEnabled,
     List<StatusBarItem>? statusBarItems,
     bool? statusBarItemsCustomized,
+    ContextBudgetMode? contextMode,
+    double? transcriptReserveRatio,
+    double? memoryBudgetRatio,
+    double? loreBudgetRatio,
+    double? pluginBudgetRatio,
+    List<String>? awayCharacterIds,
+    bool? lorebookScanState,
   }) {
     return StorySettings(
       maxContextTokens: maxContextTokens ?? this.maxContextTokens,
@@ -287,6 +363,13 @@ class StorySettings {
       statusBarEnabled: statusBarEnabled ?? this.statusBarEnabled,
       statusBarItems: statusBarItems ?? this.statusBarItems,
       statusBarItemsCustomized: statusBarItemsCustomized ?? this.statusBarItemsCustomized,
+      contextMode: contextMode ?? this.contextMode,
+      transcriptReserveRatio: transcriptReserveRatio ?? this.transcriptReserveRatio,
+      memoryBudgetRatio: memoryBudgetRatio ?? this.memoryBudgetRatio,
+      loreBudgetRatio: loreBudgetRatio ?? this.loreBudgetRatio,
+      pluginBudgetRatio: pluginBudgetRatio ?? this.pluginBudgetRatio,
+      awayCharacterIds: awayCharacterIds ?? this.awayCharacterIds,
+      lorebookScanState: lorebookScanState ?? this.lorebookScanState,
     );
   }
 
@@ -332,6 +415,13 @@ class StorySettings {
         'statusBarEnabled': statusBarEnabled,
         'statusBarItems': statusBarItems.map((StatusBarItem e) => e.toJson()).toList(growable: false),
         'statusBarItemsCustomized': statusBarItemsCustomized,
+        'contextMode': contextMode.name,
+        'transcriptReserveRatio': transcriptReserveRatio,
+        'memoryBudgetRatio': memoryBudgetRatio,
+        'loreBudgetRatio': loreBudgetRatio,
+        'pluginBudgetRatio': pluginBudgetRatio,
+        'awayCharacterIds': awayCharacterIds,
+        'lorebookScanState': lorebookScanState,
       };
 
   static StorySettings fromJson(Json j) {
@@ -404,6 +494,26 @@ class StorySettings {
       statusBarItemsCustomized: j['statusBarItemsCustomized'] is bool
           ? j['statusBarItemsCustomized']! as bool
           : false,
+      contextMode: ContextBudgetMode.values.firstWhere(
+        (ContextBudgetMode m) => m.name == j['contextMode'],
+        orElse: () => d.contextMode,
+      ),
+      transcriptReserveRatio:
+          ((j['transcriptReserveRatio'] as num?)?.toDouble() ?? d.transcriptReserveRatio)
+              .clamp(0.0, 0.8)
+              .toDouble(),
+      memoryBudgetRatio: ((j['memoryBudgetRatio'] as num?)?.toDouble() ?? d.memoryBudgetRatio)
+          .clamp(0.0, 0.6)
+          .toDouble(),
+      loreBudgetRatio: ((j['loreBudgetRatio'] as num?)?.toDouble() ?? d.loreBudgetRatio)
+          .clamp(0.0, 0.6)
+          .toDouble(),
+      pluginBudgetRatio: ((j['pluginBudgetRatio'] as num?)?.toDouble() ?? d.pluginBudgetRatio)
+          .clamp(0.0, 0.4)
+          .toDouble(),
+      awayCharacterIds: stringsOf(j['awayCharacterIds']),
+      lorebookScanState:
+          j['lorebookScanState'] is bool ? j['lorebookScanState']! as bool : d.lorebookScanState,
     );
   }
 
@@ -413,13 +523,19 @@ class StorySettings {
     for (final Object? entry in raw) {
       final StatusBarItem? item = StatusBarItem.fromJson(entry);
       if (item == null) continue;
-      if (out.any((StatusBarItem e) => e.path == item.path)) continue;
+      if (out.any((StatusBarItem e) =>
+          e.path == item.path && e.characterId == item.characterId)) {
+        continue;
+      }
       out.add(item);
       if (out.length >= maxStatusBarItems) break;
     }
     return out;
   }
 }
+
+/// How the story derives its effective context budget.
+enum ContextBudgetMode { auto, manual }
 
 enum NarratorVoice { secondPerson, thirdPerson }
 

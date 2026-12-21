@@ -22,7 +22,7 @@ import '../domain/world.dart';
 import '../failures.dart';
 import '../json_x.dart';
 import '../logger.dart';
-import '../persistence/memory_dao.dart' show kSeqInfinity;
+import '../persistence/memory_dao.dart' show RecallDiagnostic, RecallResult;
 import '../persistence/messages_dao.dart';
 import '../persistence/turns_dao.dart';
 import '../text/regex_pipeline.dart';
@@ -32,6 +32,7 @@ import 'app_runtime.dart';
 import 'authorization.dart' show sanitizeDestination;
 import 'outline_service.dart';
 import 'memory_service.dart';
+import 'plugin_manager.dart';
 
 /// Events emitted while a turn runs, so the UI never has to poll.
 sealed class TurnEvent {
@@ -139,6 +140,140 @@ class StorySession {
   int get headVersion => branch.headVersion;
 
   int get nextSeq => runtime.messages.nextSeq(branch.id);
+
+  /// Unified recall path shared by [preview]/[send]/[regenerateSwipe]:
+  /// deterministic relevance + branch/cognition/away filters produce both the
+  /// selected records and the trace diagnostics explaining every skip.
+  ({
+    List<MemoryRecord> memories,
+    List<MemoryRecord> shared,
+    List<MemoryTraceCandidate> diagnostics,
+  }) _gatherMemories({
+    required Character? speaker,
+    required int currentSeq,
+    required List<Message> transcript,
+    required String playerInput,
+    required int limit,
+  }) {
+    final MemoryService service = MemoryService(runtime);
+    final Set<String> away = _story.settings.awayCharacterIds.toSet();
+    final StringBuffer query = StringBuffer(playerInput);
+    for (final Message m in transcript.skip(math.max(0, transcript.length - 3))) {
+      if (m.content.trim().isNotEmpty) query.write('\n${m.content}');
+    }
+    final Object? sceneNode = _state.read('scene');
+    if (sceneNode is Map) {
+      for (final Object? value in sceneNode.values) {
+        if (value is String && value.trim().isNotEmpty) {
+          query.write('\n${value.trim()}');
+        }
+      }
+    } else if (sceneNode is String && sceneNode.trim().isNotEmpty) {
+      query.write('\n${sceneNode.trim()}');
+    }
+    final List<String> entities = <String>[
+      if (speaker != null) ...<String>[speaker.name, ...speaker.aliases],
+      if (_persona != null && _persona!.name.trim().isNotEmpty) _persona!.name,
+      for (final Character c in _cast)
+        if (!c.isNarrator && !away.contains(c.id)) ...<String>[c.name, ...c.aliases],
+    ];
+    final RecallResult recall = runtime.memory.recallForTurn(
+      storyId: _story.id,
+      currentSeq: currentSeq,
+      branchId: branch.id,
+      cognition: speaker == null ? CognitionLayer.objective : CognitionLayer.character,
+      characterId: speaker?.id,
+      awayCharacterIds: away,
+      queryText: query.toString(),
+      entities: entities,
+      limit: limit,
+    );
+    final List<MemoryRecord> shared = service.sharedRecall(
+      story: _story,
+      currentSeq: currentSeq,
+      cast: _cast.where((Character c) => !away.contains(c.id)).toList(growable: false),
+      speakerId: speaker?.id,
+      queryText: query.toString(),
+      entities: entities,
+      limit: math.min(6, limit),
+    );
+    final List<MemoryTraceCandidate> diagnostics = <MemoryTraceCandidate>[
+      for (final RecallDiagnostic d in recall.diagnostics)
+        MemoryTraceCandidate(
+          id: d.record.id,
+          layer: d.record.layer,
+          reason: d.reason,
+          selected: d.selected,
+          score: d.score,
+          contentPreview: d.record.content.length > 60
+              ? '${d.record.content.substring(0, 60)}…'
+              : d.record.content,
+        ),
+    ];
+    return (memories: recall.selected, shared: shared, diagnostics: diagnostics);
+  }
+
+  List<KnowledgeEntry> _speakerKnowledge(Character? speaker) {
+    if (speaker == null) return const <KnowledgeEntry>[];
+    return runtime.knowledge.forCharacter(_story.id, speaker.id);
+  }
+
+  /// Runs the compiler and, if the provider window is still overrun (usually a
+  /// required block or a huge player input), retries with a smaller budget
+  /// before giving up. Each retry drops optional context, never the player line.
+  CompiledPrompt _compileWithDegrade({
+    required StorySettings bounded,
+    required ProviderProfile provider,
+    required CompiledPrompt Function(StorySettings settings) build,
+    required SamplingPlan sampling,
+  }) {
+    CompiledPrompt compiled = build(bounded);
+    final int window = provider.contextWindow;
+    if (window < 200) return compiled;
+    int attempt = bounded.maxContextTokens;
+    int guard = 0;
+    while (compiled.trace.totalInputTokens + sampling.maxTokens > window &&
+        attempt > 400 &&
+        guard < 6) {
+      guard += 1;
+      final int next = math.max(400, (attempt * 0.8).floor());
+      if (next >= attempt) break;
+      attempt = next;
+      final CompiledPrompt retry = build(bounded.copyWith(maxContextTokens: attempt));
+      if (retry.trace.totalInputTokens >= compiled.trace.totalInputTokens) {
+        compiled = retry;
+        break;
+      }
+      compiled = retry;
+    }
+    return compiled;
+  }
+
+  List<PromptNote> _pluginPromptNotes(String seed) {
+    final List<PluginPromptNote> structured = <PluginPromptNote>[
+      ...runtime.pluginManager.structuredBeforeCompile(
+        text: seed,
+        storyId: _story.id,
+        worldId: _story.worldId,
+      ),
+      ...runtime.pluginManager.structuredPromptNotesFor(
+        storyId: _story.id,
+        worldId: _story.worldId,
+      ),
+    ];
+    return <PromptNote>[
+      for (int i = 0; i < structured.length; i += 1)
+        PromptNote(
+          text: structured[i].text,
+          source: structured[i].source,
+          pluginId: structured[i].pluginId,
+          pluginName: structured[i].pluginName,
+          candidateId: structured[i].candidateId,
+          originalSource: structured[i].originalSource,
+          order: i,
+        ),
+    ];
+  }
 
   /// Loads (or reloads) everything a turn needs. Called on open and after any
   /// external change, so a stale in-memory state can never be committed.
@@ -332,6 +467,7 @@ class StorySession {
         playerMessageId: prepped.userMessage?.id,
         requestId: prepped.requestId,
         traceId: runtime.newId(),
+        traceJson: jsonEncode(prepped.prompt.trace.toJson()),
         status: TurnStatus.drafting,
         createdAt: now,
         updatedAt: now,
@@ -699,9 +835,54 @@ class StorySession {
         _state = next;
         _branch = runtime.stories.branchById(branch.id);
         _recordFirstSwipe(reply, segments, pass.applyPatch ? outcome.version : null, now);
+        // Write the raw exchange into long-term memory immediately after the
+        // commit, idempotently per turn: retries / confirmPatch never duplicate
+        // it, and a memory failure must never fail a committed reply.
+        try {
+          final List<Message> exchange = <Message>[];
+          final String? playerId = turn.playerMessageId;
+          if (playerId != null) {
+            final Message? player = runtime.messages.byId(playerId);
+            if (player != null) exchange.add(player);
+          }
+          if (reply.content.trim().isNotEmpty) exchange.add(reply);
+          if (exchange.isNotEmpty) {
+            MemoryService(runtime).noteExchange(
+              session: this,
+              messages: exchange,
+              turnId: turn.id,
+            );
+          }
+        } on Object catch (e) {
+          log.warn('memory', 'noteExchange failed after commit: $e');
+        }
         return _CommitResult(outcome: outcome, reply: reply);
     }
   }
+
+  /// Pins a message's text as story canon (optionally also a shared character
+  /// memory). Exposed for the message action sheet.
+  MemoryRecord pinMessageAsCanon(
+    String messageId, {
+    String? content,
+    String? conflictKey,
+    String? sharedOwnerKey,
+    String? sharedOwnerName,
+  }) {
+    final Message? message = runtime.messages.byId(messageId);
+    if (message == null) throw AppException(FailureKind.storage, '消息不存在');
+    final MemoryRecord record = MemoryService(runtime).pinCanonFromMessage(
+      message,
+      content: content,
+      conflictKey: conflictKey,
+      sharedOwnerKey: sharedOwnerKey,
+      sharedOwnerName: sharedOwnerName,
+    );
+    log.info('memory', 'pinned canon from seq ${message.seq} (#${record.id})');
+    return record;
+  }
+
+  void unpinMemory(String memoryId) => MemoryService(runtime).unpinCanon(memoryId);
 
   /// Slot 0 of the swipe list always mirrors what the turn committed, so the
   /// reader can offer `1 / N` on every assistant message. Kept outside the
@@ -805,7 +986,7 @@ class StorySession {
         reasoning: target.reasoning,
         edited: message.edited,
       );
-      runtime.memory.invalidateRange(_story.id, message.seq + 1, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, branchId, message.seq);
       // The reply at this seq is being replaced: any outline node it completed
       // may no longer hold in the new variant.
       runtime.outlines.resetCompletedFrom(_story.id, message.seq);
@@ -852,7 +1033,7 @@ class StorySession {
         reasoning: message.reasoning,
         edited: true,
       );
-      runtime.memory.invalidateRange(_story.id, message.seq + 1, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, message.branchId, message.seq);
     });
   }
 
@@ -884,6 +1065,10 @@ class StorySession {
       category: DataCategory.chat,
     );
 
+    final int effectiveBudget = SamplingPlan.resolveContextBudget(
+      _story.settings,
+      providerContextWindow: provider.contextWindow,
+    );
     // Context is the branch as it stood right before this reply.
     final int baseSeq = target.seq - 1;
     final StoryState baseState = (baseSeq >= 1 ? runtime.states.atSeq(branch.id, baseSeq) : null) ?? _state;
@@ -891,7 +1076,7 @@ class StorySession {
         ? const <Message>[]
         : runtime.messages.between(
             branchId: branch.id,
-            fromSeq: math.max(1, baseSeq - (_transcriptWindow() - 1)),
+            fromSeq: math.max(1, baseSeq - (_transcriptWindow(effectiveBudget) - 1)),
             toSeq: baseSeq,
           );
     final String playerInput =
@@ -906,16 +1091,12 @@ class StorySession {
     // window and reserve at least the reply limit so a large max_tokens cannot
     // squeeze the prompt out or overrun the model window.
     final StorySettings bounded = _story.settings.copyWith(
-      maxContextTokens: SamplingPlan.effectiveContextBudget(
-        _story.settings,
-        providerContextWindow: provider.contextWindow,
-      ),
+      maxContextTokens: effectiveBudget,
       reservedOutputTokens: SamplingPlan.effectiveReservedOutputTokens(_story.settings),
       allowModelStateWrites: utilityProvider == null
           ? _story.settings.allowModelStateWrites
           : false,
     );
-    final Story compileStory = _story.copyWith(settings: bounded);
     final SamplingPlan sampling = SamplingPlan.resolve(
       settings: _story.settings,
       caps: provider.capabilities,
@@ -923,44 +1104,69 @@ class StorySession {
     final Character? narrator = _story.settings.narratorCharacterId == null
         ? runtime.worlds.narrator(_story.worldId)
         : runtime.worlds.characterById(_story.settings.narratorCharacterId!);
-
-    final CompiledPrompt compiled = runtime.compiler.compile(CompileRequest(
-      story: compileStory,
-      world: world,
-      characters: _cast,
-      persona: _persona,
-      state: baseState,
+    final ({List<MemoryRecord> memories, List<MemoryRecord> shared, List<MemoryTraceCandidate> diagnostics})
+        gathered = _gatherMemories(
+      speaker: speaker,
+      // Context is the branch *before* this reply, so memories that cover the
+      // reply being replaced must not leak into its alternative.
+      currentSeq: baseSeq,
       transcript: transcript,
       playerInput: playerInput,
-      lore: runtime.worlds.lore(_story.worldId, storyId: _story.id, onlyEnabled: true),
-      memories: runtime.memory.recall(
-        storyId: _story.id,
-        currentSeq: target.seq,
-        limit: _story.settings.memoryRecallLimit,
-        characterId: speaker?.id,
-      ),
-      sharedMemories: MemoryService(runtime).sharedRecall(
-        story: _story,
-        currentSeq: target.seq,
-        cast: _cast,
-        speakerId: speaker?.id,
-      ),
-      threadsDigest: runtime.narrative.digest(_story.id, target.seq),
-      outlineDigest: runtime.outlineService.digest(_story.id, branchId: branch.id),
-      storyReplyCount: runtime.messages.replyCountInBranch(branch.id),
-      style: _resolveStyle(),
-      narrator: narrator,
-      nextSeq: target.seq,
-      activeSpeaker: speaker,
-      extraSystemNotes: <String>[
-        ..._presetNotes(),
-        ..._pluginNotes(playerInput),
-        ..._characterDirectiveNotes(speaker: speaker),
-        if (_repetitionNote(transcript) case final String note) note,
-      ],
-      directorNote: directorNote,
-      now: now,
-    ));
+      limit: _story.settings.memoryRecallLimit,
+    );
+    final List<LoreEntry> lore = runtime.worlds.lore(
+      _story.worldId,
+      storyId: _story.id,
+      onlyEnabled: true,
+    );
+    final String threadsDigest = runtime.narrative.digest(_story.id, target.seq);
+    final String outlineDigest = runtime.outlineService.digest(_story.id, branchId: branch.id);
+    final int replyCount = runtime.messages.replyCountInBranch(branch.id);
+    final StyleProfile? style = _resolveStyle();
+    final List<String> presetNotes = _presetNotes();
+    final List<PromptNote> pluginNotes = _pluginPromptNotes(playerInput);
+    final List<String> charNotes = _characterDirectiveNotes(speaker: speaker);
+    final String? repetitionNote = _repetitionNote(transcript);
+    final List<KnowledgeEntry> knowledge = _speakerKnowledge(speaker);
+
+    CompiledPrompt build(StorySettings settings) =>
+        runtime.compiler.compile(CompileRequest(
+          story: _story.copyWith(settings: settings),
+          world: world,
+          characters: _cast,
+          persona: _persona,
+          state: baseState,
+          transcript: transcript,
+          playerInput: playerInput,
+          lore: lore,
+          memories: gathered.memories,
+          sharedMemories: gathered.shared,
+          threadsDigest: threadsDigest,
+          outlineDigest: outlineDigest,
+          storyReplyCount: replyCount,
+          style: style,
+          narrator: narrator,
+          nextSeq: target.seq,
+          activeSpeaker: speaker,
+          extraSystemNotes: <String>[
+            ...presetNotes,
+            ...charNotes,
+            if (repetitionNote != null) repetitionNote,
+          ],
+          promptNotes: pluginNotes,
+          knowledge: knowledge,
+          awayCharacterIds: _story.settings.awayCharacterIds.toSet(),
+          memoryDiagnostics: gathered.diagnostics,
+          directorNote: directorNote,
+          now: now,
+        ));
+
+    final CompiledPrompt compiled = _compileWithDegrade(
+      bounded: bounded,
+      provider: provider,
+      build: build,
+      sampling: sampling,
+    );
 
     final int estimate = compiled.trace.totalInputTokens;
     _assertFitsWindow(provider, estimate, sampling);
@@ -1151,7 +1357,7 @@ class StorySession {
     if (original == null) throw AppException(FailureKind.storage, '消息不存在');
     runtime.db.write(() {
       runtime.messages.setIncludeInPrompt(messageId, include);
-      runtime.memory.invalidateRange(_story.id, original.seq, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
       runtime.outlines.resetCompletedFrom(_story.id, original.seq);
     });
     load();
@@ -1167,7 +1373,7 @@ class StorySession {
     if (original == null) throw AppException(FailureKind.storage, '消息不存在');
     runtime.db.write(() {
       runtime.messages.softDelete(messageId);
-      runtime.memory.invalidateRange(_story.id, original.seq, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
       runtime.outlines.resetCompletedFrom(_story.id, original.seq);
     });
     load();
@@ -1178,7 +1384,7 @@ class StorySession {
     if (original == null) throw AppException(FailureKind.storage, '消息不存在');
     runtime.db.write(() {
       runtime.messages.restoreMessage(messageId);
-      runtime.memory.invalidateRange(_story.id, original.seq, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
     });
     load();
   }
@@ -1201,7 +1407,7 @@ class StorySession {
           createdAt: now,
         ),
       );
-      runtime.memory.invalidateRange(_story.id, original.seq, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
     });
   }
 
@@ -1285,6 +1491,9 @@ class StorySession {
       // Outline completions ride on the replies that reported them: undo the
       // reply, undo the progress.
       runtime.outlines.resetCompletedFrom(_story.id, firstSeq);
+      // Memory derived from the removed turns must never be recalled again
+      // (shared character memories stay global, but stale story rows drop out).
+      runtime.memory.invalidateRangeInBranch(_story.id, branch.id, firstSeq);
       final Map<String, Object?>? head = runtime.db.queryOne(
         'SELECT id FROM messages WHERE branch_id = ? ORDER BY seq DESC LIMIT 1',
         <Object?>[branch.id],
@@ -1313,17 +1522,31 @@ class StorySession {
         .between(branchId: branch.id, fromSeq: seq, toSeq: seq)
         .firstOrNull;
     if (at == null) throw AppException(FailureKind.storage, '分叉点不存在');
+    final String fromBranchId = branch.id;
+    final DateTime now = runtime.clock.nowUtc();
     final Branch created = runtime.turns.fork(
       source: branch,
       newBranchId: runtime.newId(),
       name: name,
       fromMessageId: at.id,
       fromSeq: seq,
-      now: runtime.clock.nowUtc(),
+      now: now,
       newId: runtime.newId,
       messages: _RuntimeMessageWriter(runtime),
       states: _RuntimeStateWriter(runtime),
     );
+    // Fork copies only the memories that already happened at or before the
+    // fork point; later facts must not leak into the new timeline.
+    runtime.db.write(() {
+      runtime.memory.copyBranchMemories(
+        storyId: _story.id,
+        fromBranchId: fromBranchId,
+        toBranchId: created.id,
+        fromSeq: seq,
+        newId: runtime.newId,
+        now: now,
+      );
+    });
     runtime.stories.setActiveBranch(_story.id, created.id);
     load();
     return created;
@@ -1372,8 +1595,12 @@ class StorySession {
       );
     }
 
+    final int effectiveBudget = SamplingPlan.resolveContextBudget(
+      _story.settings,
+      providerContextWindow: provider.contextWindow,
+    );
     final List<Message> transcript = runtime.messages
-        .tail(branchId: branch.id, limit: _transcriptWindow())
+        .tail(branchId: branch.id, limit: _transcriptWindow(effectiveBudget))
         .where((Message m) =>
             (userMessage == null || m.id != userMessage.id) && m.id != excludeMessageId)
         .toList(growable: false);
@@ -1386,11 +1613,16 @@ class StorySession {
             transcript.lastOrNull?.content ??
             '';
 
-    final List<MemoryRecord> memories = runtime.memory.recall(
-      storyId: _story.id,
+    final ({
+      List<MemoryRecord> memories,
+      List<MemoryRecord> shared,
+      List<MemoryTraceCandidate> diagnostics,
+    }) gathered = _gatherMemories(
+      speaker: speaker,
       currentSeq: nextSeq,
+      transcript: transcript,
+      playerInput: playerInput,
       limit: _story.settings.memoryRecallLimit,
-      characterId: speaker?.id,
     );
 
     final StyleProfile? style = _resolveStyle();
@@ -1399,16 +1631,12 @@ class StorySession {
     // block, so it is compiled as if state writes were user-only.
     final ProviderProfile? utilityProvider = _resolveUtilityProvider(_story.settings);
     final StorySettings bounded = _story.settings.copyWith(
-      maxContextTokens: SamplingPlan.effectiveContextBudget(
-        _story.settings,
-        providerContextWindow: provider.contextWindow,
-      ),
+      maxContextTokens: effectiveBudget,
       reservedOutputTokens: SamplingPlan.effectiveReservedOutputTokens(_story.settings),
       allowModelStateWrites: utilityProvider == null
           ? _story.settings.allowModelStateWrites
           : false,
     );
-    final Story compileStory = _story.copyWith(settings: bounded);
     final SamplingPlan sampling = SamplingPlan.resolve(
       settings: _story.settings,
       caps: provider.capabilities,
@@ -1417,39 +1645,60 @@ class StorySession {
     final Character? narrator = _story.settings.narratorCharacterId == null
         ? runtime.worlds.narrator(_story.worldId)
         : runtime.worlds.characterById(_story.settings.narratorCharacterId!);
+    final List<LoreEntry> lore = runtime.worlds.lore(
+      _story.worldId,
+      storyId: _story.id,
+      onlyEnabled: true,
+    );
+    final String threadsDigest = runtime.narrative.digest(_story.id, nextSeq);
+    final String outlineDigest = runtime.outlineService.digest(_story.id, branchId: branch.id);
+    final int replyCount = runtime.messages.replyCountInBranch(branch.id);
+    final List<String> presetNotes = _presetNotes();
+    final List<PromptNote> pluginNotes = _pluginPromptNotes(playerInput);
+    final List<String> charNotes = _characterDirectiveNotes(speaker: speaker);
+    final String? repetitionNote = _repetitionNote(transcript);
+    final List<KnowledgeEntry> knowledge = _speakerKnowledge(speaker);
 
-    final CompiledPrompt compiled = runtime.compiler.compile(CompileRequest(
-      story: compileStory,
-      world: world,
-      characters: _cast,
-      persona: _persona,
-      state: _state,
-      transcript: transcript,
-      playerInput: playerInput,
-      lore: runtime.worlds.lore(_story.worldId, storyId: _story.id, onlyEnabled: true),
-      memories: memories,
-      sharedMemories: MemoryService(runtime).sharedRecall(
-        story: _story,
-        currentSeq: nextSeq,
-        cast: _cast,
-        speakerId: speaker?.id,
-      ),
-      threadsDigest: runtime.narrative.digest(_story.id, nextSeq),
-      outlineDigest: runtime.outlineService.digest(_story.id, branchId: branch.id),
-      storyReplyCount: runtime.messages.replyCountInBranch(branch.id),
-      style: style,
-      narrator: narrator,
-      nextSeq: nextSeq,
-      activeSpeaker: speaker,
-      extraSystemNotes: <String>[
-        ..._presetNotes(),
-        ..._pluginNotes(playerInput),
-        ..._characterDirectiveNotes(speaker: speaker),
-        if (_repetitionNote(transcript) case final String note) note,
-      ],
-      directorNote: directorNote,
-      now: now,
-    ));
+    CompiledPrompt build(StorySettings settings) {
+      final Story compileStory = _story.copyWith(settings: settings);
+      return runtime.compiler.compile(CompileRequest(
+        story: compileStory,
+        world: world,
+        characters: _cast,
+        persona: _persona,
+        state: _state,
+        transcript: transcript,
+        playerInput: playerInput,
+        lore: lore,
+        memories: gathered.memories,
+        sharedMemories: gathered.shared,
+        threadsDigest: threadsDigest,
+        outlineDigest: outlineDigest,
+        storyReplyCount: replyCount,
+        style: style,
+        narrator: narrator,
+        nextSeq: nextSeq,
+        activeSpeaker: speaker,
+        extraSystemNotes: <String>[
+          ...presetNotes,
+          ...charNotes,
+          if (repetitionNote != null) repetitionNote,
+        ],
+        promptNotes: pluginNotes,
+        knowledge: knowledge,
+        awayCharacterIds: _story.settings.awayCharacterIds.toSet(),
+        memoryDiagnostics: gathered.diagnostics,
+        directorNote: directorNote,
+        now: now,
+      ));
+    }
+
+    final CompiledPrompt compiled = _compileWithDegrade(
+      bounded: bounded,
+      provider: provider,
+      build: build,
+      sampling: sampling,
+    );
 
     final int estimate = compiled.trace.totalInputTokens;
     _assertFitsWindow(provider, estimate, sampling);
@@ -1529,7 +1778,10 @@ class StorySession {
   /// bubbles in a long scene need more lines, long prose needs fewer. The
   /// compiler still performs the real token-budget trim afterwards, so this is
   /// only a cheap upper bound on the DB read.
-  int _transcriptWindow() => math.max(60, math.min(400, _story.settings.maxContextTokens ~/ 24));
+  int _transcriptWindow([int? budget]) {
+    final int effective = budget ?? _story.settings.maxContextTokens;
+    return math.max(60, math.min(2000, effective ~/ 24));
+  }
 
   /// One-off "stop repeating yourself" note built from the recent replies.
   String? _repetitionNote(List<Message> transcript) {
@@ -1729,23 +1981,10 @@ class StorySession {
     }
     final String note = preset.authorsNote.trim();
     if (note.isNotEmpty) notes.add('作者注：$note');
-    notes.addAll(runtime.pluginManager.promptBlocksFor(
-      storyId: _story.id,
-      worldId: _story.worldId,
-    ));
+    // Plugin blocks are injected separately as attributed [PromptNote]s.
     return notes;
   }
 
-  /// Declarative `beforeCompile` hooks from plugins, isolated from the preset
-  /// blocks so the preview can tell where a line came from.
-  List<String> _pluginNotes(String seed) {
-    final String extra = runtime.pluginManager.beforeCompile(
-      text: seed,
-      storyId: _story.id,
-      worldId: _story.worldId,
-    );
-    return extra.trim().isEmpty ? const <String>[] : <String>[extra.trim()];
-  }
 }
 
 class _Prepared {

@@ -56,12 +56,13 @@ class TurnDao {
     final Row r = turn.toRow();
     db.db.execute(
       'INSERT INTO turns(id, story_id, branch_id, base_version, status, player_message_id, message_ids, '
-      'request_id, prompt_tokens, completion_tokens, estimated, trace_id, patch, applied_patch, '
+      'request_id, prompt_tokens, completion_tokens, estimated, trace_id, trace_json, patch, applied_patch, '
       'failure_kind, failure_message, created_at, updated_at) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(id) DO UPDATE SET status = excluded.status, message_ids = excluded.message_ids, '
       'prompt_tokens = excluded.prompt_tokens, completion_tokens = excluded.completion_tokens, '
-      'estimated = excluded.estimated, trace_id = excluded.trace_id, patch = excluded.patch, '
+      'estimated = excluded.estimated, trace_id = excluded.trace_id, trace_json = excluded.trace_json, '
+      'patch = excluded.patch, '
       'applied_patch = excluded.applied_patch, failure_kind = excluded.failure_kind, '
       'failure_message = excluded.failure_message, updated_at = excluded.updated_at',
       <Object?>[
@@ -77,6 +78,7 @@ class TurnDao {
         r['completion_tokens'],
         r['estimated'],
         r['trace_id'],
+        r['trace_json'],
         r['patch'],
         r['applied_patch'],
         r['failure_kind'],

@@ -71,6 +71,12 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
       if (_scopeFilter != MemoryScope.story) {
         final Set<String> seen = <String>{};
         for (final dynamic c in session?.cast ?? const <dynamic>[]) {
+          // Shared facts are owned by the character identity (memoryKey), not
+          // by a per-story characterId. When the reader filters to one
+          // character, only that character's shared facts may appear.
+          if (_characterFilter != null && (c.id as String) != _characterFilter) {
+            continue;
+          }
           final String key = c.memoryKey as String;
           for (final MemoryRecord shared in runtime.memory.shared(
             ownerCharacterId: key,
@@ -173,6 +179,8 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
 
   Future<void> _recomputeAll() async {
     final AppStrings s = ref.read(stringsProvider);
+    final StorySession? session = _session;
+    if (session == null || _busy) return;
     final bool? ok = await showDialog<bool>(
       context: context,
       builder: (BuildContext context) => AlertDialog(
@@ -190,15 +198,21 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
       ),
     );
     if (ok != true || !mounted) return;
-    final AppRuntime runtime = ref.read(runtimeProvider);
-    int cleared = 0;
-    for (final MemoryRecord record in _records) {
-      if (!record.stale) continue;
-      runtime.memory.setStale(record.id, false);
-      cleared += 1;
+    setState(() => _busy = true);
+    try {
+      // A real rebuild: stale summaries are deleted, missing immediate rows
+      // are recreated from the visible transcript, then rolled again. Clearing
+      // only the stale flag would keep summaries of deleted/edited text.
+      final int n = await ref.read(memoryServiceProvider).rebuildStale(session);
+      if (!mounted) return;
+      _load();
+      _snack(s.t('experts.memory.recomputeDone', <String, Object?>{'n': n}));
+    } on Object catch (error) {
+      if (!mounted) return;
+      _snack(s.t('experts.error', <String, Object?>{'error': _errorText(error)}));
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
-    _load();
-    _snack(s.t('experts.memory.recomputeDone', <String, Object?>{'n': cleared}));
   }
 
   Future<void> _copyTurnId(MemoryRecord record) async {
@@ -219,6 +233,10 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
     final TextEditingController content = TextEditingController(text: record.content);
     int importance = record.importance;
     bool pinned = record.pinned;
+    MemoryLayer layer = record.layer;
+    CognitionLayer cognition = record.cognition;
+    String? characterId = record.characterId;
+    final List<dynamic> cast = _session?.cast ?? const <dynamic>[];
 
     final bool? saved = await showDialog<bool>(
       context: context,
@@ -236,6 +254,58 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
                   maxLines: 10,
                   decoration: InputDecoration(labelText: s['experts.memory.content']),
                 ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<MemoryLayer>(
+                  initialValue: layer,
+                  isDense: true,
+                  decoration: InputDecoration(labelText: s['experts.memory.layer']),
+                  items: <DropdownMenuItem<MemoryLayer>>[
+                    for (final MemoryLayer value in MemoryLayer.values)
+                      DropdownMenuItem<MemoryLayer>(
+                        value: value,
+                        child: Text(_layerLabel(s, value)),
+                      ),
+                  ],
+                  onChanged: (MemoryLayer? value) =>
+                      setLocal(() => layer = value ?? layer),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<CognitionLayer>(
+                  initialValue: cognition,
+                  isDense: true,
+                  decoration: InputDecoration(labelText: s['experts.memory.cognition']),
+                  items: <DropdownMenuItem<CognitionLayer>>[
+                    for (final CognitionLayer value in CognitionLayer.values)
+                      DropdownMenuItem<CognitionLayer>(
+                        value: value,
+                        child: Text(_cognitionLabel(s, value)),
+                      ),
+                  ],
+                  onChanged: (CognitionLayer? value) =>
+                      setLocal(() => cognition = value ?? cognition),
+                ),
+                if (cognition == CognitionLayer.character) ...<Widget>[
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String?>(
+                    initialValue: cast.any((dynamic c) => c.id == characterId)
+                        ? characterId
+                        : null,
+                    isDense: true,
+                    decoration: InputDecoration(labelText: s['experts.memory.character']),
+                    items: <DropdownMenuItem<String?>>[
+                      DropdownMenuItem<String?>(
+                        value: null,
+                        child: Text(s['experts.memory.allCharacters']),
+                      ),
+                      for (final dynamic c in cast)
+                        DropdownMenuItem<String?>(
+                          value: c.id as String,
+                          child: Text(c.name as String),
+                        ),
+                    ],
+                    onChanged: (String? value) => setLocal(() => characterId = value),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 Row(
                   children: <Widget>[
@@ -278,12 +348,17 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
     );
     if (saved != true || !mounted) return;
 
-    // Preserve scope/owner/source/status: an edit changes the text, not where
-    // the fact came from or whether it is shared.
+    // Preserve scope/owner/source/status: an edit changes the text and the
+    // editable classification, not where the fact came from or whether it is
+    // shared.
     final MemoryRecord updated = record.copyWith(
       content: content.text.trim(),
       importance: importance,
       pinned: pinned,
+      layer: layer,
+      cognition: cognition,
+      characterId: cognition == CognitionLayer.character ? characterId : null,
+      clearCharacter: cognition != CognitionLayer.character,
       updatedAt: ref.read(runtimeProvider).clock.nowUtc(),
     );
     ref.read(runtimeProvider).memory.update(updated);
@@ -491,6 +566,22 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
     _snack(s.t('experts.memory.promoted', <String, Object?>{'n': stories}));
   }
 
+  /// Pins/unpins a story memory as canon. Pinning marks it objective + pinned
+  /// so it is injected in the static prefix; unpinning drops the canon claim
+  /// and demotes it to a normal scene memory so it stops being mandatory.
+  void _toggleCanon(MemoryRecord record) {
+    final AppRuntime runtime = ref.read(runtimeProvider);
+    final bool isCanon = record.layer == MemoryLayer.canon && record.pinned;
+    runtime.memory.update(record.copyWith(
+      layer: isCanon ? MemoryLayer.scene : MemoryLayer.canon,
+      cognition: isCanon ? record.cognition : CognitionLayer.objective,
+      pinned: !isCanon,
+      status: MemoryStatus.active,
+      updatedAt: runtime.clock.nowUtc(),
+    ));
+    _load();
+  }
+
   void _exclude(MemoryRecord record) {
     ref.read(memoryServiceProvider).excludeShared(widget.storyId, record.id);
     _load();
@@ -542,6 +633,7 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
         MemoryStatus.active => s['card.status.active'],
         MemoryStatus.pending => s['card.status.pending'],
         MemoryStatus.conflict => s['card.status.conflict'],
+        MemoryStatus.superseded => '已取代',
       };
 
   // -------------------------------------------------------------------- build
@@ -690,6 +782,10 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
                       DropdownMenuItem<MemoryStatus?>(
                         value: MemoryStatus.conflict,
                         child: Text(s['card.status.conflict']),
+                      ),
+                      DropdownMenuItem<MemoryStatus?>(
+                        value: MemoryStatus.superseded,
+                        child: Text('已取代'),
                       ),
                     ],
                     onChanged: (MemoryStatus? value) => setState(() => _statusFilter = value),
@@ -852,6 +948,8 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
                         _delete(record);
                       case 'promote':
                         _promote(record);
+                      case 'canon':
+                        _toggleCanon(record);
                       case 'exclude':
                         _exclude(record);
                       case 'include':
@@ -865,6 +963,15 @@ class _MemoryEditorPageState extends ConsumerState<MemoryEditorPage> {
                       value: 'edit',
                       child: Text(s['experts.memory.edit']),
                     ),
+                    if (!record.isShared)
+                      PopupMenuItem<String>(
+                        value: 'canon',
+                        child: Text(
+                          record.layer == MemoryLayer.canon && record.pinned
+                              ? s['experts.memory.unpinCanon']
+                              : s['experts.memory.pinCanon'],
+                        ),
+                      ),
                     if (!record.isShared)
                       PopupMenuItem<String>(
                         value: 'promote',

@@ -41,6 +41,7 @@ class Turn {
     this.completionTokens = 0,
     this.estimated = true,
     this.traceId,
+    this.traceJson = '',
     this.patch = StatePatch.none,
     this.appliedPatch = false,
     this.failureKind,
@@ -68,6 +69,12 @@ class Turn {
   final bool estimated;
 
   final String? traceId;
+
+  /// Serialized `GenerationTrace.toJson()` for this turn. Kept as JSON text so
+  /// the domain layer does not depend on the compiler; readers decode it with
+  /// `GenerationTrace.fromJson(jsonDecode(turn.traceJson))`.
+  final String traceJson;
+
   final StatePatch patch;
   final bool appliedPatch;
   final String? failureKind;
@@ -88,6 +95,7 @@ class Turn {
     int? completionTokens,
     bool? estimated,
     String? traceId,
+    String? traceJson,
     StatePatch? patch,
     bool? appliedPatch,
     String? failureKind,
@@ -107,6 +115,7 @@ class Turn {
       completionTokens: completionTokens ?? this.completionTokens,
       estimated: estimated ?? this.estimated,
       traceId: traceId ?? this.traceId,
+      traceJson: traceJson ?? this.traceJson,
       patch: patch ?? this.patch,
       appliedPatch: appliedPatch ?? this.appliedPatch,
       failureKind: failureKind ?? this.failureKind,
@@ -132,6 +141,7 @@ class Turn {
         completionTokens: intOr(r['completion_tokens'], 0),
         estimated: intOr(r['estimated'], 1) != 0,
         traceId: strOrNull(r['trace_id']),
+        traceJson: (r['trace_json'] as String?) ?? '',
         patch: r['patch'] == null ? StatePatch.none : _patchFrom(r['patch']),
         appliedPatch: intOr(r['applied_patch'], 0) != 0,
         failureKind: strOrNull(r['failure_kind']),
@@ -153,6 +163,7 @@ class Turn {
         'completion_tokens': completionTokens,
         'estimated': estimated ? 1 : 0,
         'trace_id': traceId,
+        'trace_json': traceJson,
         'patch': _patchEncode(patch),
         'applied_patch': appliedPatch ? 1 : 0,
         'failure_kind': failureKind,

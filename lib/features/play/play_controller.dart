@@ -204,9 +204,8 @@ class PlayController extends StateNotifier<PlayState> {
       messages: initial,
       hasOlder: initial.length >= 80,
       needsSetup: needsSetup,
-      // Presence and the pinned speaker belong to the story that was open;
-      // carrying them into another story would name unknown characters.
-      awayCharacterIds: const <String>{},
+      // Presence is persisted per story; the pinned speaker is not.
+      awayCharacterIds: story.settings.awayCharacterIds.toSet(),
       clearNextSpeaker: true,
       clearError: true,
     );
@@ -230,12 +229,26 @@ class PlayController extends StateNotifier<PlayState> {
 
   void toggleGroupMode() => state = state.copyWith(groupMode: !state.groupMode);
 
-  /// Marks a character as on/off stage. Nothing is written to the database:
-  /// presence is a reading preference, not world state.
+  /// Marks a character as on/off stage and persists the choice on the story.
+  ///
+  /// Presence affects the prompt (away characters' private memories and
+  /// knowledge are excluded, and their cast line is marked absent), so it must
+  /// survive reloads rather than living only in widget state. World state
+  /// itself is untouched.
   void togglePresence(String characterId) {
     final Set<String> next = <String>{...state.awayCharacterIds};
     if (!next.remove(characterId)) next.add(characterId);
     state = state.copyWith(awayCharacterIds: next);
+    final AppRuntime runtime = ref.read(runtimeProvider);
+    final Story? story = runtime.stories.byId(storyId);
+    if (story != null) {
+      runtime.stories.updateSettings(
+        storyId,
+        story.settings.copyWith(awayCharacterIds: next.toList(growable: false)),
+      );
+      state.session?.load();
+      state = state.copyWith(session: state.session);
+    }
   }
 
   /// Picks who speaks next. Picking the same character again clears the pick.
@@ -486,21 +499,35 @@ class PlayController extends StateNotifier<PlayState> {
   }
 
   Future<void> _afterCommit() async {
-    if (_rolling) return;
-    _rolling = true;
+    final StorySession? session = state.session;
+    if (session == null) return;
+    // Suggestions and the memory roll are independent: run them concurrently
+    // and never let a summary failure or a slow summary delay the follow-up
+    // chips. Every failure is swallowed because the turn already committed.
+    Future<void> roll() async {
+      if (_rolling) return;
+      _rolling = true;
+      try {
+        await ref.read(memoryServiceProvider).maybeRoll(
+              session: session,
+              uptoSeq: session.nextSeq,
+            );
+      } on Object catch (e) {
+        ref.read(runtimeProvider).log.warn('memory', 'roll after commit failed: $e');
+      } finally {
+        _rolling = false;
+      }
+    }
+
     try {
-      final StorySession? session = state.session;
-      if (session == null) return;
-      await ref.read(memoryServiceProvider).maybeRoll(
-            session: session,
-            uptoSeq: session.nextSeq,
-          );
-      await _refreshSuggestions();
+      await Future.wait<void>(<Future<void>>[
+        roll(),
+        _refreshSuggestions(),
+      ]);
       await _maybeAutoIllustrate(session);
-    } on AppException {
-      // Memory roll failures never block play.
+    } on Object {
+      // Optional post-commit work must never break play.
     } finally {
-      _rolling = false;
       if (!_disposed) state = state.copyWith(busy: false);
     }
   }
@@ -591,7 +618,7 @@ class PlayController extends StateNotifier<PlayState> {
       if (!_disposed && items.isNotEmpty) {
         state = state.copyWith(suggestions: items);
       }
-    } on AppException {
+    } on Object {
       // Suggestions are optional.
     }
   }
