@@ -196,6 +196,15 @@ class _WorldEditorPageState extends ConsumerState<WorldEditorPage> {
                     alignLabelWithHint: true,
                   ),
                 ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    s['play.outlineWorldHint'],
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                  ),
+                ),
                 const SizedBox(height: 12),
                 Card(
                   margin: EdgeInsets.zero,

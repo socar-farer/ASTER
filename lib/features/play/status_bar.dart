@@ -10,12 +10,33 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
-import '../../core/context/state_view.dart' show formatStateValue;
+import '../../core/context/character_state.dart';
+import '../../core/context/state_view.dart' show StateGroup, StateLeaf, formatStateValue, groupState;
 import '../../core/domain/story.dart';
 import '../../core/domain/story_state.dart';
+import '../../core/domain/world.dart';
 import '../../core/failures.dart';
 import '../../core/services/app_runtime.dart';
 import '../../l10n/strings.dart';
+
+/// One rendered bar chip with its resolved path/value and optional character.
+class _BarEntry {
+  const _BarEntry({
+    required this.item,
+    required this.path,
+    required this.value,
+    this.character,
+    this.isSpeaker = false,
+    this.isAway = false,
+  });
+
+  final StatusBarItem item;
+  final String path;
+  final Object? value;
+  final Character? character;
+  final bool isSpeaker;
+  final bool isAway;
+}
 
 /// Compact, horizontally scrollable status bar shown above the transcript.
 class StatusBarView extends ConsumerWidget {
@@ -26,6 +47,7 @@ class StatusBarView extends ConsumerWidget {
     required this.strings,
     required this.onEditValue,
     required this.onManage,
+    this.speakerId,
   });
 
   final String storyId;
@@ -34,14 +56,75 @@ class StatusBarView extends ConsumerWidget {
   final void Function(String path, Object? value) onEditValue;
   final VoidCallback onManage;
 
+  /// Active speaker for character-bound fields. Null during narration/solo
+  /// turns; other present characters with bound fields still show (dimmed /
+  /// after the speaker) instead of disappearing silently.
+  final String? speakerId;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final AppRuntime runtime = ref.read(runtimeProvider);
-    final StorySettings settings =
-        runtime.stories.byId(storyId)?.settings ?? StorySettings.defaults;
-    final List<StatusBarItem> items = settings.effectiveStatusBarItems;
+    final Story? story = runtime.stories.byId(storyId);
+    final StorySettings settings = story?.settings ?? StorySettings.defaults;
+    final List<StatusBarItem> allItems = settings.effectiveStatusBarItems;
+    final List<Character> cast = story == null
+        ? const <Character>[]
+        : runtime.worlds.characters(story.worldId);
+    final Set<String> away = settings.awayCharacterIds.toSet();
+
+    final List<_BarEntry> storyEntries = <_BarEntry>[];
+    final List<StatusBarItem> storyItems =
+        allItems.where((StatusBarItem e) => !e.isCharacterBound).toList(growable: false);
+    for (final StatusBarItem item in storyItems) {
+      final String path = item.resolvePath();
+      if (validatePath(path) != null) continue;
+      storyEntries.add(_BarEntry(item: item, path: path, value: state.read(path)));
+    }
+
+    // Character-bound fields: group by character, current speaker first, then
+    // present cast, then away cast (dimmed but still reachable).
+    final List<_BarEntry> characterEntries = <_BarEntry>[];
+    final List<Character> orderedCast = List<Character>.of(cast.where((Character c) => !c.isNarrator))
+      ..sort((Character a, Character b) {
+        final int aRank = a.id == speakerId ? 0 : (away.contains(a.id) ? 2 : 1);
+        final int bRank = b.id == speakerId ? 0 : (away.contains(b.id) ? 2 : 1);
+        if (aRank != bRank) return aRank.compareTo(bRank);
+        final int byImportance = b.importance.compareTo(a.importance);
+        return byImportance != 0 ? byImportance : a.sortOrder.compareTo(b.sortOrder);
+      });
+    for (final Character c in orderedCast) {
+      final List<StatusBarItem> bound = allItems
+          .where((StatusBarItem item) =>
+              item.isCharacterBound &&
+              (item.characterId == c.id || item.characterId == c.name || item.characterId == null))
+          .toList(growable: false);
+      for (final StatusBarItem item in bound) {
+        final String path = CharacterStateResolver.resolveTemplatePath(state, item.path, c);
+        if (validatePath(path) != null) continue;
+        characterEntries.add(_BarEntry(
+          item: item,
+          path: path,
+          value: state.read(path),
+          character: c,
+          isSpeaker: c.id == speakerId,
+          isAway: away.contains(c.id),
+        ));
+      }
+    }
+
+    final List<_BarEntry> ordered = <_BarEntry>[
+      ...storyEntries.where((_BarEntry e) => e.item.pinned),
+      ...characterEntries.where((_BarEntry e) => e.item.pinned),
+      ...storyEntries.where((_BarEntry e) => !e.item.pinned),
+      ...characterEntries.where((_BarEntry e) => !e.item.pinned),
+    ];
+    // Simple mode shows the first 5 fields; the rest are one tap away.
+    final List<_BarEntry> visible = ordered.take(5).toList(growable: false);
+    final int hiddenCount = ordered.length - visible.length;
+
     final ThemeData theme = Theme.of(context);
     final ColorScheme scheme = theme.colorScheme;
+    final bool hasCharacterSection = visible.any((_BarEntry e) => e.character != null);
 
     return Container(
       decoration: BoxDecoration(
@@ -51,32 +134,47 @@ class StatusBarView extends ConsumerWidget {
       child: Row(
         children: <Widget>[
           const SizedBox(width: 12),
-          Icon(Icons.dashboard_customize_outlined, size: 16, color: scheme.primary),
+          Icon(
+            hasCharacterSection ? Icons.badge_outlined : Icons.dashboard_customize_outlined,
+            size: 16,
+            color: scheme.primary,
+          ),
           const SizedBox(width: 6),
           Expanded(
             child: SizedBox(
-              height: 40,
+              height: 48,
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                itemCount: items.length,
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                itemCount: visible.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 6),
                 itemBuilder: (BuildContext context, int index) {
-                  final StatusBarItem item = items[index];
-                  final String value = _displayValue(state.read(item.path));
+                  final _BarEntry entry = visible[index];
                   return _StatusChip(
-                    label: item.label,
-                    value: value,
-                    onTap: () => _editValue(context, item),
+                    label: entry.item.label,
+                    value: _displayValue(entry.value, strings),
+                    character: entry.character,
+                    highlighted: entry.isSpeaker,
+                    dimmed: entry.isAway,
+                    onTap: () => _editValue(context, entry),
                   );
                 },
               ),
             ),
           ),
+          if (hiddenCount > 0)
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                minimumSize: const Size(44, 44),
+              ),
+              onPressed: onManage,
+              child: Text('+$hiddenCount'),
+            ),
           IconButton(
             tooltip: strings['statusBar.manage'],
             icon: const Icon(Icons.tune, size: 18),
-            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
             onPressed: onManage,
           ),
         ],
@@ -84,19 +182,21 @@ class StatusBarView extends ConsumerWidget {
     );
   }
 
-  Future<void> _editValue(BuildContext context, StatusBarItem item) async {
-    final Object? existing = state.read(item.path);
-    final String? next = await showDialog<String>(
+  Future<void> _editValue(BuildContext context, _BarEntry entry) async {
+    final Object? existing = entry.value;
+    final _EditOutcome? outcome = await showDialog<_EditOutcome>(
       context: context,
       builder: (BuildContext context) => _StatusValueDialog(
-        item: item,
+        item: entry.item,
+        path: entry.path,
         existing: existing,
         strings: strings,
+        characterName: entry.character?.name,
       ),
     );
-    if (next == null || !context.mounted) return;
+    if (outcome == null || outcome.cancelled || !context.mounted) return;
     try {
-      onEditValue(item.path, parseStatusBarValue(next, existing: existing));
+      onEditValue(entry.path, outcome.value);
     } on AppException catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -105,10 +205,10 @@ class StatusBarView extends ConsumerWidget {
     }
   }
 
-  static String _displayValue(Object? value) {
+  static String _displayValue(Object? value, AppStrings strings) {
     if (value == null) return '—';
     if (value is String) return value.trim().isEmpty ? '—' : value.trim();
-    if (value is bool) return value ? '是' : '否';
+    if (value is bool) return value ? strings['common.yes'] : strings['common.no'];
     if (value is num) return formatStateValue(value);
     if (value is List || value is Map) return formatStateValue(value);
     return value.toString();
@@ -130,16 +230,28 @@ class StatusBarView extends ConsumerWidget {
   }
 }
 
+class _EditOutcome {
+  const _EditOutcome.cancelled() : cancelled = true, value = null;
+  const _EditOutcome.value(this.value) : cancelled = false;
+
+  final bool cancelled;
+  final Object? value;
+}
+
 class _StatusValueDialog extends StatefulWidget {
   const _StatusValueDialog({
     required this.item,
+    required this.path,
     required this.existing,
     required this.strings,
+    this.characterName,
   });
 
   final StatusBarItem item;
+  final String path;
   final Object? existing;
   final AppStrings strings;
+  final String? characterName;
 
   @override
   State<_StatusValueDialog> createState() => _StatusValueDialogState();
@@ -148,6 +260,34 @@ class _StatusValueDialog extends StatefulWidget {
 class _StatusValueDialogState extends State<_StatusValueDialog> {
   late final TextEditingController _controller =
       TextEditingController(text: StatusBarView._editableText(widget.existing));
+  late bool _boolValue;
+  late String _choiceValue;
+  late double _sliderValue;
+
+  StatusBarDisplay get _effective {
+    final StatusBarDisplay declared = widget.item.display;
+    if (declared != StatusBarDisplay.auto) return declared;
+    final Object? existing = widget.existing;
+    if (widget.item.options.isNotEmpty) return StatusBarDisplay.choice;
+    if (existing is bool) return StatusBarDisplay.boolean;
+    if (existing is num && widget.item.min != null && widget.item.max != null) {
+      return StatusBarDisplay.progress;
+    }
+    if (existing is num) return StatusBarDisplay.number;
+    return StatusBarDisplay.text;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final Object? existing = widget.existing;
+    _boolValue = existing is bool ? existing : (existing?.toString().toLowerCase() == 'true');
+    _choiceValue = existing?.toString() ?? (widget.item.options.isNotEmpty ? widget.item.options.first : '');
+    final double raw = existing is num ? existing.toDouble() : (widget.item.min ?? 0);
+    final double min = widget.item.min ?? 0;
+    final double max = widget.item.max ?? 100;
+    _sliderValue = raw.clamp(min, max <= min ? min + 1 : max).toDouble();
+  }
 
   @override
   void dispose() {
@@ -158,37 +298,122 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
   @override
   Widget build(BuildContext context) {
     final AppStrings s = widget.strings;
+    final ThemeData theme = Theme.of(context);
+    final StatusBarDisplay mode = _effective;
     return AlertDialog(
       title: Text(s.t('statusBar.valueTitle', <String, Object?>{'label': widget.item.label})),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Text(
-            widget.item.path,
-            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              <String>[
+                if (widget.characterName != null && widget.characterName!.trim().isNotEmpty)
+                  widget.characterName!,
+                widget.path,
+              ].join(' · '),
+              style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+            ),
+            const SizedBox(height: 10),
+            switch (mode) {
+              StatusBarDisplay.boolean => SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(_boolValue ? s['common.yes'] : s['common.no']),
+                  value: _boolValue,
+                  onChanged: (bool v) => setState(() => _boolValue = v),
                 ),
-          ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _controller,
-            autofocus: true,
-            decoration: InputDecoration(hintText: s['statusBar.valueHint']),
-          ),
-        ],
+              StatusBarDisplay.choice => Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: <Widget>[
+                    for (final String option in widget.item.options)
+                      ChoiceChip(
+                        label: Text(option),
+                        selected: _choiceValue == option,
+                        onSelected: (_) => setState(() => _choiceValue = option),
+                      ),
+                  ],
+                ),
+              StatusBarDisplay.progress => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      widget.item.step != null && widget.item.step! >= 1
+                          ? _sliderValue.round().toString()
+                          : formatStateValue(_sliderValue),
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    Slider(
+                      value: _sliderValue,
+                      min: widget.item.min ?? 0,
+                      max: (widget.item.max ?? 100) <= (widget.item.min ?? 0)
+                          ? (widget.item.min ?? 0) + 1
+                          : (widget.item.max ?? 100),
+                      divisions: widget.item.step != null && widget.item.step! > 0
+                          ? (((widget.item.max ?? 100) - (widget.item.min ?? 0)) /
+                                  widget.item.step!)
+                              .round()
+                              .clamp(1, 100)
+                          : null,
+                      label: _sliderValue.round().toString(),
+                      onChanged: (double v) => setState(() => _sliderValue = v),
+                    ),
+                  ],
+                ),
+              StatusBarDisplay.number => TextField(
+                  controller: _controller,
+                  autofocus: true,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
+                  decoration: InputDecoration(hintText: s['statusBar.valueHint']),
+                ),
+              StatusBarDisplay.auto || StatusBarDisplay.text => TextField(
+                  controller: _controller,
+                  autofocus: true,
+                  decoration: InputDecoration(hintText: s['statusBar.valueHint']),
+                ),
+            },
+          ],
+        ),
       ),
       actions: <Widget>[
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () => Navigator.of(context).pop(const _EditOutcome.cancelled()),
           child: Text(s['common.cancel']),
         ),
         FilledButton(
-          onPressed: () => Navigator.of(context).pop(_controller.text),
+          onPressed: () => Navigator.of(context).pop(_EditOutcome.value(_valueFor(mode))),
           child: Text(s['common.save']),
         ),
       ],
     );
+  }
+
+  Object? _valueFor(StatusBarDisplay mode) {
+    switch (mode) {
+      case StatusBarDisplay.boolean:
+        return _boolValue;
+      case StatusBarDisplay.choice:
+        return _choiceValue;
+      case StatusBarDisplay.progress:
+        final double min = widget.item.min ?? 0;
+        final bool integral = (widget.item.step ?? 1) >= 1 &&
+            _sliderValue == _sliderValue.roundToDouble() &&
+            min == min.roundToDouble();
+        return integral ? _sliderValue.round() : _sliderValue;
+      case StatusBarDisplay.number:
+        final String text = _controller.text.trim();
+        if (text.isEmpty) return null;
+        final num? parsed = num.tryParse(text);
+        if (parsed == null) return text;
+        if (widget.existing is int) return parsed.round();
+        return parsed;
+      case StatusBarDisplay.auto:
+      case StatusBarDisplay.text:
+        return parseStatusBarValue(_controller.text, existing: widget.existing);
+    }
   }
 }
 
@@ -197,49 +422,127 @@ class _StatusChip extends StatelessWidget {
     required this.label,
     required this.value,
     required this.onTap,
+    this.character,
+    this.highlighted = false,
+    this.dimmed = false,
   });
 
   final String label;
   final String value;
   final VoidCallback onTap;
+  final Character? character;
+  final bool highlighted;
+  final bool dimmed;
 
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
     final ColorScheme scheme = theme.colorScheme;
-    return Material(
-      color: scheme.surface,
-      shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
-      child: InkWell(
-        customBorder: const StadiumBorder(),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          child: Row(
+    final Character? c = character;
+    final Color accent = c == null
+        ? scheme.primary
+        : Color(c.themeColor ?? _derivedColor(c.name).toARGB32());
+    final Widget content = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        if (c != null) ...<Widget>[
+          CircleAvatar(
+            radius: 10,
+            backgroundColor: accent.withValues(alpha: 0.22),
+            child: Text(
+              c.name.isEmpty ? '?' : c.name.characters.first,
+              style: TextStyle(fontSize: 10, color: accent, fontWeight: FontWeight.w700),
+            ),
+          ),
+          const SizedBox(width: 5),
+          Column(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(
-                label,
-                style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
-              ),
-              const SizedBox(width: 6),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 180),
-                child: Text(
-                  value,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: scheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                  ),
+                c.name,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  fontSize: 9,
+                  color: scheme.onSurfaceVariant,
+                  height: 1.0,
                 ),
               ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    label,
+                    style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                  const SizedBox(width: 5),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 150),
+                    child: Text(
+                      value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: scheme.onSurface,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ],
+          ),
+        ] else ...<Widget>[
+          Text(
+            label,
+            style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+          const SizedBox(width: 6),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 180),
+            child: Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: scheme.onSurface,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+    return Opacity(
+      opacity: dimmed ? 0.55 : 1,
+      child: Material(
+        color: highlighted ? scheme.primaryContainer : scheme.surface,
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: highlighted ? accent : (c == null ? scheme.outlineVariant : accent.withValues(alpha: 0.45)),
+            width: highlighted ? 1.4 : 1,
+          ),
+        ),
+        child: InkWell(
+          customBorder: const StadiumBorder(),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              child: Center(child: content),
+            ),
           ),
         ),
       ),
     );
+  }
+
+  static Color _derivedColor(String name) {
+    int hash = 0;
+    for (final int unit in name.codeUnits) {
+      hash = (hash * 31 + unit) & 0x7fffffff;
+    }
+    return HSLColor.fromAHSL(1, (hash % 360).toDouble(), 0.45, 0.55).toColor();
   }
 }
 
@@ -281,13 +584,46 @@ Object? parseStatusBarValue(String raw, {Object? existing}) {
 }
 
 /// Opens the field manager for the status bar.
-Future<void> showStatusBarSheet(BuildContext context, {required String storyId}) {
+Future<void> showStatusBarSheet(
+  BuildContext context, {
+  required String storyId,
+  String? initialCharacterId,
+  bool openAdd = false,
+}) {
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (BuildContext context) => StatusBarSheet(storyId: storyId),
+    builder: (BuildContext context) => StatusBarSheet(
+      storyId: storyId,
+      initialCharacterId: initialCharacterId,
+      openAdd: openAdd,
+    ),
   );
+}
+
+class _FieldDraft {
+  const _FieldDraft({
+    required this.label,
+    required this.path,
+    this.characterId,
+    this.display = StatusBarDisplay.auto,
+    this.min,
+    this.max,
+    this.step,
+    this.options = const <String>[],
+    this.pinned = false,
+  });
+
+  final String label;
+  final String path;
+  final String? characterId;
+  final StatusBarDisplay display;
+  final double? min;
+  final double? max;
+  final double? step;
+  final List<String> options;
+  final bool pinned;
 }
 
 class _StatusFieldDialog extends StatefulWidget {
@@ -295,11 +631,17 @@ class _StatusFieldDialog extends StatefulWidget {
     required this.existing,
     required this.paths,
     required this.strings,
+    this.cast = const <Character>[],
+    this.state,
+    this.defaultCharacterId,
   });
 
   final StatusBarItem? existing;
   final List<String> paths;
   final AppStrings strings;
+  final List<Character> cast;
+  final StoryState? state;
+  final String? defaultCharacterId;
 
   @override
   State<_StatusFieldDialog> createState() => _StatusFieldDialogState();
@@ -310,17 +652,111 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
       TextEditingController(text: widget.existing?.label ?? '');
   late final TextEditingController _path =
       TextEditingController(text: widget.existing?.path ?? '');
+  late final TextEditingController _min = TextEditingController(
+    text: widget.existing?.min == null ? '' : formatStateValue(widget.existing!.min),
+  );
+  late final TextEditingController _max = TextEditingController(
+    text: widget.existing?.max == null ? '' : formatStateValue(widget.existing!.max),
+  );
+  late final TextEditingController _step = TextEditingController(
+    text: widget.existing?.step == null ? '' : formatStateValue(widget.existing!.step),
+  );
+  late final TextEditingController _options =
+      TextEditingController(text: widget.existing?.options.join(', ') ?? '');
+  String? _characterId;
+  late StatusBarDisplay _display;
+  late bool _pinned;
+
+  @override
+  void initState() {
+    super.initState();
+    _characterId = widget.existing?.characterId ?? widget.defaultCharacterId;
+    _display = widget.existing?.display ?? StatusBarDisplay.auto;
+    _pinned = widget.existing?.pinned ?? false;
+  }
 
   @override
   void dispose() {
     _label.dispose();
     _path.dispose();
+    _min.dispose();
+    _max.dispose();
+    _step.dispose();
+    _options.dispose();
     super.dispose();
+  }
+
+  void _pickPath(String path, String friendly) {
+    setState(() {
+      _path.text = path;
+      if (_label.text.trim().isEmpty) _label.text = friendly;
+    });
+  }
+
+  List<Widget> _pickGroups() {
+    final StoryState? st = widget.state;
+    if (st == null || widget.paths.isEmpty) return const <Widget>[];
+    final List<StateGroup> groups = groupState(st);
+    final AppStrings s = widget.strings;
+    final List<Widget> out = <Widget>[];
+    for (final StateGroup group in groups) {
+      if (group.leaves.isEmpty) continue;
+      out.add(Padding(
+        padding: const EdgeInsets.only(top: 8, bottom: 4),
+        child: Text(group.label, style: Theme.of(context).textTheme.labelMedium),
+      ));
+      out.add(Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: <Widget>[
+          for (final StateLeaf leaf in group.leaves.take(12))
+            ActionChip(
+              label: Text(
+                '${_friendlyLabel(leaf.path, s)}  ${formatStateValue(leaf.value)}',
+                style: const TextStyle(fontSize: 11),
+              ),
+              onPressed: () {
+                final String picked = _templatePathFor(leaf.path);
+                _pickPath(picked, _friendlyLabel(leaf.path, s));
+              },
+            ),
+        ],
+      ));
+    }
+    return out;
+  }
+
+  String _templatePathFor(String path) {
+    final String? cid = _characterId;
+    if (cid == null || cid.isEmpty) return path;
+    if (path.startsWith('characters.')) {
+      final List<String> parts = splitPath(path);
+      if (parts.length >= 3) {
+        return 'characters.{characterId}.${parts.sublist(2).join(kPathSeparator)}';
+      }
+    }
+    return path;
+  }
+
+  String _friendlyLabel(String path, AppStrings s) {
+    final List<String> parts = splitPath(path);
+    final String leaf = parts.isEmpty ? path : parts.last;
+    final String key = 'statusBar.field.$leaf';
+    final String mapped = s[key];
+    return mapped == key ? leaf : mapped;
+  }
+
+  double? _numOrNull(TextEditingController c) {
+    final String t = c.text.trim();
+    if (t.isEmpty) return null;
+    return double.tryParse(t);
   }
 
   @override
   Widget build(BuildContext context) {
     final AppStrings s = widget.strings;
+    final ThemeData theme = Theme.of(context);
+    final List<Widget> picks = _pickGroups();
     return AlertDialog(
       title: Text(widget.existing == null ? s['statusBar.add'] : s['statusBar.editField']),
       content: SingleChildScrollView(
@@ -332,20 +768,111 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
               controller: _label,
               decoration: InputDecoration(labelText: s['statusBar.label']),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _path,
-              decoration: InputDecoration(
-                labelText: s['statusBar.path'],
-                helperText: s['statusBar.pathHint'],
-              ),
+            if (picks.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 8),
+              Text(s['statusBar.pickFromState'], style: theme.textTheme.labelMedium),
+              ...picks,
+            ],
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              childrenPadding: const EdgeInsets.only(bottom: 8),
+              title: Text(s['statusBar.advanced'], style: theme.textTheme.labelMedium),
+              children: <Widget>[
+                TextField(
+                  controller: _path,
+                  decoration: InputDecoration(
+                    labelText: s['statusBar.path'],
+                    helperText: s['statusBar.pathHint'],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String?>(
+                  initialValue: _characterId,
+                  isDense: true,
+                  decoration: InputDecoration(
+                    labelText: s['experts.memory.character'],
+                    helperText: s['statusBar.characterHint'],
+                  ),
+                  items: <DropdownMenuItem<String?>>[
+                    DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text(s['statusBar.storyLevel']),
+                    ),
+                    for (final Character c in widget.cast)
+                      DropdownMenuItem<String?>(
+                        value: c.id,
+                        child: Text(c.name),
+                      ),
+                  ],
+                  onChanged: (String? value) => setState(() => _characterId = value),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<StatusBarDisplay>(
+                  initialValue: _display,
+                  isDense: true,
+                  decoration: InputDecoration(labelText: s['statusBar.display']),
+                  items: <DropdownMenuItem<StatusBarDisplay>>[
+                    for (final StatusBarDisplay d in StatusBarDisplay.values)
+                      DropdownMenuItem<StatusBarDisplay>(
+                        value: d,
+                        child: Text(s['statusBar.display.${d.name}']),
+                      ),
+                  ],
+                  onChanged: (StatusBarDisplay? value) =>
+                      setState(() => _display = value ?? StatusBarDisplay.auto),
+                ),
+                if (_display == StatusBarDisplay.number ||
+                    _display == StatusBarDisplay.progress) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: TextField(
+                          controller: _min,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: InputDecoration(labelText: s['statusBar.min']),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: _max,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: InputDecoration(labelText: s['statusBar.max']),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: _step,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: InputDecoration(labelText: s['statusBar.step']),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                if (_display == StatusBarDisplay.choice) ...<Widget>[
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _options,
+                    decoration: InputDecoration(
+                      labelText: s['statusBar.options'],
+                      helperText: s['statusBar.optionsHint'],
+                    ),
+                  ),
+                ],
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(s['statusBar.pinned']),
+                  value: _pinned,
+                  onChanged: (bool v) => setState(() => _pinned = v),
+                ),
+              ],
             ),
-            if (widget.paths.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 14),
-              Text(
-                s['statusBar.paths'],
-                style: Theme.of(context).textTheme.labelMedium,
-              ),
+            if (widget.paths.isNotEmpty && picks.isEmpty) ...<Widget>[
+              const SizedBox(height: 12),
+              Text(s['statusBar.paths'], style: theme.textTheme.labelMedium),
               const SizedBox(height: 6),
               Wrap(
                 spacing: 6,
@@ -354,7 +881,7 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
                   for (final String p in widget.paths.take(30))
                     ActionChip(
                       label: Text(p, style: const TextStyle(fontSize: 11)),
-                      onPressed: () => setState(() => _path.text = p),
+                      onPressed: () => _pickPath(p, _friendlyLabel(p, s)),
                     ),
                 ],
               ),
@@ -368,9 +895,21 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
           child: Text(s['common.cancel']),
         ),
         FilledButton(
-          onPressed: () => Navigator.of(context).pop(
-            (label: _label.text, path: _path.text),
-          ),
+          onPressed: () => Navigator.of(context).pop(_FieldDraft(
+            label: _label.text,
+            path: _path.text,
+            characterId: _characterId,
+            display: _display,
+            min: _numOrNull(_min),
+            max: _numOrNull(_max),
+            step: _numOrNull(_step),
+            options: _options.text
+                .split(RegExp(r'[,，]'))
+                .map((String e) => e.trim())
+                .where((String e) => e.isNotEmpty)
+                .toList(growable: false),
+            pinned: _pinned,
+          )),
           child: Text(s['common.save']),
         ),
       ],
@@ -379,9 +918,16 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
 }
 
 class StatusBarSheet extends ConsumerStatefulWidget {
-  const StatusBarSheet({super.key, required this.storyId});
+  const StatusBarSheet({
+    super.key,
+    required this.storyId,
+    this.initialCharacterId,
+    this.openAdd = false,
+  });
 
   final String storyId;
+  final String? initialCharacterId;
+  final bool openAdd;
 
   @override
   ConsumerState<StatusBarSheet> createState() => _StatusBarSheetState();
@@ -391,12 +937,19 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
   Story? _story;
   List<StatusBarItem> _items = const <StatusBarItem>[];
   List<String> _paths = const <String>[];
+  StoryState? _state;
+  List<Character> _cast = const <Character>[];
   bool _enabled = true;
 
   @override
   void initState() {
     super.initState();
     _load();
+    if (widget.openAdd) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _editItem(null);
+      });
+    }
   }
 
   void _load() {
@@ -405,11 +958,12 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
     if (story == null) return;
     final StorySettings settings = story.settings;
     final List<String> paths = <String>[];
+    StoryState? state;
     final Branch? branch = story.activeBranchId == null
         ? runtime.stories.mainBranch(story.id)
         : runtime.stories.branchById(story.activeBranchId!);
     if (branch != null) {
-      final StoryState? state = runtime.states.latest(branch.id);
+      state = runtime.states.latest(branch.id);
       if (state != null) paths.addAll(state.leafPaths());
     }
     setState(() {
@@ -417,6 +971,8 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
       _enabled = settings.statusBarEnabled;
       _items = List<StatusBarItem>.of(settings.effectiveStatusBarItems);
       _paths = paths;
+      _state = state;
+      _cast = runtime.worlds.characters(story.worldId);
     });
   }
 
@@ -438,19 +994,25 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
 
   Future<void> _editItem(StatusBarItem? existing) async {
     final AppStrings s = ref.read(stringsProvider);
-    final ({String label, String path})? saved = await showDialog<({String label, String path})>(
+    final _FieldDraft? saved = await showDialog<_FieldDraft>(
       context: context,
       builder: (BuildContext context) => _StatusFieldDialog(
         existing: existing,
         paths: _paths,
         strings: s,
+        cast: _cast,
+        state: _state,
+        defaultCharacterId: widget.initialCharacterId,
       ),
     );
     if (saved == null) return;
     final String labelText = saved.label.trim();
     final String rawPath = saved.path.trim();
     final String normalized = normalizePath(rawPath);
-    final String? error = validatePath(normalized);
+    // A template path is validated with a placeholder character id; the
+    // concrete id is substituted at render/edit time.
+    final String probe = normalizePath(normalized.replaceAll('{characterId}', 'placeholder'));
+    final String? error = validatePath(probe);
     if (error != null) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -458,21 +1020,33 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
       );
       return;
     }
+    final String? characterId =
+        saved.characterId == null || saved.characterId!.trim().isEmpty
+            ? null
+            : saved.characterId!.trim();
     final StatusBarItem next = StatusBarItem(
       label: labelText.isEmpty ? normalized : labelText,
       path: normalized,
+      characterId: characterId,
+      display: saved.display,
+      min: saved.min,
+      max: saved.max,
+      step: saved.step,
+      options: saved.options,
+      pinned: saved.pinned,
     );
     final List<StatusBarItem> updated = List<StatusBarItem>.of(_items);
+    bool sameBinding(StatusBarItem a, StatusBarItem b) =>
+        a.path == b.path && a.characterId == b.characterId;
     if (existing == null) {
-      if (updated.any((StatusBarItem e) => e.path == next.path)) {
-        updated[updated.indexWhere((StatusBarItem e) => e.path == next.path)] = next;
+      final int index = updated.indexWhere((StatusBarItem e) => sameBinding(e, next));
+      if (index >= 0) {
+        updated[index] = next;
       } else {
         updated.add(next);
       }
     } else {
-      final int index = updated.indexWhere(
-        (StatusBarItem e) => e.path == existing.path && e.label == existing.label,
-      );
+      final int index = updated.indexWhere((StatusBarItem e) => sameBinding(e, existing));
       if (index >= 0) {
         updated[index] = next;
       } else {
@@ -490,14 +1064,110 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
     _save(kDefaultStatusBarItems);
   }
 
+  void _addPreset(String kind) {
+    final AppStrings s = ref.read(stringsProvider);
+    final List<StatusBarItem> added = <StatusBarItem>[];
+    void add(String labelKey, String path, {String? characterId, StatusBarDisplay display = StatusBarDisplay.auto, double? min, double? max, double? step}) {
+      added.add(StatusBarItem(
+        label: s[labelKey],
+        path: path,
+        characterId: characterId,
+        display: display,
+        min: min,
+        max: max,
+        step: step,
+      ));
+    }
+
+    switch (kind) {
+      case 'scene':
+        add('statusBar.field.location', 'scene.location');
+        add('statusBar.field.time', 'scene.time');
+        add('statusBar.field.weather', 'scene.weather');
+      case 'relationship':
+        final Character? c = _cast.where((Character e) => !e.isNarrator).firstOrNull;
+        if (c == null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(s['statusBar.preset.noCharacter'])),
+          );
+          return;
+        }
+        add('statusBar.field.affection', 'characters.{characterId}.affection',
+            characterId: c.id, display: StatusBarDisplay.progress, min: 0, max: 100, step: 1);
+        add('statusBar.field.trust', 'characters.{characterId}.trust',
+            characterId: c.id, display: StatusBarDisplay.progress, min: 0, max: 100, step: 1);
+        add('statusBar.field.relationship', 'characters.{characterId}.relationship',
+            characterId: c.id);
+        add('statusBar.field.mood', 'characters.{characterId}.mood', characterId: c.id);
+        add('statusBar.field.status', 'characters.{characterId}.status', characterId: c.id);
+      case 'survival':
+        add('statusBar.field.hp', 'player.hp', display: StatusBarDisplay.progress, min: 0, max: 100, step: 1);
+        add('statusBar.field.stamina', 'player.stamina', display: StatusBarDisplay.progress, min: 0, max: 100, step: 1);
+        add('statusBar.field.sanity', 'player.sanity', display: StatusBarDisplay.progress, min: 0, max: 100, step: 1);
+    }
+    final List<StatusBarItem> merged = List<StatusBarItem>.of(_items);
+    for (final StatusBarItem item in added) {
+      final bool exists = merged.any((StatusBarItem e) =>
+          e.path == item.path && e.characterId == item.characterId);
+      if (!exists && merged.length < StorySettings.maxStatusBarItems) {
+        merged.add(item);
+      }
+    }
+    _save(merged);
+  }
+
+  String _characterName(String? id) {
+    if (id == null || id.isEmpty) return '';
+    for (final Character c in _cast) {
+      if (c.id == id) return c.name;
+    }
+    return id;
+  }
+
   @override
   Widget build(BuildContext context) {
     final AppStrings s = ref.watch(stringsProvider);
     final ThemeData theme = Theme.of(context);
     final ColorScheme scheme = theme.colorScheme;
+    final List<StatusBarItem> storyItems =
+        _items.where((StatusBarItem e) => !e.isCharacterBound).toList(growable: false);
+    final Map<String, List<StatusBarItem>> byCharacter = <String, List<StatusBarItem>>{};
+    for (final StatusBarItem item in _items.where((StatusBarItem e) => e.isCharacterBound)) {
+      byCharacter.putIfAbsent(item.characterId ?? '', () => <StatusBarItem>[]).add(item);
+    }
+
+    Widget tile(StatusBarItem item) {
+      final String? cid = item.characterId;
+      final String name = _characterName(cid);
+      final String subtitle = item.isCharacterBound
+          ? <String>[if (name.isNotEmpty) name, item.path].join(' · ')
+          : item.path;
+      return ListTile(
+        dense: true,
+        title: Text(item.label),
+        subtitle: Text(subtitle),
+        onTap: () => _editItem(item),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            IconButton(
+              tooltip: s['statusBar.editField'],
+              icon: const Icon(Icons.edit_outlined, size: 18),
+              onPressed: () => _editItem(item),
+            ),
+            IconButton(
+              tooltip: s['statusBar.remove'],
+              icon: const Icon(Icons.delete_outline, size: 18),
+              onPressed: () => _remove(item),
+            ),
+          ],
+        ),
+      );
+    }
+
     return DraggableScrollableSheet(
       expand: false,
-      initialChildSize: 0.72,
+      initialChildSize: 0.78,
       maxChildSize: 0.95,
       builder: (BuildContext context, ScrollController scroll) => ListView(
         controller: scroll,
@@ -534,6 +1204,31 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
             },
           ),
           Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+            child: Text(s['statusBar.presets'], style: theme.textTheme.labelMedium),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: <Widget>[
+                ActionChip(
+                  label: Text(s['statusBar.preset.scene']),
+                  onPressed: () => _addPreset('scene'),
+                ),
+                ActionChip(
+                  label: Text(s['statusBar.preset.relationship']),
+                  onPressed: () => _addPreset('relationship'),
+                ),
+                ActionChip(
+                  label: Text(s['statusBar.preset.survival']),
+                  onPressed: () => _addPreset('survival'),
+                ),
+              ],
+            ),
+          ),
+          Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
             child: Row(
               children: <Widget>[
@@ -555,28 +1250,24 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
               child: Text(s['statusBar.empty'], style: theme.textTheme.bodySmall),
             ),
-          for (final StatusBarItem item in _items)
-            ListTile(
-              dense: true,
-              title: Text(item.label),
-              subtitle: Text(item.path),
-              onTap: () => _editItem(item),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  IconButton(
-                    tooltip: s['statusBar.editField'],
-                    icon: const Icon(Icons.edit_outlined, size: 18),
-                    onPressed: () => _editItem(item),
-                  ),
-                  IconButton(
-                    tooltip: s['statusBar.remove'],
-                    icon: const Icon(Icons.delete_outline, size: 18),
-                    onPressed: () => _remove(item),
-                  ),
-                ],
+          if (storyItems.isNotEmpty) ...<Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Text(s['statusBar.storySection'],
+                  style: theme.textTheme.labelMedium?.copyWith(color: scheme.primary)),
+            ),
+            for (final StatusBarItem item in storyItems) tile(item),
+          ],
+          for (final MapEntry<String, List<StatusBarItem>> group in byCharacter.entries) ...<Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Text(
+                '${s['statusBar.characterSection']} · ${_characterName(group.key)}',
+                style: theme.textTheme.labelMedium?.copyWith(color: scheme.primary),
               ),
             ),
+            for (final StatusBarItem item in group.value) tile(item),
+          ],
           if (_story == null)
             Padding(
               padding: const EdgeInsets.all(16),
@@ -585,5 +1276,12 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
         ],
       ),
     );
+  }
+}
+
+extension _FirstOrNull<E> on Iterable<E> {
+  E? get firstOrNull {
+    final Iterator<E> it = iterator;
+    return it.moveNext() ? it.current : null;
   }
 }

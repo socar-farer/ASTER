@@ -1,7 +1,7 @@
 name: aster_rp
 description: "Aster - a world-and-story centric AI roleplay app for Android."
 publish_to: 'none'
-version: 0.7.0+8
+version: 0.7.1+9
 
 environment:
   sdk: '>=3.6.0 <4.0.0'

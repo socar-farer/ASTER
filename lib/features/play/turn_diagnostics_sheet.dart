@@ -1,0 +1,285 @@
+// Read-only per-turn diagnostics: token budget/cache, timing, memory recall
+// reasons, lorebook decisions, patch ops, cast proposals and optional critic.
+// Opens only on explicit user action; never regenerates or rewrites anything.
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../app/providers.dart';
+import '../../core/context/context_compiler.dart';
+import '../../core/domain/cast_proposal.dart';
+import '../../core/domain/message.dart';
+import '../../core/domain/story.dart';
+import '../../core/domain/turn.dart';
+import '../../core/domain/world.dart';
+import '../../core/services/app_runtime.dart';
+import '../../core/services/narrative_critic.dart';
+import '../../core/services/story_session.dart';
+import '../../l10n/strings.dart';
+
+Future<void> showTurnDiagnosticsSheet(
+  BuildContext context, {
+  required String storyId,
+  Turn? turn,
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (BuildContext context) => TurnDiagnosticsSheet(
+      storyId: storyId,
+      turn: turn,
+    ),
+  );
+}
+
+class TurnDiagnosticsSheet extends ConsumerStatefulWidget {
+  const TurnDiagnosticsSheet({super.key, required this.storyId, this.turn});
+
+  final String storyId;
+  final Turn? turn;
+
+  @override
+  ConsumerState<TurnDiagnosticsSheet> createState() => _TurnDiagnosticsSheetState();
+}
+
+class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
+  Future<List<CriticIssue>>? _criticFuture;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppStrings s = ref.watch(stringsProvider);
+    final AppRuntime runtime = ref.read(runtimeProvider);
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme scheme = theme.colorScheme;
+    final Story? story = runtime.stories.byId(widget.storyId);
+    final Branch? branch = story == null
+        ? null
+        : (story.activeBranchId == null
+            ? runtime.stories.mainBranch(story.id)
+            : runtime.stories.branchById(story.activeBranchId!));
+    final Turn? turn = widget.turn ??
+        (branch == null ? null : runtime.turns.recent(branch.id, limit: 1).firstOrNull);
+    if (turn == null) {
+      return SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(s['play.diagNone']),
+        ),
+      );
+    }
+    final GenerationTrace? trace = _decodeTrace(turn.traceJson);
+    final Message? reply = turn.messageIds.isEmpty
+        ? null
+        : runtime.messages.byId(turn.messageIds.last);
+    final Character? speaker = reply?.characterId == null
+        ? null
+        : runtime.worlds.characterById(reply!.characterId!);
+    final List<CastProposal> proposals = runtime.castProposals.forTurn(turn.id);
+    final StorySession? session = story == null ? null : (StorySession(runtime, story: story)..load());
+    if (_criticFuture == null && session != null) {
+      _criticFuture = runtime.critic.review(
+        session: session,
+        prose: reply?.content ?? '',
+        speaker: speaker,
+        messageId: reply?.id,
+      );
+    }
+
+    final List<TraceEntry> memoryEntries = trace?.entries
+            .where((TraceEntry e) =>
+                e.candidateKind == 'memory' ||
+                e.source.startsWith('mem.') ||
+                e.source == 'memory')
+            .toList(growable: false) ??
+        const <TraceEntry>[];
+    final List<TraceEntry> loreEntries = trace?.entries
+            .where((TraceEntry e) => e.section == ContextSection.lorebook)
+            .toList(growable: false) ??
+        const <TraceEntry>[];
+    final String model = story?.settings.modelId ?? '—';
+
+    return DraggableScrollableSheet(
+      expand: false,
+      initialChildSize: 0.8,
+      maxChildSize: 0.95,
+      builder: (BuildContext context, ScrollController scroll) => ListView(
+        controller: scroll,
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
+        children: <Widget>[
+          Text(s['play.diagnosticsTitle'], style: theme.textTheme.titleLarge),
+          const SizedBox(height: 8),
+          if (trace != null) ...<Widget>[
+            _sectionTitle(context, s['play.diagContext']),
+            Text(
+              s.t('play.diagBudget', <String, Object?>{
+                'used': trace.usedTokens,
+                'budget': trace.budgetTokens - trace.reservedOutputTokens,
+                'cacheable': trace.cacheableTokens,
+                'hash': trace.prefixHash.isEmpty ? '—' : trace.prefixHash,
+              }),
+              style: theme.textTheme.bodySmall,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              s.t('play.diagTiming', <String, Object?>{
+                'ttft': turn.ttftMs,
+                'total': turn.totalMs,
+                'model': model,
+              }),
+              style: theme.textTheme.bodySmall,
+            ),
+            if (trace.warnings.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  trace.warnings.join('\n'),
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+                ),
+              ),
+          ],
+          const SizedBox(height: 12),
+          _sectionTitle(context, s['play.diagMemory']),
+          if (memoryEntries.isEmpty)
+            Text(s['play.diagNone'], style: theme.textTheme.bodySmall)
+          else
+            for (final TraceEntry e in memoryEntries.take(20))
+              _row(
+                context,
+                title: '${e.source}  [${e.decision.name}]',
+                subtitle: <String>[
+                  if (e.score != null) 'score ${e.score!.toStringAsFixed(2)}',
+                  if (e.reason != null) e.reason!,
+                  if (e.note != null) e.note!,
+                  if (e.tokens > 0) '${e.tokens}t',
+                ].join(' · '),
+              ),
+          const SizedBox(height: 12),
+          _sectionTitle(context, s['play.diagLore']),
+          if (loreEntries.isEmpty)
+            Text(s['play.diagNone'], style: theme.textTheme.bodySmall)
+          else
+            for (final TraceEntry e in loreEntries.take(20))
+              _row(
+                context,
+                title: '${e.source}  [${e.decision.name}]',
+                subtitle: <String>[
+                  if (e.reason != null) e.reason!,
+                  if (e.tokens > 0) '${e.tokens}t',
+                ].join(' · '),
+              ),
+          const SizedBox(height: 12),
+          _sectionTitle(context, s['play.diagPatch']),
+          if (turn.patch.ops.isEmpty)
+            Text(s['play.diagNone'], style: theme.textTheme.bodySmall)
+          else
+            for (final op in turn.patch.ops)
+              _row(
+                context,
+                title: '${op.kind.name} ${op.path}',
+                subtitle: <String>[
+                  if (op.value != null) '= ${op.value}',
+                  if (op.reason.isNotEmpty) op.reason,
+                  if (op.evidence.isNotEmpty) '“${op.evidence}”',
+                ].join(' · '),
+              ),
+          const SizedBox(height: 12),
+          _sectionTitle(context, s['play.diagCast']),
+          if (proposals.isEmpty)
+            Text(s['play.diagNone'], style: theme.textTheme.bodySmall)
+          else
+            for (final CastProposal p in proposals)
+              _row(
+                context,
+                title: '${p.draft.name}  [${p.status.name}]',
+                subtitle: <String>[
+                  if (p.draft.role.isNotEmpty) p.draft.role,
+                  if (p.draft.reason.isNotEmpty) p.draft.reason,
+                  if (p.draft.evidence.isNotEmpty) '“${p.draft.evidence}”',
+                ].join(' · '),
+              ),
+          const SizedBox(height: 12),
+          _sectionTitle(context, s['play.diagCritic']),
+          FutureBuilder<List<CriticIssue>>(
+            future: _criticFuture,
+            builder: (BuildContext context, AsyncSnapshot<List<CriticIssue>> snap) {
+              if (!snap.hasData) {
+                return Text(s['play.diagNone'], style: theme.textTheme.bodySmall);
+              }
+              final List<CriticIssue> issues = snap.data!;
+              if (issues.isEmpty) {
+                return Text(s['play.diagNone'], style: theme.textTheme.bodySmall);
+              }
+              return Column(
+                children: <Widget>[
+                  for (final CriticIssue issue in issues)
+                    _row(
+                      context,
+                      title: '${issue.severity} · ${issue.code}',
+                      subtitle: <String>[
+                        issue.message,
+                        if (issue.evidence.isNotEmpty) '“${issue.evidence}”',
+                        if (issue.suggestion.isNotEmpty) issue.suggestion,
+                      ].join(' · '),
+                      color: issue.isError ? scheme.error : null,
+                    ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  GenerationTrace? _decodeTrace(String raw) {
+    if (raw.trim().isEmpty) return null;
+    try {
+      final Object? decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return GenerationTrace.fromJson(
+          decoded.map((Object? k, Object? v) => MapEntry(k.toString(), v)),
+        );
+      }
+    } on FormatException {
+      return null;
+    }
+    return null;
+  }
+
+  Widget _sectionTitle(BuildContext context, String text) => Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Text(
+          text,
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                color: Theme.of(context).colorScheme.primary,
+              ),
+        ),
+      );
+
+  Widget _row(BuildContext context, {required String title, required String subtitle, Color? color}) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(title, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: color)),
+            if (subtitle.trim().isNotEmpty)
+              Text(
+                subtitle,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+              ),
+          ],
+        ),
+      );
+}
+
+extension _FirstOrNull<E> on Iterable<E> {
+  E? get firstOrNull {
+    final Iterator<E> it = iterator;
+    return it.moveNext() ? it.current : null;
+  }
+}

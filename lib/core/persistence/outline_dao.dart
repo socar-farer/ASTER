@@ -49,10 +49,12 @@ class OutlineDao {
   void upsertNode(OutlineNode n) {
     final Row r = n.toRow();
     db.db.execute(
-      'INSERT INTO outline_nodes(id, story_id, position, title, detail, status, completed_seq, created_at) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?) '
+      'INSERT INTO outline_nodes(id, story_id, position, title, detail, status, completed_seq, created_at, '
+      'world_ref, source) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(id) DO UPDATE SET position = excluded.position, title = excluded.title, '
-      'detail = excluded.detail, status = excluded.status, completed_seq = excluded.completed_seq',
+      'detail = excluded.detail, status = excluded.status, completed_seq = excluded.completed_seq, '
+      'world_ref = excluded.world_ref, source = excluded.source',
       <Object?>[
         r['id'],
         r['story_id'],
@@ -62,6 +64,8 @@ class OutlineDao {
         r['status'],
         r['completed_seq'],
         r['created_at'],
+        r['world_ref'],
+        r['source'],
       ],
     );
   }

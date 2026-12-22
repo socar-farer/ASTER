@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'common.dart';
+import 'cast_proposal.dart';
 import 'message.dart';
 import 'state_patch.dart';
 import 'story.dart';
@@ -39,8 +40,11 @@ class Turn {
     this.requestId,
     this.promptTokens = 0,
     this.completionTokens = 0,
+    this.ttftMs = 0,
+    this.totalMs = 0,
     this.estimated = true,
     this.traceId,
+    this.traceJson = '',
     this.patch = StatePatch.none,
     this.appliedPatch = false,
     this.failureKind,
@@ -64,10 +68,21 @@ class Turn {
   final int promptTokens;
   final int completionTokens;
 
+  /// Time to first visible token and total turn duration, in milliseconds.
+  /// Injectable clocks make tests deterministic (usually 0).
+  final int ttftMs;
+  final int totalMs;
+
   /// False when the numbers came from a reported `usage` block.
   final bool estimated;
 
   final String? traceId;
+
+  /// Serialized `GenerationTrace.toJson()` for this turn. Kept as JSON text so
+  /// the domain layer does not depend on the compiler; readers decode it with
+  /// `GenerationTrace.fromJson(jsonDecode(turn.traceJson))`.
+  final String traceJson;
+
   final StatePatch patch;
   final bool appliedPatch;
   final String? failureKind;
@@ -86,8 +101,11 @@ class Turn {
     List<String>? messageIds,
     int? promptTokens,
     int? completionTokens,
+    int? ttftMs,
+    int? totalMs,
     bool? estimated,
     String? traceId,
+    String? traceJson,
     StatePatch? patch,
     bool? appliedPatch,
     String? failureKind,
@@ -105,8 +123,11 @@ class Turn {
       requestId: requestId,
       promptTokens: promptTokens ?? this.promptTokens,
       completionTokens: completionTokens ?? this.completionTokens,
+      ttftMs: ttftMs ?? this.ttftMs,
+      totalMs: totalMs ?? this.totalMs,
       estimated: estimated ?? this.estimated,
       traceId: traceId ?? this.traceId,
+      traceJson: traceJson ?? this.traceJson,
       patch: patch ?? this.patch,
       appliedPatch: appliedPatch ?? this.appliedPatch,
       failureKind: failureKind ?? this.failureKind,
@@ -130,8 +151,11 @@ class Turn {
         requestId: strOrNull(r['request_id']),
         promptTokens: intOr(r['prompt_tokens'], 0),
         completionTokens: intOr(r['completion_tokens'], 0),
+        ttftMs: intOr(r['ttft_ms'], 0),
+        totalMs: intOr(r['total_ms'], 0),
         estimated: intOr(r['estimated'], 1) != 0,
         traceId: strOrNull(r['trace_id']),
+        traceJson: (r['trace_json'] as String?) ?? '',
         patch: r['patch'] == null ? StatePatch.none : _patchFrom(r['patch']),
         appliedPatch: intOr(r['applied_patch'], 0) != 0,
         failureKind: strOrNull(r['failure_kind']),
@@ -151,8 +175,11 @@ class Turn {
         'request_id': requestId,
         'prompt_tokens': promptTokens,
         'completion_tokens': completionTokens,
+        'ttft_ms': ttftMs,
+        'total_ms': totalMs,
         'estimated': estimated ? 1 : 0,
         'trace_id': traceId,
+        'trace_json': traceJson,
         'patch': _patchEncode(patch),
         'applied_patch': appliedPatch ? 1 : 0,
         'failure_kind': failureKind,
@@ -179,6 +206,7 @@ class CommitRequest {
     this.stateWriteMode = StateWriteMode.autoCommit,
     this.userConfirmed = false,
     this.payloadHash = '',
+    this.proposals = const <CastProposal>[],
   });
 
   final String turnId;
@@ -212,6 +240,10 @@ class CommitRequest {
 
   /// Digest of messages + patch, used to detect a reused request id.
   final String payloadHash;
+
+  /// Pending cast proposals committed atomically with the reply (schema v10).
+  /// A failed transaction must never leave an orphaned proposal.
+  final List<CastProposal> proposals;
 }
 
 class PrecheckInputs {

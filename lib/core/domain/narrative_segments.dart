@@ -400,6 +400,7 @@ class _Attribution {
 String sanitizeProse(String text, {bool final_ = true}) {
   String out = _dropFences(text, 'state');
   out = _dropFences(out, 'outline');
+  out = _dropFences(out, 'cast');
   out = _dropTagPair(out, 'think');
   out = _dropTagPair(out, 'thinking');
   out = _dropTagPair(out, 'reasoning');

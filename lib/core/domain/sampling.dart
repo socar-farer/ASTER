@@ -186,6 +186,25 @@ class SamplingPlan {
     return math.min(settings.maxContextTokens, providerContextWindow);
   }
 
+  /// Budget used for an actual turn.
+  ///
+  /// [ContextBudgetMode.auto] follows the selected provider's context window
+  /// (the compiler still subtracts the reserved reply tokens), so a 128k model
+  /// is not silently capped at the 6000-token manual default. [manual] keeps
+  /// the historical min(configured, window) behaviour.
+  static int resolveContextBudget(
+    StorySettings settings, {
+    required int providerContextWindow,
+  }) {
+    if (providerContextWindow < 200) return settings.maxContextTokens;
+    if (settings.contextMode == ContextBudgetMode.auto) {
+      // Never shrink below the explicit setting if the provider reports a
+      // smaller window than the user asked for; the window is the hard cap.
+      return math.max(200, providerContextWindow);
+    }
+    return math.min(settings.maxContextTokens, providerContextWindow);
+  }
+
   /// The output reservation can never be smaller than the reply limit, or a
   /// large reply limit would silently overrun the budget. Both sides are
   /// clamped so corrupt/imported values cannot produce a negative or absurd

@@ -2,6 +2,7 @@ import 'package:collection/collection.dart';
 
 import '../domain/message.dart';
 import '../domain/world.dart';
+import 'scene_manager.dart';
 import 'story_session.dart';
 
 /// Who speaks in the next beat, and why.
@@ -52,6 +53,7 @@ class GroupChatScheduler {
     int? maxSpeakers,
     Set<String> excludedCharacterIds = const <String>{},
     String? preferredSpeakerId,
+    Iterable<String> sceneKeywords = const <String>[],
   }) {
     final List<Character> pool = cast
         .where((Character c) =>
@@ -94,6 +96,23 @@ class GroupChatScheduler {
       score += (c.importance - 3) * 0.5;
       if (c.goals.isNotEmpty && c.goals.any(haystack.contains)) score += 0.6;
       if (c.forbidden.isNotEmpty && c.forbidden.any(haystack.contains)) score -= 1.0;
+      // Scene relevance: a character whose role/goals/persona share keywords
+      // with the current scene is slightly more likely to step in, without
+      // letting newly-introduced (importance 2) characters steal the spotlight.
+      final List<String> keywords = sceneKeywords
+          .map((String e) => e.trim().toLowerCase())
+          .where((String e) => e.length >= 2)
+          .toList(growable: false);
+      if (keywords.isNotEmpty) {
+        final String profile = '${c.role} ${c.goals.join(' ')} ${c.persona} '
+                '${c.aliases.join(' ')} ${c.name}'
+            .toLowerCase();
+        int hits = 0;
+        for (final String k in keywords) {
+          if (profile.contains(k)) hits += 1;
+        }
+        if (hits > 0) score += 0.35 + 0.15 * (hits.clamp(0, 2) - 1);
+      }
       if (preferredSpeakerId != null && c.id == preferredSpeakerId) {
         score += 100;
       }
@@ -159,9 +178,12 @@ sealed class GroupChatEvent {
 }
 
 class GroupPlanEvent extends GroupChatEvent {
-  const GroupPlanEvent(this.plan);
+  const GroupPlanEvent(this.plan, {this.scenePlan});
 
   final SpeakerPlan plan;
+
+  /// Deterministic scene/director summary for this beat (optional, additive).
+  final ScenePlan? scenePlan;
 }
 
 /// Wraps a single speaker's turn so the UI can label the bubble.
@@ -199,13 +221,26 @@ class GroupChatRunner {
     String? preferredSpeakerId,
   }) async* {
     final int? effectiveMax = maxSpeakers ?? session.story.settings.groupMaxSpeakers;
+    final List<Message> recent = session.recent(limit: 12);
+    final List<String> sceneKeywords = <String>[
+      for (final Object? v in session.state.readMap('scene').values)
+        if (v is String && v.trim().isNotEmpty) v.trim(),
+    ];
     final SpeakerPlan plan = scheduler.plan(
       cast: session.cast,
-      recent: session.recent(limit: 12),
+      recent: recent,
       playerInput: input,
       maxSpeakers: effectiveMax,
       excludedCharacterIds: awayCharacterIds,
       preferredSpeakerId: preferredSpeakerId,
+      sceneKeywords: sceneKeywords,
+    );
+    final SceneSnapshot snapshot = session.sceneSnapshot();
+    final ScenePlan scenePlan = SceneManager.planScene(
+      snapshot,
+      playerInput: input,
+      speakerIds: plan.speakers.map((Character c) => c.id).toList(growable: false),
+      speakerCount: plan.speakers.length,
     );
 
     if (plan.isEmpty) {
@@ -225,7 +260,7 @@ class GroupChatRunner {
       return;
     }
 
-    yield GroupPlanEvent(plan);
+    yield GroupPlanEvent(plan, scenePlan: scenePlan);
 
     int spoken = 0;
     for (final Character speaker in plan.speakers) {

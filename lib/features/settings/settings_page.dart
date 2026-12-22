@@ -1127,18 +1127,44 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
     ];
     return Column(
       children: <Widget>[
-        _LabeledSlider(
-          label: strings['settings.contextBudget'],
-          valueLabel: '${settings.maxContextTokens} tokens',
-          value: settings.maxContextTokens.toDouble().clamp(2000, 128000),
-          min: 2000,
-          max: 128000,
-          divisions: 63,
-          onChanged: (double value) => _preview(
-            settings.copyWith(maxContextTokens: (value / 2000).round() * 2000),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+          child: DropdownButtonFormField<ContextBudgetMode>(
+            initialValue: settings.contextMode,
+            isDense: true,
+            decoration: InputDecoration(
+              labelText: strings['settings.contextMode'],
+              helperText: strings['settings.contextModeHint'],
+            ),
+            items: <DropdownMenuItem<ContextBudgetMode>>[
+              DropdownMenuItem<ContextBudgetMode>(
+                value: ContextBudgetMode.auto,
+                child: Text(strings['settings.contextModeAuto']),
+              ),
+              DropdownMenuItem<ContextBudgetMode>(
+                value: ContextBudgetMode.manual,
+                child: Text(strings['settings.contextModeManual']),
+              ),
+            ],
+            onChanged: (ContextBudgetMode? value) {
+              if (value == null) return;
+              _commit(settings.copyWith(contextMode: value));
+            },
           ),
-          onChangeEnd: (_) => _commit(_settings),
         ),
+        if (settings.contextMode == ContextBudgetMode.manual)
+          _LabeledSlider(
+            label: strings['settings.contextBudget'],
+            valueLabel: '${settings.maxContextTokens} tokens',
+            value: settings.maxContextTokens.toDouble().clamp(2000, 128000),
+            min: 2000,
+            max: 128000,
+            divisions: 63,
+            onChanged: (double value) => _preview(
+              settings.copyWith(maxContextTokens: (value / 2000).round() * 2000),
+            ),
+            onChangeEnd: (_) => _commit(_settings),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
           child: Align(
@@ -1147,12 +1173,18 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               effectiveProvider == null
                   ? strings['settings.contextBudgetHint']
                   : strings.t('settings.contextBudgetEffective', <String, Object?>{
-                      'budget': settings.maxContextTokens,
+                      'budget': settings.contextMode == ContextBudgetMode.auto
+                          ? SamplingPlan.resolveContextBudget(
+                              settings,
+                              providerContextWindow: effectiveProvider.contextWindow,
+                            )
+                          : settings.maxContextTokens,
                       'window': effectiveProvider.contextWindow,
-                      'effective': SamplingPlan.effectiveContextBudget(
+                      'effective': SamplingPlan.resolveContextBudget(
                         settings,
                         providerContextWindow: effectiveProvider.contextWindow,
-                      ),
+                      ) -
+                          SamplingPlan.effectiveReservedOutputTokens(settings),
                     }),
               style: Theme.of(context).textTheme.labelSmall?.copyWith(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -1221,6 +1253,46 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
           onChanged: (bool value) => _commit(settings.copyWith(
             stateWriteMode: value ? StateWriteMode.confirm : StateWriteMode.autoCommit,
           )),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: DropdownButtonFormField<CharacterIntakeMode>(
+            initialValue: settings.characterIntakeMode,
+            decoration: InputDecoration(
+              labelText: strings['settings.characterIntake'],
+              helperText: strings['settings.characterIntakeHint'],
+            ),
+            items: <DropdownMenuItem<CharacterIntakeMode>>[
+              for (final CharacterIntakeMode mode in CharacterIntakeMode.values)
+                DropdownMenuItem<CharacterIntakeMode>(
+                  value: mode,
+                  child: Text(strings['settings.intake.${mode.name}']),
+                ),
+            ],
+            onChanged: (CharacterIntakeMode? mode) async {
+              if (mode == null) return;
+              if (mode == CharacterIntakeMode.auto) {
+                final bool? ok = await showDialog<bool>(
+                  context: context,
+                  builder: (BuildContext context) => AlertDialog(
+                    content: Text(strings['settings.intakeAutoConfirm']),
+                    actions: <Widget>[
+                      TextButton(
+                        onPressed: () => Navigator.of(context).pop(false),
+                        child: Text(strings['common.cancel']),
+                      ),
+                      FilledButton(
+                        onPressed: () => Navigator.of(context).pop(true),
+                        child: Text(strings['common.confirm']),
+                      ),
+                    ],
+                  ),
+                );
+                if (ok != true) return;
+              }
+              _commit(settings.copyWith(characterIntakeMode: mode));
+            },
+          ),
         ),
         SwitchListTile(
           title: Text(strings['settings.suggestions']),
@@ -1584,6 +1656,12 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               subtitle: Text(strings['settings.regexEnabledHint']),
               value: settings.regexEnabled,
               onChanged: (bool value) => _commit(settings.copyWith(regexEnabled: value)),
+            ),
+            SwitchListTile(
+              title: Text(strings['settings.enableCritic']),
+              subtitle: Text(strings['settings.enableCriticHint']),
+              value: settings.enableCritic,
+              onChanged: (bool value) => _commit(settings.copyWith(enableCritic: value)),
             ),
             SwitchListTile(
               title: Text(strings['settings.utilityModel']),

@@ -5,11 +5,14 @@ import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 
 import '../context/cast_dossier.dart';
+import '../context/character_state.dart';
 import '../context/context_compiler.dart';
+import '../domain/cast_proposal.dart';
 import '../domain/memory.dart';
 import '../domain/message.dart';
 import '../domain/message_swipe.dart';
 import '../domain/narrative_segments.dart';
+import '../domain/outline.dart';
 import '../domain/preset.dart';
 import '../domain/provider.dart';
 import '../domain/sampling.dart';
@@ -22,7 +25,7 @@ import '../domain/world.dart';
 import '../failures.dart';
 import '../json_x.dart';
 import '../logger.dart';
-import '../persistence/memory_dao.dart' show kSeqInfinity;
+import '../persistence/memory_dao.dart' show RecallDiagnostic, RecallResult;
 import '../persistence/messages_dao.dart';
 import '../persistence/turns_dao.dart';
 import '../text/regex_pipeline.dart';
@@ -32,6 +35,8 @@ import 'app_runtime.dart';
 import 'authorization.dart' show sanitizeDestination;
 import 'outline_service.dart';
 import 'memory_service.dart';
+import 'plugin_manager.dart';
+import 'scene_manager.dart';
 
 /// Events emitted while a turn runs, so the UI never has to poll.
 sealed class TurnEvent {
@@ -83,6 +88,15 @@ class TurnFailed extends TurnEvent {
 
   final AppException error;
   final Turn? turn;
+}
+
+/// Coarse progress stages for UI feedback. Never carries chain-of-thought.
+enum TurnStage { preparing, recalling, generating, validating, committing }
+
+class TurnStageEvent extends TurnEvent {
+  const TurnStageEvent(this.stage);
+
+  final TurnStage stage;
 }
 
 /// One story being played.
@@ -139,6 +153,168 @@ class StorySession {
   int get headVersion => branch.headVersion;
 
   int get nextSeq => runtime.messages.nextSeq(branch.id);
+
+  /// Public resolver so the orchestrator/UI can show whether a utility model
+  /// is active without duplicating provider checks.
+  ProviderProfile? resolveUtilityProvider() => _resolveUtilityProvider(_story.settings);
+
+  /// Deterministic snapshot of the current scene for planning and diagnostics.
+  SceneSnapshot sceneSnapshot({Character? activeSpeaker}) {
+    if (_branch == null) load();
+    final List<Message> tail = runtime.messages.visibleTail(branchId: branch.id, limit: 8);
+    final String? lastSpeaker = tail
+        .where((Message m) => m.role == MessageRole.character && m.characterId != null)
+        .map((Message m) => m.characterId)
+        .firstOrNull;
+    final List<OutlineNode> outlineNodes = runtime.outlineService.nodes(_story.id);
+    return SceneManager.snapshot(
+      story: _story,
+      branchId: branch.id,
+      state: _state,
+      cast: _cast,
+      activeSpeaker: activeSpeaker,
+      lastSpeaker: lastSpeaker,
+      outlineNodes: outlineNodes,
+      hasWorldOutline: world.outline.isNotEmpty,
+      replyCount: runtime.messages.replyCountInBranch(branch.id),
+      threadsDigest: runtime.narrative.digest(_story.id, nextSeq),
+    );
+  }
+
+  /// Unified recall path shared by [preview]/[send]/[regenerateSwipe]:
+  /// deterministic relevance + branch/cognition/away filters produce both the
+  /// selected records and the trace diagnostics explaining every skip.
+  ({
+    List<MemoryRecord> memories,
+    List<MemoryRecord> shared,
+    List<MemoryTraceCandidate> diagnostics,
+  }) _gatherMemories({
+    required Character? speaker,
+    required int currentSeq,
+    required List<Message> transcript,
+    required String playerInput,
+    required int limit,
+  }) {
+    final MemoryService service = MemoryService(runtime);
+    final Set<String> away = _story.settings.awayCharacterIds.toSet();
+    final StringBuffer query = StringBuffer(playerInput);
+    for (final Message m in transcript.skip(math.max(0, transcript.length - 3))) {
+      if (m.content.trim().isNotEmpty) query.write('\n${m.content}');
+    }
+    final Object? sceneNode = _state.read('scene');
+    if (sceneNode is Map) {
+      for (final Object? value in sceneNode.values) {
+        if (value is String && value.trim().isNotEmpty) {
+          query.write('\n${value.trim()}');
+        }
+      }
+    } else if (sceneNode is String && sceneNode.trim().isNotEmpty) {
+      query.write('\n${sceneNode.trim()}');
+    }
+    final List<String> entities = <String>[
+      if (speaker != null) ...<String>[speaker.id, speaker.name, ...speaker.aliases],
+      if (_persona != null && _persona!.name.trim().isNotEmpty) _persona!.name,
+      for (final Character c in _cast)
+        if (!c.isNarrator && !away.contains(c.id))
+          ...<String>[c.id, c.name, ...c.aliases],
+    ];
+    final RecallResult recall = runtime.memory.recallForTurn(
+      storyId: _story.id,
+      currentSeq: currentSeq,
+      branchId: branch.id,
+      cognition: speaker == null ? CognitionLayer.objective : CognitionLayer.character,
+      characterId: speaker?.id,
+      awayCharacterIds: away,
+      queryText: query.toString(),
+      entities: entities,
+      limit: limit,
+    );
+    final List<MemoryRecord> shared = service.sharedRecall(
+      story: _story,
+      currentSeq: currentSeq,
+      cast: _cast.where((Character c) => !away.contains(c.id)).toList(growable: false),
+      speakerId: speaker?.id,
+      queryText: query.toString(),
+      entities: entities,
+      limit: math.min(6, limit),
+    );
+    final List<MemoryTraceCandidate> diagnostics = <MemoryTraceCandidate>[
+      for (final RecallDiagnostic d in recall.diagnostics)
+        MemoryTraceCandidate(
+          id: d.record.id,
+          layer: d.record.layer,
+          reason: d.reason,
+          selected: d.selected,
+          score: d.score,
+          contentPreview: d.record.content.length > 60
+              ? '${d.record.content.substring(0, 60)}…'
+              : d.record.content,
+        ),
+    ];
+    return (memories: recall.selected, shared: shared, diagnostics: diagnostics);
+  }
+
+  List<KnowledgeEntry> _speakerKnowledge(Character? speaker) {
+    if (speaker == null) return const <KnowledgeEntry>[];
+    return runtime.knowledge.forCharacter(_story.id, speaker.id);
+  }
+
+  /// Runs the compiler and, if the provider window is still overrun (usually a
+  /// required block or a huge player input), retries with a smaller budget
+  /// before giving up. Each retry drops optional context, never the player line.
+  CompiledPrompt _compileWithDegrade({
+    required StorySettings bounded,
+    required ProviderProfile provider,
+    required CompiledPrompt Function(StorySettings settings) build,
+    required SamplingPlan sampling,
+  }) {
+    CompiledPrompt compiled = build(bounded);
+    final int window = provider.contextWindow;
+    if (window < 200) return compiled;
+    int attempt = bounded.maxContextTokens;
+    int guard = 0;
+    while (compiled.trace.totalInputTokens + sampling.maxTokens > window &&
+        attempt > 400 &&
+        guard < 6) {
+      guard += 1;
+      final int next = math.max(400, (attempt * 0.8).floor());
+      if (next >= attempt) break;
+      attempt = next;
+      final CompiledPrompt retry = build(bounded.copyWith(maxContextTokens: attempt));
+      if (retry.trace.totalInputTokens >= compiled.trace.totalInputTokens) {
+        compiled = retry;
+        break;
+      }
+      compiled = retry;
+    }
+    return compiled;
+  }
+
+  List<PromptNote> _pluginPromptNotes(String seed) {
+    final List<PluginPromptNote> structured = <PluginPromptNote>[
+      ...runtime.pluginManager.structuredBeforeCompile(
+        text: seed,
+        storyId: _story.id,
+        worldId: _story.worldId,
+      ),
+      ...runtime.pluginManager.structuredPromptNotesFor(
+        storyId: _story.id,
+        worldId: _story.worldId,
+      ),
+    ];
+    return <PromptNote>[
+      for (int i = 0; i < structured.length; i += 1)
+        PromptNote(
+          text: structured[i].text,
+          source: structured[i].source,
+          pluginId: structured[i].pluginId,
+          pluginName: structured[i].pluginName,
+          candidateId: structured[i].candidateId,
+          originalSource: structured[i].originalSource,
+          order: i,
+        ),
+    ];
+  }
 
   /// Loads (or reloads) everything a turn needs. Called on open and after any
   /// external change, so a stale in-memory state can never be committed.
@@ -310,6 +486,7 @@ class StorySession {
     bool inputAlreadyFiltered = false,
   }) async* {
     final DateTime now = runtime.clock.nowUtc();
+    final DateTime turnStartedAt = now;
     final Turn turn;
     final _Prepared prepped;
     try {
@@ -332,6 +509,7 @@ class StorySession {
         playerMessageId: prepped.userMessage?.id,
         requestId: prepped.requestId,
         traceId: runtime.newId(),
+        traceJson: jsonEncode(prepped.prompt.trace.toJson()),
         status: TurnStatus.drafting,
         createdAt: now,
         updatedAt: now,
@@ -347,6 +525,7 @@ class StorySession {
       trace: prepped.prompt.trace,
       userMessage: prepped.userMessage,
     );
+    yield const TurnStageEvent(TurnStage.generating);
 
     final ProviderProfile provider = prepped.provider;
     final TextAdapter adapter = runtime.textAdapter(provider);
@@ -359,6 +538,7 @@ class StorySession {
     final StreamSanitizer display = StreamSanitizer();
     TokenUsage? usage;
     String finish = '';
+    DateTime? firstVisibleAt;
     // True once the model stream was fully consumed (or errored). If the
     // listener cancels before that — the stop button — the finally block aborts
     // the HTTP call so a stopped turn stops billing tokens, and records the
@@ -370,7 +550,10 @@ class StorySession {
         if (chunk.delta.isNotEmpty) {
           prose.write(chunk.delta);
           final String visible = display.push(chunk.delta);
-          if (visible.isNotEmpty) yield TurnDelta(visible);
+          if (visible.isNotEmpty) {
+            firstVisibleAt ??= runtime.clock.nowUtc();
+            yield TurnDelta(visible);
+          }
         }
         if (chunk.reasoningDelta.isNotEmpty) {
           reasoning.write(chunk.reasoningDelta);
@@ -418,23 +601,41 @@ class StorySession {
       return;
     }
 
-    // Split prose from the machine-readable state block.
+    // Split prose from the machine-readable blocks.
     final String? stateBlock = extractFencedBlock(raw, tag: 'state');
     final String? outlineBlock = extractFencedBlock(raw, tag: 'outline');
-    final String cleanProse =
-        stripFencedBlock(stripFencedBlock(raw, tag: 'state'), tag: 'outline').trim();
+    final String? castBlock = extractFencedBlock(raw, tag: 'cast');
+    final String cleanProse = stripFencedBlock(
+      stripFencedBlock(stripFencedBlock(raw, tag: 'state'), tag: 'outline'),
+      tag: 'cast',
+    ).trim();
+    final int ttftMs = firstVisibleAt == null
+        ? 0
+        : math.max(0, firstVisibleAt.difference(turnStartedAt).inMilliseconds);
+    final int totalMs = math.max(0, runtime.clock.nowUtc().difference(turnStartedAt).inMilliseconds);
     // Parsing lives inside the try below: a malformed block must fail the turn
     // instead of escaping as a raw error.
     try {
-      // Expert mode hands state tracking to the utility model: the main model
-      // only writes prose, so its output never has to carry a JSON block.
-      final StatePatch patch = prepped.utilityProvider == null
-          ? StatePatch.parseModelBlock(
-              stateBlock,
-              baseRevision: _state.revision,
-              turnId: turn.id,
-            )
-          : await _utilityPatch(prepped, cleanProse, turn);
+      yield const TurnStageEvent(TurnStage.validating);
+      // Expert mode hands state/cast extraction to the utility model: the main
+      // model only writes prose, so its output never has to carry JSON blocks.
+      final StatePatch patch;
+      final String? castForProposals;
+      if (prepped.utilityProvider == null) {
+        patch = StatePatch.parseModelBlock(
+          stateBlock,
+          baseRevision: _state.revision,
+          turnId: turn.id,
+        );
+        castForProposals = castBlock;
+      } else {
+        final ({StatePatch patch, String? castBlock}) extracted =
+            await _utilityExtract(prepped, cleanProse, turn);
+        patch = extracted.patch;
+        castForProposals = extracted.castBlock;
+      }
+      final List<CastProposalDraft> castDrafts = _parseCastDrafts(castForProposals, cleanProse);
+      yield const TurnStageEvent(TurnStage.committing);
       final _CommitResult result = _commitReply(
         turn: turn,
         prose: cleanProse,
@@ -444,10 +645,18 @@ class StorySession {
         estimated: usage == null,
         speaker: speaker,
         reasoning: reasoning.toString(),
+        castDrafts: castDrafts,
+        ttftMs: ttftMs,
+        totalMs: totalMs,
       );
       _applyOutlineReport(outlineBlock, result.reply.seq);
       yield TurnCommitted(
-        turn: turn.copyWith(status: TurnStatus.committed, appliedPatch: result.outcome.appliedPatch),
+        turn: turn.copyWith(
+          status: TurnStatus.committed,
+          appliedPatch: result.outcome.appliedPatch,
+          ttftMs: ttftMs,
+          totalMs: totalMs,
+        ),
         outcome: result.outcome,
         reply: result.reply,
       );
@@ -514,8 +723,182 @@ class StorySession {
       baseVersionOverride: current.headVersion,
       requestIdOverride: '${turn.requestId ?? turn.id}:state',
       speaker: reply.characterId == null ? null : runtime.worlds.characterById(reply.characterId!),
+      ttftMs: turn.ttftMs,
+      totalMs: turn.totalMs,
     );
     return result.outcome;
+  }
+
+  // ----------------------------------------------------------- cast intake
+
+  List<CastProposalDraft> _parseCastDrafts(String? block, String prose) {
+    if (_story.settings.characterIntakeMode == CharacterIntakeMode.off) {
+      return const <CastProposalDraft>[];
+    }
+    final List<CastProposalDraft> drafts = CastProposalParser.parse(block);
+    if (drafts.isEmpty) return const <CastProposalDraft>[];
+    final CastValidationResult check = CastProposalValidator.validate(
+      drafts,
+      cast: _cast,
+      prose: prose,
+      personaName: _persona?.name ?? '',
+      narratorName: runtime.worlds.narrator(_story.worldId)?.name ?? '',
+    );
+    for (final CastProposalRejection r in check.rejected) {
+      log.info('cast', 'proposal rejected (${r.code}): ${r.name} ${r.message}');
+    }
+    return check.accepted;
+  }
+
+  /// Pending cast proposals for the active branch, oldest first.
+  List<CastProposal> pendingCastProposals() {
+    if (_branch == null) load();
+    return runtime.castProposals
+        .pendingForStory(_story.id)
+        .where((CastProposal p) => p.branchId == null || p.branchId == branch.id)
+        .toList(growable: false);
+  }
+
+  /// Turns a pending proposal into a real [Character]. Re-validates against the
+  /// current cast so two pending cards cannot create duplicates.
+  Character acceptCastProposal(
+    String proposalId, {
+    CastProposalDraft? edits,
+    bool auto = false,
+  }) {
+    load();
+    final CastProposal? proposal = runtime.castProposals.byId(proposalId);
+    if (proposal == null || proposal.storyId != _story.id) {
+      throw AppException(FailureKind.storage, '角色提案不存在');
+    }
+    if (!proposal.isPending) {
+      throw AppException(FailureKind.badRequest, '角色提案已经处理过了');
+    }
+    CastProposalDraft draft = edits ?? proposal.draft;
+    if (draft.evidence.trim().isEmpty) {
+      draft = draft.copyWith(evidence: draft.name);
+    }
+    final CastValidationResult check = CastProposalValidator.validate(
+      <CastProposalDraft>[draft],
+      cast: _cast,
+      prose: draft.evidence,
+      personaName: _persona?.name ?? '',
+      narratorName: runtime.worlds.narrator(_story.worldId)?.name ?? '',
+    );
+    if (check.accepted.isEmpty) {
+      final CastProposalRejection? r = check.rejected.firstOrNull;
+      throw AppException(
+        FailureKind.badRequest,
+        r == null ? '角色提案校验失败' : '角色提案被拒绝：${r.message}',
+      );
+    }
+    final CastProposalDraft cleaned = check.accepted.first;
+    final DateTime now = runtime.clock.nowUtc();
+    final int sortOrder = _cast.isEmpty
+        ? 0
+        : _cast.map((Character c) => c.sortOrder).reduce(math.max) + 1;
+    final Character created = Character(
+      id: runtime.newId(),
+      worldId: _story.worldId,
+      name: cleaned.name,
+      role: cleaned.role,
+      persona: cleaned.persona,
+      appearance: cleaned.appearance,
+      speechStyle: cleaned.speechStyle,
+      background: cleaned.background,
+      goals: cleaned.goals,
+      aliases: cleaned.aliases,
+      importance: cleaned.importance.clamp(1, 5),
+      sortOrder: sortOrder,
+      extra: <String, Object?>{
+        'aiIntake': <String, Object?>{
+          'sourceStoryId': _story.id,
+          'sourceBranchId': proposal.branchId ?? branch.id,
+          'sourceTurnId': proposal.turnId,
+          'sourceMessageId': proposal.messageId,
+          'evidence': cleaned.evidence,
+          'reason': cleaned.reason,
+          'auto': auto,
+          'acceptedAt': now.toIso8601String(),
+        },
+      },
+    );
+    runtime.db.write(() {
+      runtime.worlds.upsertCharacter(created);
+      runtime.castProposals.resolve(
+        proposal.id,
+        CastProposalStatus.accepted,
+        characterId: created.id,
+        at: now,
+      );
+    });
+    load();
+    log.info('cast', 'accepted proposal "${created.name}" as ${created.id}');
+    return created;
+  }
+
+  void dismissCastProposal(String proposalId) {
+    final CastProposal? proposal = runtime.castProposals.byId(proposalId);
+    if (proposal == null || !proposal.isPending) return;
+    runtime.castProposals.resolve(
+      proposalId,
+      CastProposalStatus.dismissed,
+      at: runtime.clock.nowUtc(),
+    );
+  }
+
+  void _afterProposalsCommitted(List<CastProposal> proposals) {
+    if (_story.settings.characterIntakeMode != CharacterIntakeMode.auto) return;
+    for (final CastProposal p in proposals) {
+      try {
+        acceptCastProposal(p.id, auto: true);
+      } on Object catch (e) {
+        log.warn('cast', 'auto-accept failed for ${p.draft.name}: $e');
+      }
+    }
+  }
+
+  /// Undo/cleanup: pending proposals from removed turns are dismissed; a
+  /// character auto-created by such a turn is deleted only when nothing still
+  /// references it (no message, memory or knowledge row).
+  void _cleanupCastForTurns(Iterable<String> turnIds, DateTime now) {
+    for (final String turnId in turnIds) {
+      if (turnId.isEmpty) continue;
+      for (final CastProposal p in runtime.castProposals.forTurn(turnId)) {
+        if (p.isPending) {
+          runtime.castProposals.resolve(p.id, CastProposalStatus.dismissed, at: now);
+          continue;
+        }
+        if (p.status != CastProposalStatus.accepted || p.characterId == null) continue;
+        final Character? c = runtime.worlds.characterById(p.characterId!);
+        if (c == null) continue;
+        final Object? intake = c.extra['aiIntake'];
+        final bool autoCreated = intake is Map &&
+            intake['auto'] == true &&
+            intake['sourceTurnId'] == turnId;
+        if (!autoCreated) continue;
+        final int messages = runtime.db.scalarInt(
+          'SELECT count(*) FROM messages WHERE character_id = ? AND deleted = 0',
+          <Object?>[c.id],
+        );
+        final int mem = runtime.db.scalarInt(
+          'SELECT count(*) FROM memory_records WHERE character_id = ?',
+          <Object?>[c.id],
+        );
+        final int know = runtime.db.scalarInt(
+          'SELECT count(*) FROM knowledge_entries WHERE character_id = ?',
+          <Object?>[c.id],
+        );
+        final int owner = runtime.db.scalarInt(
+          "SELECT count(*) FROM memory_records WHERE scope = 'character' AND owner_character_id = ?",
+          <Object?>[c.memoryKey],
+        );
+        if (messages == 0 && mem == 0 && know == 0 && owner == 0) {
+          runtime.worlds.deleteCharacter(c.id);
+          runtime.castProposals.clearCharacterReference(c.id);
+        }
+      }
+    }
   }
 
   void _fail(Turn turn, AppException e) {
@@ -561,6 +944,9 @@ class StorySession {
     int? baseVersionOverride,
     String? requestIdOverride,
     String reasoning = '',
+    List<CastProposalDraft> castDrafts = const <CastProposalDraft>[],
+    int ttftMs = 0,
+    int totalMs = 0,
   }) {
     final DateTime now = runtime.clock.nowUtc();
     // tidyProse normalises model whitespace (stray blank lines, trailing
@@ -594,6 +980,22 @@ class StorySession {
         );
 
     final StorySettings s = _story.settings;
+    final List<CastProposal> proposals = reuseReply == null &&
+            castDrafts.isNotEmpty &&
+            s.characterIntakeMode != CharacterIntakeMode.off
+        ? <CastProposal>[
+            for (final CastProposalDraft draft in castDrafts)
+              CastProposal(
+                id: runtime.newId(),
+                storyId: _story.id,
+                branchId: branch.id,
+                turnId: turn.id,
+                messageId: reply.id,
+                draft: draft,
+                createdAt: now,
+              ),
+          ]
+        : const <CastProposal>[];
     final StatePatch effective = messagesOnly ? StatePatch.none : patch;
     final String payloadHash = _hash(<Object?>[
       turn.id,
@@ -617,6 +1019,7 @@ class StorySession {
       stateWriteMode: s.stateWriteMode,
       userConfirmed: userConfirmed || s.stateWriteMode == StateWriteMode.autoCommit,
       payloadHash: payloadHash,
+      proposals: proposals,
     );
 
     final PrecheckResult check = precheckCommit(
@@ -643,11 +1046,16 @@ class StorySession {
             messagesOnly: true,
             speaker: speaker,
             reasoning: reasoning,
+            castDrafts: castDrafts,
+            ttftMs: ttftMs,
+            totalMs: totalMs,
           );
           final Turn waiting = turn.copyWith(
             status: TurnStatus.awaitingConfirmation,
             messageIds: <String>[proseOnly.reply.id],
             patch: patch,
+            ttftMs: ttftMs,
+            totalMs: totalMs,
             updatedAt: runtime.clock.nowUtc(),
           );
           runtime.turns.upsert(waiting);
@@ -691,6 +1099,8 @@ class StorySession {
           messageIds: reuseReply == null ? <String>[reply.id] : <String>[reply.id],
           promptTokens: usage?.promptTokens ?? 0,
           completionTokens: usage?.completionTokens ?? 0,
+          ttftMs: ttftMs,
+          totalMs: totalMs,
           estimated: estimated,
           patch: effective,
           appliedPatch: pass.applyPatch,
@@ -699,9 +1109,57 @@ class StorySession {
         _state = next;
         _branch = runtime.stories.branchById(branch.id);
         _recordFirstSwipe(reply, segments, pass.applyPatch ? outcome.version : null, now);
+        if (proposals.isNotEmpty) {
+          _afterProposalsCommitted(proposals);
+        }
+        // Write the raw exchange into long-term memory immediately after the
+        // commit, idempotently per turn: retries / confirmPatch never duplicate
+        // it, and a memory failure must never fail a committed reply.
+        try {
+          final List<Message> exchange = <Message>[];
+          final String? playerId = turn.playerMessageId;
+          if (playerId != null) {
+            final Message? player = runtime.messages.byId(playerId);
+            if (player != null) exchange.add(player);
+          }
+          if (reply.content.trim().isNotEmpty) exchange.add(reply);
+          if (exchange.isNotEmpty) {
+            MemoryService(runtime).noteExchange(
+              session: this,
+              messages: exchange,
+              turnId: turn.id,
+            );
+          }
+        } on Object catch (e) {
+          log.warn('memory', 'noteExchange failed after commit: $e');
+        }
         return _CommitResult(outcome: outcome, reply: reply);
     }
   }
+
+  /// Pins a message's text as story canon (optionally also a shared character
+  /// memory). Exposed for the message action sheet.
+  MemoryRecord pinMessageAsCanon(
+    String messageId, {
+    String? content,
+    String? conflictKey,
+    String? sharedOwnerKey,
+    String? sharedOwnerName,
+  }) {
+    final Message? message = runtime.messages.byId(messageId);
+    if (message == null) throw AppException(FailureKind.storage, '消息不存在');
+    final MemoryRecord record = MemoryService(runtime).pinCanonFromMessage(
+      message,
+      content: content,
+      conflictKey: conflictKey,
+      sharedOwnerKey: sharedOwnerKey,
+      sharedOwnerName: sharedOwnerName,
+    );
+    log.info('memory', 'pinned canon from seq ${message.seq} (#${record.id})');
+    return record;
+  }
+
+  void unpinMemory(String memoryId) => MemoryService(runtime).unpinCanon(memoryId);
 
   /// Slot 0 of the swipe list always mirrors what the turn committed, so the
   /// reader can offer `1 / N` on every assistant message. Kept outside the
@@ -805,7 +1263,14 @@ class StorySession {
         reasoning: target.reasoning,
         edited: message.edited,
       );
-      runtime.memory.invalidateRange(_story.id, message.seq + 1, kSeqInfinity);
+      runtime.castProposals.dismissInvalidEvidence(
+        _story.id,
+        branchId,
+        target.content,
+        now,
+        messageId: messageId,
+      );
+      runtime.memory.invalidateRangeInBranch(_story.id, branchId, message.seq);
       // The reply at this seq is being replaced: any outline node it completed
       // may no longer hold in the new variant.
       runtime.outlines.resetCompletedFrom(_story.id, message.seq);
@@ -852,7 +1317,14 @@ class StorySession {
         reasoning: message.reasoning,
         edited: true,
       );
-      runtime.memory.invalidateRange(_story.id, message.seq + 1, kSeqInfinity);
+      runtime.castProposals.dismissInvalidEvidence(
+        _story.id,
+        message.branchId,
+        content,
+        now,
+        messageId: messageId,
+      );
+      runtime.memory.invalidateRangeInBranch(_story.id, message.branchId, message.seq);
     });
   }
 
@@ -884,6 +1356,10 @@ class StorySession {
       category: DataCategory.chat,
     );
 
+    final int effectiveBudget = SamplingPlan.resolveContextBudget(
+      _story.settings,
+      providerContextWindow: provider.contextWindow,
+    );
     // Context is the branch as it stood right before this reply.
     final int baseSeq = target.seq - 1;
     final StoryState baseState = (baseSeq >= 1 ? runtime.states.atSeq(branch.id, baseSeq) : null) ?? _state;
@@ -891,7 +1367,7 @@ class StorySession {
         ? const <Message>[]
         : runtime.messages.between(
             branchId: branch.id,
-            fromSeq: math.max(1, baseSeq - (_transcriptWindow() - 1)),
+            fromSeq: math.max(1, baseSeq - (_transcriptWindow(effectiveBudget) - 1)),
             toSeq: baseSeq,
           );
     final String playerInput =
@@ -906,16 +1382,15 @@ class StorySession {
     // window and reserve at least the reply limit so a large max_tokens cannot
     // squeeze the prompt out or overrun the model window.
     final StorySettings bounded = _story.settings.copyWith(
-      maxContextTokens: SamplingPlan.effectiveContextBudget(
-        _story.settings,
-        providerContextWindow: provider.contextWindow,
-      ),
+      maxContextTokens: effectiveBudget,
       reservedOutputTokens: SamplingPlan.effectiveReservedOutputTokens(_story.settings),
       allowModelStateWrites: utilityProvider == null
           ? _story.settings.allowModelStateWrites
           : false,
+      characterIntakeMode: utilityProvider == null
+          ? _story.settings.characterIntakeMode
+          : CharacterIntakeMode.off,
     );
-    final Story compileStory = _story.copyWith(settings: bounded);
     final SamplingPlan sampling = SamplingPlan.resolve(
       settings: _story.settings,
       caps: provider.capabilities,
@@ -923,44 +1398,69 @@ class StorySession {
     final Character? narrator = _story.settings.narratorCharacterId == null
         ? runtime.worlds.narrator(_story.worldId)
         : runtime.worlds.characterById(_story.settings.narratorCharacterId!);
-
-    final CompiledPrompt compiled = runtime.compiler.compile(CompileRequest(
-      story: compileStory,
-      world: world,
-      characters: _cast,
-      persona: _persona,
-      state: baseState,
+    final ({List<MemoryRecord> memories, List<MemoryRecord> shared, List<MemoryTraceCandidate> diagnostics})
+        gathered = _gatherMemories(
+      speaker: speaker,
+      // Context is the branch *before* this reply, so memories that cover the
+      // reply being replaced must not leak into its alternative.
+      currentSeq: baseSeq,
       transcript: transcript,
       playerInput: playerInput,
-      lore: runtime.worlds.lore(_story.worldId, storyId: _story.id, onlyEnabled: true),
-      memories: runtime.memory.recall(
-        storyId: _story.id,
-        currentSeq: target.seq,
-        limit: _story.settings.memoryRecallLimit,
-        characterId: speaker?.id,
-      ),
-      sharedMemories: MemoryService(runtime).sharedRecall(
-        story: _story,
-        currentSeq: target.seq,
-        cast: _cast,
-        speakerId: speaker?.id,
-      ),
-      threadsDigest: runtime.narrative.digest(_story.id, target.seq),
-      outlineDigest: runtime.outlineService.digest(_story.id, branchId: branch.id),
-      storyReplyCount: runtime.messages.replyCountInBranch(branch.id),
-      style: _resolveStyle(),
-      narrator: narrator,
-      nextSeq: target.seq,
-      activeSpeaker: speaker,
-      extraSystemNotes: <String>[
-        ..._presetNotes(),
-        ..._pluginNotes(playerInput),
-        ..._characterDirectiveNotes(speaker: speaker),
-        if (_repetitionNote(transcript) case final String note) note,
-      ],
-      directorNote: directorNote,
-      now: now,
-    ));
+      limit: _story.settings.memoryRecallLimit,
+    );
+    final List<LoreEntry> lore = runtime.worlds.lore(
+      _story.worldId,
+      storyId: _story.id,
+      onlyEnabled: true,
+    );
+    final String threadsDigest = runtime.narrative.digest(_story.id, target.seq);
+    final String outlineDigest = runtime.outlineService.digest(_story.id, branchId: branch.id);
+    final int replyCount = runtime.messages.replyCountInBranch(branch.id);
+    final StyleProfile? style = _resolveStyle();
+    final List<String> presetNotes = _presetNotes();
+    final List<PromptNote> pluginNotes = _pluginPromptNotes(playerInput);
+    final List<String> charNotes = _characterDirectiveNotes(speaker: speaker);
+    final String? repetitionNote = _repetitionNote(transcript);
+    final List<KnowledgeEntry> knowledge = _speakerKnowledge(speaker);
+
+    CompiledPrompt build(StorySettings settings) =>
+        runtime.compiler.compile(CompileRequest(
+          story: _story.copyWith(settings: settings),
+          world: world,
+          characters: _cast,
+          persona: _persona,
+          state: baseState,
+          transcript: transcript,
+          playerInput: playerInput,
+          lore: lore,
+          memories: gathered.memories,
+          sharedMemories: gathered.shared,
+          threadsDigest: threadsDigest,
+          outlineDigest: outlineDigest,
+          storyReplyCount: replyCount,
+          style: style,
+          narrator: narrator,
+          nextSeq: target.seq,
+          activeSpeaker: speaker,
+          extraSystemNotes: <String>[
+            ...presetNotes,
+            ...charNotes,
+            if (repetitionNote != null) repetitionNote,
+          ],
+          promptNotes: pluginNotes,
+          knowledge: knowledge,
+          awayCharacterIds: _story.settings.awayCharacterIds.toSet(),
+          memoryDiagnostics: gathered.diagnostics,
+          directorNote: directorNote,
+          now: now,
+        ));
+
+    final CompiledPrompt compiled = _compileWithDegrade(
+      bounded: bounded,
+      provider: provider,
+      build: build,
+      sampling: sampling,
+    );
 
     final int estimate = compiled.trace.totalInputTokens;
     _assertFitsWindow(provider, estimate, sampling);
@@ -1081,12 +1581,16 @@ class StorySession {
     if (pathError != null) {
       throw AppException(FailureKind.badRequest, '状态路径无效：$pathError');
     }
+    // Character paths resolve through the stable id: an existing legacy
+    // name/alias path is preserved, a new one is written canonically.
+    final String targetPath =
+        CharacterStateResolver.canonicalizePath(_state, normalized, _cast);
     final bool remove = value == null || (value is String && value.trim().isEmpty);
     final StatePatch patch = StatePatch(
       ops: <PatchOp>[
         PatchOp(
           kind: remove ? PatchKind.remove : PatchKind.set,
-          path: normalized,
+          path: targetPath,
           value: remove ? null : canonicalize(value),
           reason: 'user edit via status bar',
           source: PatchSource.user,
@@ -1151,7 +1655,7 @@ class StorySession {
     if (original == null) throw AppException(FailureKind.storage, '消息不存在');
     runtime.db.write(() {
       runtime.messages.setIncludeInPrompt(messageId, include);
-      runtime.memory.invalidateRange(_story.id, original.seq, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
       runtime.outlines.resetCompletedFrom(_story.id, original.seq);
     });
     load();
@@ -1165,10 +1669,18 @@ class StorySession {
   void deleteMessage(String messageId) {
     final Message? original = runtime.messages.byId(messageId);
     if (original == null) throw AppException(FailureKind.storage, '消息不存在');
+    final DateTime now = runtime.clock.nowUtc();
     runtime.db.write(() {
       runtime.messages.softDelete(messageId);
-      runtime.memory.invalidateRange(_story.id, original.seq, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
       runtime.outlines.resetCompletedFrom(_story.id, original.seq);
+      runtime.castProposals.dismissInvalidEvidence(
+        _story.id,
+        original.branchId,
+        '',
+        now,
+        messageId: messageId,
+      );
     });
     load();
   }
@@ -1178,7 +1690,7 @@ class StorySession {
     if (original == null) throw AppException(FailureKind.storage, '消息不存在');
     runtime.db.write(() {
       runtime.messages.restoreMessage(messageId);
-      runtime.memory.invalidateRange(_story.id, original.seq, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
     });
     load();
   }
@@ -1201,7 +1713,14 @@ class StorySession {
           createdAt: now,
         ),
       );
-      runtime.memory.invalidateRange(_story.id, original.seq, kSeqInfinity);
+      runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
+      runtime.castProposals.dismissInvalidEvidence(
+        _story.id,
+        original.branchId,
+        newText,
+        now,
+        messageId: messageId,
+      );
     });
   }
 
@@ -1253,6 +1772,7 @@ class StorySession {
     // keeps the counter monotonic in the way the CAS relies on.
     final int newHead = removed.map((Message m) => m.version).reduce(math.min);
     final int expectedHead = branch.headVersion;
+    final DateTime undoAt = runtime.clock.nowUtc();
 
     runtime.db.write(() {
       for (final String turnId in droppableTurns) {
@@ -1282,9 +1802,15 @@ class StorySession {
         'DELETE FROM messages WHERE branch_id = ? AND seq >= ?',
         <Object?>[branch.id, firstSeq],
       );
+      // Pending cast proposals from removed turns disappear with them; an
+      // auto-created character is removed only if nothing else references it.
+      _cleanupCastForTurns(turnIds, undoAt);
       // Outline completions ride on the replies that reported them: undo the
       // reply, undo the progress.
       runtime.outlines.resetCompletedFrom(_story.id, firstSeq);
+      // Memory derived from the removed turns must never be recalled again
+      // (shared character memories stay global, but stale story rows drop out).
+      runtime.memory.invalidateRangeInBranch(_story.id, branch.id, firstSeq);
       final Map<String, Object?>? head = runtime.db.queryOne(
         'SELECT id FROM messages WHERE branch_id = ? ORDER BY seq DESC LIMIT 1',
         <Object?>[branch.id],
@@ -1313,17 +1839,31 @@ class StorySession {
         .between(branchId: branch.id, fromSeq: seq, toSeq: seq)
         .firstOrNull;
     if (at == null) throw AppException(FailureKind.storage, '分叉点不存在');
+    final String fromBranchId = branch.id;
+    final DateTime now = runtime.clock.nowUtc();
     final Branch created = runtime.turns.fork(
       source: branch,
       newBranchId: runtime.newId(),
       name: name,
       fromMessageId: at.id,
       fromSeq: seq,
-      now: runtime.clock.nowUtc(),
+      now: now,
       newId: runtime.newId,
       messages: _RuntimeMessageWriter(runtime),
       states: _RuntimeStateWriter(runtime),
     );
+    // Fork copies only the memories that already happened at or before the
+    // fork point; later facts must not leak into the new timeline.
+    runtime.db.write(() {
+      runtime.memory.copyBranchMemories(
+        storyId: _story.id,
+        fromBranchId: fromBranchId,
+        toBranchId: created.id,
+        fromSeq: seq,
+        newId: runtime.newId,
+        now: now,
+      );
+    });
     runtime.stories.setActiveBranch(_story.id, created.id);
     load();
     return created;
@@ -1372,8 +1912,12 @@ class StorySession {
       );
     }
 
+    final int effectiveBudget = SamplingPlan.resolveContextBudget(
+      _story.settings,
+      providerContextWindow: provider.contextWindow,
+    );
     final List<Message> transcript = runtime.messages
-        .tail(branchId: branch.id, limit: _transcriptWindow())
+        .tail(branchId: branch.id, limit: _transcriptWindow(effectiveBudget))
         .where((Message m) =>
             (userMessage == null || m.id != userMessage.id) && m.id != excludeMessageId)
         .toList(growable: false);
@@ -1386,11 +1930,16 @@ class StorySession {
             transcript.lastOrNull?.content ??
             '';
 
-    final List<MemoryRecord> memories = runtime.memory.recall(
-      storyId: _story.id,
+    final ({
+      List<MemoryRecord> memories,
+      List<MemoryRecord> shared,
+      List<MemoryTraceCandidate> diagnostics,
+    }) gathered = _gatherMemories(
+      speaker: speaker,
       currentSeq: nextSeq,
+      transcript: transcript,
+      playerInput: playerInput,
       limit: _story.settings.memoryRecallLimit,
-      characterId: speaker?.id,
     );
 
     final StyleProfile? style = _resolveStyle();
@@ -1399,16 +1948,15 @@ class StorySession {
     // block, so it is compiled as if state writes were user-only.
     final ProviderProfile? utilityProvider = _resolveUtilityProvider(_story.settings);
     final StorySettings bounded = _story.settings.copyWith(
-      maxContextTokens: SamplingPlan.effectiveContextBudget(
-        _story.settings,
-        providerContextWindow: provider.contextWindow,
-      ),
+      maxContextTokens: effectiveBudget,
       reservedOutputTokens: SamplingPlan.effectiveReservedOutputTokens(_story.settings),
       allowModelStateWrites: utilityProvider == null
           ? _story.settings.allowModelStateWrites
           : false,
+      characterIntakeMode: utilityProvider == null
+          ? _story.settings.characterIntakeMode
+          : CharacterIntakeMode.off,
     );
-    final Story compileStory = _story.copyWith(settings: bounded);
     final SamplingPlan sampling = SamplingPlan.resolve(
       settings: _story.settings,
       caps: provider.capabilities,
@@ -1417,39 +1965,60 @@ class StorySession {
     final Character? narrator = _story.settings.narratorCharacterId == null
         ? runtime.worlds.narrator(_story.worldId)
         : runtime.worlds.characterById(_story.settings.narratorCharacterId!);
+    final List<LoreEntry> lore = runtime.worlds.lore(
+      _story.worldId,
+      storyId: _story.id,
+      onlyEnabled: true,
+    );
+    final String threadsDigest = runtime.narrative.digest(_story.id, nextSeq);
+    final String outlineDigest = runtime.outlineService.digest(_story.id, branchId: branch.id);
+    final int replyCount = runtime.messages.replyCountInBranch(branch.id);
+    final List<String> presetNotes = _presetNotes();
+    final List<PromptNote> pluginNotes = _pluginPromptNotes(playerInput);
+    final List<String> charNotes = _characterDirectiveNotes(speaker: speaker);
+    final String? repetitionNote = _repetitionNote(transcript);
+    final List<KnowledgeEntry> knowledge = _speakerKnowledge(speaker);
 
-    final CompiledPrompt compiled = runtime.compiler.compile(CompileRequest(
-      story: compileStory,
-      world: world,
-      characters: _cast,
-      persona: _persona,
-      state: _state,
-      transcript: transcript,
-      playerInput: playerInput,
-      lore: runtime.worlds.lore(_story.worldId, storyId: _story.id, onlyEnabled: true),
-      memories: memories,
-      sharedMemories: MemoryService(runtime).sharedRecall(
-        story: _story,
-        currentSeq: nextSeq,
-        cast: _cast,
-        speakerId: speaker?.id,
-      ),
-      threadsDigest: runtime.narrative.digest(_story.id, nextSeq),
-      outlineDigest: runtime.outlineService.digest(_story.id, branchId: branch.id),
-      storyReplyCount: runtime.messages.replyCountInBranch(branch.id),
-      style: style,
-      narrator: narrator,
-      nextSeq: nextSeq,
-      activeSpeaker: speaker,
-      extraSystemNotes: <String>[
-        ..._presetNotes(),
-        ..._pluginNotes(playerInput),
-        ..._characterDirectiveNotes(speaker: speaker),
-        if (_repetitionNote(transcript) case final String note) note,
-      ],
-      directorNote: directorNote,
-      now: now,
-    ));
+    CompiledPrompt build(StorySettings settings) {
+      final Story compileStory = _story.copyWith(settings: settings);
+      return runtime.compiler.compile(CompileRequest(
+        story: compileStory,
+        world: world,
+        characters: _cast,
+        persona: _persona,
+        state: _state,
+        transcript: transcript,
+        playerInput: playerInput,
+        lore: lore,
+        memories: gathered.memories,
+        sharedMemories: gathered.shared,
+        threadsDigest: threadsDigest,
+        outlineDigest: outlineDigest,
+        storyReplyCount: replyCount,
+        style: style,
+        narrator: narrator,
+        nextSeq: nextSeq,
+        activeSpeaker: speaker,
+        extraSystemNotes: <String>[
+          ...presetNotes,
+          ...charNotes,
+          if (repetitionNote != null) repetitionNote,
+        ],
+        promptNotes: pluginNotes,
+        knowledge: knowledge,
+        awayCharacterIds: _story.settings.awayCharacterIds.toSet(),
+        memoryDiagnostics: gathered.diagnostics,
+        directorNote: directorNote,
+        now: now,
+      ));
+    }
+
+    final CompiledPrompt compiled = _compileWithDegrade(
+      bounded: bounded,
+      provider: provider,
+      build: build,
+      sampling: sampling,
+    );
 
     final int estimate = compiled.trace.totalInputTokens;
     _assertFitsWindow(provider, estimate, sampling);
@@ -1529,7 +2098,10 @@ class StorySession {
   /// bubbles in a long scene need more lines, long prose needs fewer. The
   /// compiler still performs the real token-budget trim afterwards, so this is
   /// only a cheap upper bound on the DB read.
-  int _transcriptWindow() => math.max(60, math.min(400, _story.settings.maxContextTokens ~/ 24));
+  int _transcriptWindow([int? budget]) {
+    final int effective = budget ?? _story.settings.maxContextTokens;
+    return math.max(60, math.min(2000, effective ~/ 24));
+  }
 
   /// One-off "stop repeating yourself" note built from the recent replies.
   String? _repetitionNote(List<Message> transcript) {
@@ -1541,22 +2113,35 @@ class StorySession {
   }
 
   /// The expert "second model" path: the main model writes prose only and a
-  /// cheaper model turns that prose into a state patch.
+  /// cheaper model extracts both the state patch and the cast proposal in a
+  /// single utility call (never two requests).
   ///
   /// Failures are deliberately soft: a broken utility response must not lose the
-  /// player's reply, so it degrades to "no state change" and logs instead.
-  Future<StatePatch> _utilityPatch(_Prepared prepped, String prose, Turn turn) async {
+  /// player's reply, so it degrades to "no state change / no cast" and logs.
+  Future<({StatePatch patch, String? castBlock})> _utilityExtract(
+    _Prepared prepped,
+    String prose,
+    Turn turn,
+  ) async {
     final ProviderProfile provider = prepped.utilityProvider!;
     runtime.auth.assertAllowed(
       storyId: _story.id,
       providerId: provider.id,
       category: DataCategory.chat,
     );
-    const String instruction = '你是剧情状态记录员。根据本回合正文，输出唯一一个 ```state 代码块，'
+    final bool castEnabled = _story.settings.characterIntakeMode != CharacterIntakeMode.off;
+    final String castInstruction = castEnabled
+        ? '\n如果正文里首次出现了值得保留的新角色，再追加一个 ```cast 代码块：'
+            '{"create":[{"name":"角色名","role":"身份","persona":"人设","appearance":"外貌",'
+            '"speechStyle":"说话方式","background":"背景","goals":["目标"],"aliases":["别名"],'
+            '"importance":2,"reason":"为何值得加入","evidence":"正文原句"}]}。'
+            '最多 2 个；evidence 必须逐字来自正文；没有就不要输出该块。'
+        : '';
+    final String instruction = '你是剧情状态记录员。根据本回合正文，输出唯一一个 ```state 代码块，'
         '内容为 JSON：{"ops":[{"kind":"set|merge|remove|increment|append|appendUnique",'
         '"path":"a.b","value":...,"reason":"一句话依据"}]}。'
         'path 每段只能含字母、数字、下划线、连字符，层级用点号分隔；'
-        '只记录正文里确实发生的事实；没有变化就输出 {"ops":[]}。不要输出别的文字。';
+        '只记录正文里确实发生的事实；没有变化就输出 {"ops":[]}。$castInstruction不要输出别的文字。';
     final GenerationRequest request = GenerationRequest(
       model: _story.settings.utilityModelId ?? provider.defaultModel,
       messages: <ChatMessage>[
@@ -1568,13 +2153,13 @@ class StorySession {
       ],
       temperature: 0.2,
       topP: 0.9,
-      maxTokens: 600,
+      maxTokens: castEnabled ? 900 : 600,
       stream: false,
     );
     try {
       final GenerationResult result = await runtime.textAdapter(provider).complete(request);
       final String block = extractFencedBlock(result.text, tag: 'state') ?? result.text;
-      final StatePatch patch = StatePatch.parseModelBlock(
+      StatePatch patch = StatePatch.parseModelBlock(
         block,
         baseRevision: _state.revision,
         turnId: turn.id,
@@ -1589,7 +2174,7 @@ class StorySession {
           'utility',
           'state patch rejected: ${validation.errors.map((PatchIssue e) => e.message).join('; ')}',
         );
-        return StatePatch.none;
+        patch = StatePatch.none;
       }
       runtime.auth.record(
         id: runtime.newId(),
@@ -1598,13 +2183,16 @@ class StorySession {
         category: DataCategory.chat,
         destination: sanitizeDestination(provider.baseUrl),
         model: request.model,
-        estimatedTokens: (prose.length ~/ 3) + 600,
+        estimatedTokens: (prose.length ~/ 3) + request.maxTokens,
         at: runtime.clock.nowUtc(),
       );
-      return patch;
+      return (
+        patch: patch,
+        castBlock: castEnabled ? extractFencedBlock(result.text, tag: 'cast') : null,
+      );
     } on Object catch (e) {
       runtime.log.warn('utility', 'utility model failed: $e');
-      return StatePatch.none;
+      return (patch: StatePatch.none, castBlock: null);
     }
   }
 
@@ -1729,23 +2317,10 @@ class StorySession {
     }
     final String note = preset.authorsNote.trim();
     if (note.isNotEmpty) notes.add('作者注：$note');
-    notes.addAll(runtime.pluginManager.promptBlocksFor(
-      storyId: _story.id,
-      worldId: _story.worldId,
-    ));
+    // Plugin blocks are injected separately as attributed [PromptNote]s.
     return notes;
   }
 
-  /// Declarative `beforeCompile` hooks from plugins, isolated from the preset
-  /// blocks so the preview can tell where a line came from.
-  List<String> _pluginNotes(String seed) {
-    final String extra = runtime.pluginManager.beforeCompile(
-      text: seed,
-      storyId: _story.id,
-      worldId: _story.worldId,
-    );
-    return extra.trim().isEmpty ? const <String>[] : <String>[extra.trim()];
-  }
 }
 
 class _Prepared {

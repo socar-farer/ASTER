@@ -286,14 +286,93 @@ class PluginManager {
   }
 
   /// Prompt blocks contributed by effective plugins, in install order.
-  List<String> promptBlocksFor({String? storyId, String? worldId}) {
-    final List<String> out = <String>[];
+  List<String> promptBlocksFor({String? storyId, String? worldId}) => structuredPromptNotesFor(
+        storyId: storyId,
+        worldId: worldId,
+      ).map((PluginPromptNote n) => n.text).toList(growable: false);
+
+  /// Same blocks as [promptBlocksFor], but with plugin/candidate attribution
+  /// so the compiler trace can show which plugin injected what.
+  List<PluginPromptNote> structuredPromptNotesFor({String? storyId, String? worldId}) {
+    final List<PluginPromptNote> out = <PluginPromptNote>[];
     for (final InstalledPlugin plugin in effectiveFor(storyId: storyId, worldId: worldId)) {
       if (!plugin.manifest.has(PluginPermission.modifyPrompt)) continue;
-      for (final PluginPromptBlock block in plugin.manifest.promptBlocks) {
+      for (int i = 0; i < plugin.manifest.promptBlocks.length; i += 1) {
+        final PluginPromptBlock block = plugin.manifest.promptBlocks[i];
         final String text = block.text.trim();
         if (text.isEmpty) continue;
-        out.add(text.length > block.maxChars ? text.substring(0, block.maxChars) : text);
+        out.add(PluginPromptNote(
+          text: text.length > block.maxChars ? text.substring(0, block.maxChars) : text,
+          pluginId: plugin.id,
+          pluginName: plugin.name,
+          source: 'promptBlock',
+          candidateId: '${plugin.id}:block:$i',
+        ));
+      }
+    }
+    return out;
+  }
+
+  /// Attributed `beforeCompile` hook/lore output. Keeps [beforeCompile] intact
+  /// for existing callers/tests.
+  List<PluginPromptNote> structuredBeforeCompile({
+    required String text,
+    String? storyId,
+    String? worldId,
+  }) {
+    if (text.isEmpty) return const <PluginPromptNote>[];
+    final String haystack = text.length > 20000 ? text.substring(0, 20000) : text;
+    final List<PluginPromptNote> out = <PluginPromptNote>[];
+    int budget = maxHookOutput;
+    for (final InstalledPlugin plugin in effectiveFor(storyId: storyId, worldId: worldId)) {
+      if (!plugin.manifest.has(PluginPermission.modifyPrompt)) continue;
+      final Stopwatch watch = Stopwatch()..start();
+      try {
+        for (int i = 0; i < plugin.manifest.hooks.length; i += 1) {
+          final PluginHookRule rule = plugin.manifest.hooks[i];
+          if (rule.event != 'beforeCompile') continue;
+          if (watch.elapsedMilliseconds > hookTimeoutMs) {
+            throw AppException(FailureKind.badRequest, '钩子执行超过 ${hookTimeoutMs}ms 限制');
+          }
+          if (!rule.matches(haystack)) continue;
+          final String addition = rule.appendPrompt.trim();
+          if (addition.isEmpty) continue;
+          final int room = budget - (out.isEmpty ? 0 : 20);
+          if (room <= 0) break;
+          final String clipped = addition.length <= room ? addition : addition.substring(0, room);
+          budget -= clipped.length;
+          out.add(PluginPromptNote(
+            text: clipped,
+            pluginId: plugin.id,
+            pluginName: plugin.name,
+            source: 'beforeCompile',
+            candidateId: '${plugin.id}:hook:$i',
+            originalSource: rule.event,
+          ));
+        }
+        for (int i = 0; i < plugin.manifest.lore.length; i += 1) {
+          final PluginLore entry = plugin.manifest.lore[i];
+          if (budget <= 0) break;
+          if (!entry.matches(haystack)) continue;
+          final String content = entry.content.trim();
+          if (content.isEmpty) continue;
+          final String clipped = content.length <= budget ? content : content.substring(0, budget);
+          budget -= clipped.length;
+          out.add(PluginPromptNote(
+            text: clipped,
+            pluginId: plugin.id,
+            pluginName: plugin.name,
+            source: 'lore',
+            candidateId: '${plugin.id}:lore:$i',
+            originalSource: 'pluginLore',
+          ));
+        }
+      } on Object catch (e) {
+        final String message = e is AppException ? e.message : '$e';
+        log(plugin.id, 'error', 'beforeCompile 失败（已隔离）：$message');
+        runtime.plugins.setError(plugin.id, message);
+      } finally {
+        watch.stop();
       }
     }
     return out;
@@ -475,6 +554,25 @@ class PluginManager {
   void log(String pluginId, String level, String message) {
     runtime.plugins.log(pluginId, level, message, runtime.clock.nowUtc());
   }
+}
+
+/// One attributed prompt contribution from a plugin.
+class PluginPromptNote {
+  const PluginPromptNote({
+    required this.text,
+    required this.pluginId,
+    required this.pluginName,
+    required this.source,
+    this.candidateId,
+    this.originalSource,
+  });
+
+  final String text;
+  final String pluginId;
+  final String pluginName;
+  final String source;
+  final String? candidateId;
+  final String? originalSource;
 }
 
 int _compareVersions(String a, String b) {

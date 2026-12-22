@@ -14,9 +14,31 @@ import '../text/token_estimator.dart';
 import '../../data/adapters/text_generation.dart';
 import 'app_runtime.dart';
 import 'authorization.dart' show sanitizeDestination;
+import 'model_router.dart';
 
 /// A node as produced by splitting, before it gets an id and a position.
 typedef OutlineNodeDraft = ({String title, String detail});
+
+/// A generated story node that may reference a world-outline beat/constraint.
+class OutlinePlanNode {
+  const OutlinePlanNode({
+    required this.title,
+    required this.detail,
+    this.worldRef = '',
+  });
+
+  final String title;
+  final String detail;
+  final String worldRef;
+
+  OutlineNodeDraft get draft => (title: title, detail: detail);
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'title': title,
+        'detail': detail,
+        'worldRef': worldRef,
+      };
+}
 
 /// Hard, numerical progress indicators for a story outline.
 ///
@@ -149,7 +171,12 @@ class OutlineService {
 
   /// Replaces every node with [drafts]. Progress resets — callers confirm with
   /// the user before doing this to an outline that has history.
-  void replaceNodes(String storyId, List<OutlineNodeDraft> drafts) {
+  void replaceNodes(
+    String storyId,
+    List<OutlineNodeDraft> drafts, {
+    List<String>? worldRefs,
+    String source = kOutlineSourceManual,
+  }) {
     final DateTime now = runtime.clock.nowUtc();
     runtime.db.write(() {
       dao.deleteNodes(storyId);
@@ -160,14 +187,36 @@ class OutlineService {
           position: i,
           title: drafts[i].title,
           detail: drafts[i].detail,
+          worldRef: worldRefs != null && i < worldRefs.length ? worldRefs[i].trim() : '',
+          source: source,
           createdAt: now,
         ));
       }
     });
   }
 
+  /// Replaces nodes from a world-guided generation result, preserving each
+  /// node's `worldRef` and marking provenance.
+  void replaceNodesFromPlan(
+    String storyId,
+    List<OutlinePlanNode> plan, {
+    String source = kOutlineSourceWorld,
+  }) {
+    replaceNodes(
+      storyId,
+      plan.map((OutlinePlanNode n) => n.draft).toList(growable: false),
+      worldRefs: plan.map((OutlinePlanNode n) => n.worldRef).toList(growable: false),
+      source: source,
+    );
+  }
+
   /// Appends nodes after the existing ones (used by the sequel flow).
-  void appendNodes(String storyId, List<OutlineNodeDraft> drafts) {
+  void appendNodes(
+    String storyId,
+    List<OutlineNodeDraft> drafts, {
+    List<String>? worldRefs,
+    String source = kOutlineSourceManual,
+  }) {
     final DateTime now = runtime.clock.nowUtc();
     final int base = dao.nodes(storyId).length;
     runtime.db.write(() {
@@ -178,10 +227,25 @@ class OutlineService {
           position: base + i,
           title: drafts[i].title,
           detail: drafts[i].detail,
+          worldRef: worldRefs != null && i < worldRefs.length ? worldRefs[i].trim() : '',
+          source: source,
           createdAt: now,
         ));
       }
     });
+  }
+
+  void appendNodesFromPlan(
+    String storyId,
+    List<OutlinePlanNode> plan, {
+    String source = kOutlineSourceWorld,
+  }) {
+    appendNodes(
+      storyId,
+      plan.map((OutlinePlanNode n) => n.draft).toList(growable: false),
+      worldRefs: plan.map((OutlinePlanNode n) => n.worldRef).toList(growable: false),
+      source: source,
+    );
   }
 
   OutlineNode addNode(String storyId, {String title = '', String detail = ''}) {
@@ -401,7 +465,14 @@ class OutlineService {
     final OutlineNode? current =
         all.where((OutlineNode n) => n.status == OutlineNodeStatus.pending).firstOrNull;
     final StringBuffer b = StringBuffer();
+    final World? world = runtime.stories.byId(storyId) == null
+        ? null
+        : runtime.worlds.byId(runtime.stories.byId(storyId)!.worldId);
+    final bool hasWorldOutline = world != null && world.outline.trim().isNotEmpty;
     b.writeln('【故事大纲】共 ${all.length} 个节点，已完成 $done，已跳过 $skipped。');
+    if (hasWorldOutline) {
+      b.writeln('故事大纲服从世界大纲；冲突以世界大纲/世界规则为准（世界大纲已在上方世界事实中给出）。');
+    }
     b.writeln('硬指标：完成率 ${(m.progress * 100).round()}%，'
         '当前节点已进行 ${m.repliesOnCurrent} 回合，'
         '下限 ${m.minTurns} 回合/节点，上限 ${m.maxTurns == 0 ? '不限' : '${m.maxTurns} 回合'}。');
@@ -420,12 +491,14 @@ class OutlineService {
           '本回合必须优先收束当前节点、给出明确阶段性结果，不要继续拖延或另起支线。');
     }
     b.writeln('→ 当前节点 [${current.position + 1}] ${current.title}'
-        '${current.detail.isEmpty ? '' : '：${current.detail}'}');
+        '${current.detail.isEmpty ? '' : '：${current.detail}'}'
+        '${current.worldRef.isEmpty ? '' : '（世界大纲：${current.worldRef}）'}');
     final List<OutlineNode> upcoming = all
         .where((OutlineNode n) => n.status == OutlineNodeStatus.pending && n.position > current.position)
         .toList(growable: false);
     for (final OutlineNode n in upcoming.take(3)) {
-      b.writeln('后续 [${n.position + 1}] ${n.title}${n.detail.isEmpty ? '' : '：${n.detail}'}');
+      b.writeln('后续 [${n.position + 1}] ${n.title}${n.detail.isEmpty ? '' : '：${n.detail}'}'
+          '${n.worldRef.isEmpty ? '' : '（世界大纲：${n.worldRef}）'}');
     }
     if (upcoming.length > 3) b.writeln('（其后还有 ${upcoming.length - 3} 个节点，随推进再给出）');
     b.writeln('沿大纲推进：聚焦当前节点，衔接已发生的剧情，不要提前完成后续节点。');
@@ -499,9 +572,14 @@ class OutlineService {
 
   /// One-click outline draft from the world, cast and what has happened so far.
   Future<String> generateOutline(Story story) {
+    final String worldOutline = _worldOutlineOf(story);
+    final String guidance = worldOutline.isEmpty
+        ? ''
+        : '世界大纲是上位约束：故事节点必须服务世界大纲的至少一个阶段/约束，不得改写世界规则，'
+            '不得与世界大纲的核心事实冲突。\n世界大纲：\n${CastDossier.clip(worldOutline, 1200)}\n\n';
     final String prompt = '请为这个故事写一份剧情大纲：6~12 个按时间顺序排列的剧情节点，'
         '每个节点一段（用 "1. 标题：剧情描述" 的形式），从开局钩子写到结局方向，'
-        '节点之间要有因果推进。只输出大纲文本本身，不要解释。\n\n${_storyContext(story)}';
+        '节点之间要有因果推进。只输出大纲文本本身，不要解释。\n\n$guidance${_storyContext(story)}';
     return _complete(story, prompt, maxTokens: 1500);
   }
 
@@ -509,20 +587,105 @@ class OutlineService {
   Future<String> generateSequel(Story story) {
     final StoryOutline? o = dao.outline(story.id);
     final String previous = o?.text ?? '';
+    final String worldOutline = _worldOutlineOf(story);
+    final List<OutlineNode> all = dao.nodes(story.id);
+    final String doneNodes = all
+        .where((OutlineNode n) => n.status == OutlineNodeStatus.done)
+        .map((OutlineNode n) => '${n.position + 1}.${n.title}')
+        .join('；');
     final String prompt = '故事的原大纲已经全部完成。请基于已有剧情写一份续篇大纲：'
         '4~8 个新的剧情节点，延续人物与冲突，给出新的目标和转折。'
         '格式与原大纲一致（"1. 标题：剧情描述"，每节点一段）。只输出续篇大纲文本。\n\n'
-        '原大纲：\n$previous\n\n${_storyContext(story)}';
+        '${worldOutline.isEmpty ? '' : '世界大纲（上位约束，续篇不得改写）：\n${CastDossier.clip(worldOutline, 1000)}\n\n'}'
+        '原大纲：\n$previous\n\n'
+        '${doneNodes.isEmpty ? '' : '已完成节点：$doneNodes\n\n'}'
+        '${_storyContext(story)}';
     return _complete(story, prompt, maxTokens: 1200);
+  }
+
+  /// Generates story nodes explicitly steered by the world outline. Returns
+  /// parsed nodes (not yet written) so the UI can preview/edit before replacing
+  /// or appending. Malformed output throws [FailureKind.invalidOutput].
+  Future<List<OutlinePlanNode>> generateFromWorld(
+    Story story, {
+    bool includeExisting = false,
+  }) async {
+    final String worldOutline = _worldOutlineOf(story);
+    final StoryOutline? existing = dao.outline(story.id);
+    final List<OutlineNode> nodes = dao.nodes(story.id);
+    final StringBuffer prompt = StringBuffer();
+    prompt.writeln('你是剧情策划。请根据世界大纲为故事「${story.title}」生成 6~12 个按时间顺序排列的故事节点。');
+    prompt.writeln('规则：');
+    prompt.writeln('1. 世界大纲是上位约束，故事节点必须服务世界大纲的至少一个阶段/约束，不得改写世界规则；');
+    prompt.writeln('2. 每个节点给出 title、detail、worldRef（引用所服务的世界大纲阶段/约束原文或简短标题）；');
+    prompt.writeln('3. 只输出一个 ```json 代码块，内容为数组：[{"title":"...","detail":"...","worldRef":"..."}]；');
+    prompt.writeln('4. 节点之间要有因果推进，从开局写到阶段性结局方向；不要输出其他文字。');
+    if (worldOutline.isEmpty) {
+      prompt.writeln('（当前世界没有显式世界大纲，请依据世界设定与规则推断上位约束，worldRef 可留空。）');
+    } else {
+      prompt.writeln('\n世界大纲：\n${CastDossier.clip(worldOutline, 1600)}');
+    }
+    if (includeExisting) {
+      if (existing != null && existing.text.trim().isNotEmpty) {
+        prompt.writeln('\n现有故事大纲（可参考，但不要照抄旧进度）：\n${CastDossier.clip(existing.text, 800)}');
+      }
+      if (nodes.isNotEmpty) {
+        final String progress = nodes
+            .map((OutlineNode n) =>
+                '${n.position + 1}.${n.title}[${n.status.name}]${n.worldRef.isEmpty ? '' : '(${n.worldRef})'}')
+            .join('；');
+        prompt.writeln('现有节点与进度：$progress');
+      }
+    }
+    prompt.writeln('\n${_storyContext(story)}');
+    final String raw = await _complete(
+      story,
+      prompt.toString(),
+      maxTokens: 1800,
+      temperature: 0.5,
+    );
+    final String body = extractFencedBlock(raw, tag: 'json') ?? raw;
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(body.trim());
+    } on FormatException {
+      throw AppException(FailureKind.invalidOutput, '世界大纲生成结果无法解析，请重试');
+    }
+    if (decoded is! List || decoded.isEmpty) {
+      throw AppException(FailureKind.invalidOutput, '世界大纲生成结果为空，请重试');
+    }
+    final List<OutlinePlanNode> out = <OutlinePlanNode>[];
+    for (final Object? e in decoded) {
+      if (e is! Map) continue;
+      final String title = (e['title'] ?? '').toString().trim();
+      final String detail = (e['detail'] ?? '').toString().trim();
+      final Object? rawRef = e['worldRef'] ?? e['world_ref'];
+      final String worldRef = rawRef == null ? '' : rawRef.toString().trim();
+      if (title.isEmpty && detail.isEmpty) continue;
+      out.add(OutlinePlanNode(
+        title: title.isEmpty ? detail : title,
+        detail: title.isEmpty ? '' : detail,
+        worldRef: worldRef,
+      ));
+    }
+    if (out.isEmpty) {
+      throw AppException(FailureKind.invalidOutput, '世界大纲生成结果为空，请重试');
+    }
+    return out;
+  }
+
+  String _worldOutlineOf(Story story) {
+    final World? w = runtime.worlds.byId(story.worldId);
+    return w?.outline.trim() ?? '';
   }
 
   /// Smart split: the model restructures the free text into ordered nodes
   /// without inventing plot. Falls back to nothing on malformed output — the
   /// caller surfaces the error and the rule split stays available.
-  Future<List<OutlineNodeDraft>> aiSplit(Story story, String text) async {
+  Future<List<OutlinePlanNode>> aiSplitPlan(Story story, String text) async {
     const String instruction = '你是剧情编辑。把用户给出的故事大纲拆成有序的剧情节点，'
         '保持原有顺序与内容，不要新增剧情。只输出一个 ```json 代码块，内容为数组：'
-        '[{"title":"节点标题（短句）","detail":"该节点的剧情描述"}]';
+        '[{"title":"节点标题（短句）","detail":"该节点的剧情描述","worldRef":"可选：关联的世界大纲阶段"}]';
     final String raw = await _complete(
       story,
       '$instruction\n\n大纲原文：\n$text',
@@ -539,18 +702,30 @@ class OutlineService {
     if (decoded is! List || decoded.isEmpty) {
       throw AppException(FailureKind.invalidOutput, 'AI 拆分结果为空，请重试或使用规则拆分');
     }
-    final List<OutlineNodeDraft> out = <OutlineNodeDraft>[];
+    final List<OutlinePlanNode> out = <OutlinePlanNode>[];
     for (final Object? e in decoded) {
       if (e is! Map) continue;
-      final String title = (e['title'] as String? ?? '').trim();
-      final String detail = (e['detail'] as String? ?? '').trim();
+      final String title = (e['title'] ?? '').toString().trim();
+      final String detail = (e['detail'] ?? '').toString().trim();
+      final Object? rawRef = e['worldRef'] ?? e['world_ref'];
+      final String worldRef = rawRef == null ? '' : rawRef.toString().trim();
       if (title.isEmpty && detail.isEmpty) continue;
-      out.add((title: title.isEmpty ? detail : title, detail: title.isEmpty ? '' : detail));
+      out.add(OutlinePlanNode(
+        title: title.isEmpty ? detail : title,
+        detail: title.isEmpty ? '' : detail,
+        worldRef: worldRef,
+      ));
     }
     if (out.isEmpty) {
       throw AppException(FailureKind.invalidOutput, 'AI 拆分结果为空，请重试或使用规则拆分');
     }
     return out;
+  }
+
+  /// Backwards-compatible split returning the legacy draft shape.
+  Future<List<OutlineNodeDraft>> aiSplit(Story story, String text) async {
+    final List<OutlinePlanNode> plan = await aiSplitPlan(story, text);
+    return plan.map((OutlinePlanNode n) => n.draft).toList(growable: false);
   }
 
   String _storyContext(Story story) {
@@ -594,16 +769,23 @@ class OutlineService {
     required int maxTokens,
     double temperature = 0.7,
   }) async {
-    final ProviderProfile provider = _resolveProvider(story);
+    final ModelRoute? route = runtime.modelRouter.route(
+      story.settings,
+      ModelTask.outline,
+      maxTokens: maxTokens,
+      temperature: temperature,
+    );
+    final ProviderProfile provider = route?.provider ?? _resolveProvider(story);
     runtime.auth.assertAllowed(
       storyId: story.id,
       providerId: provider.id,
       category: DataCategory.chat,
     );
-    final bool utility = _isUtility(story, provider);
-    final String model = utility
-        ? (story.settings.utilityModelId ?? provider.defaultModel)
-        : (story.settings.modelId ?? provider.defaultModel);
+    final bool utility = route?.isUtility ?? _isUtility(story, provider);
+    final String model = route?.model ??
+        (utility
+            ? (story.settings.utilityModelId ?? provider.defaultModel)
+            : (story.settings.modelId ?? provider.defaultModel));
     final GenerationRequest request = GenerationRequest(
       model: model,
       messages: <ChatMessage>[ChatMessage('user', prompt)],

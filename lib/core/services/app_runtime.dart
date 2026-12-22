@@ -12,6 +12,7 @@ import '../failures.dart';
 import '../ids.dart' as ids;
 import '../logger.dart';
 import '../persistence/art_dao.dart';
+import '../persistence/character_proposals_dao.dart';
 import '../persistence/database.dart';
 import '../persistence/image_tasks_dao.dart';
 import '../persistence/memory_dao.dart';
@@ -43,6 +44,8 @@ import 'art_service.dart';
 import 'authorization.dart';
 import 'auto_image_prompt_service.dart';
 import 'image_task_service.dart';
+import 'model_router.dart';
+import 'narrative_critic.dart';
 import 'outline_service.dart';
 import 'plugin_manager.dart';
 
@@ -63,6 +66,7 @@ class AppRuntime {
     required this.turns,
     required this.memory,
     required this.knowledge,
+    required this.castProposals,
     required this.narrative,
     required this.outlines,
     required this.providers,
@@ -97,6 +101,7 @@ class AppRuntime {
   final TurnDao turns;
   final MemoryDao memory;
   final KnowledgeDao knowledge;
+  final CharacterProposalDao castProposals;
   final NarrativeDao narrative;
   final OutlineDao outlines;
   final ProviderDao providers;
@@ -131,6 +136,8 @@ class AppRuntime {
       AutoImagePromptService(this);
   late final PluginManager pluginManager = PluginManager(this, rootDir: pluginRoot);
   late final OutlineService outlineService = OutlineService(this);
+  late final ModelRouter modelRouter = ModelRouter(this);
+  late final NarrativeCritic critic = NarrativeCritic(this);
 
   /// Id source, injectable so tests get deterministic ids.
   final String Function() newId;
@@ -199,6 +206,7 @@ class AppRuntime {
       turns: TurnDao(db, MessageDaoWriter(messageDao), StateDaoWriter(stateDao)),
       memory: MemoryDao(db),
       knowledge: KnowledgeDao(db),
+      castProposals: CharacterProposalDao(db),
       narrative: NarrativeDao(db),
       outlines: OutlineDao(db),
       providers: providerDao,

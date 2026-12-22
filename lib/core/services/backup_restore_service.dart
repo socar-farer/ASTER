@@ -5,10 +5,13 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../domain/asset.dart';
+import '../domain/cast_proposal.dart';
 import '../domain/image_task.dart';
 import '../domain/memory.dart';
 import '../domain/message.dart';
+import '../domain/message_swipe.dart';
 import '../domain/narrative.dart';
+import '../domain/narrative_segments.dart';
 import '../domain/outline.dart';
 import '../domain/story.dart';
 import '../domain/story_state.dart';
@@ -58,7 +61,6 @@ class BackupRestoreService {
 
     final String worldId = runtime.newId();
     final String storyId = runtime.newId();
-    final String branchId = runtime.newId();
     final String personaId = runtime.newId();
 
     runtime.worlds.upsert(World(
@@ -136,6 +138,8 @@ class BackupRestoreService {
           matchWholeWords: l['matchWholeWords'] == true,
           characterId: castByName[_str(l['characterName'])],
           storyId: l['storyScoped'] == true ? storyId : null,
+          sourceKind: _str(l['sourceKind'], kLoreSourceManual),
+          sourceRef: _str(l['sourceRef']),
         ));
       }
     }
@@ -211,6 +215,42 @@ class BackupRestoreService {
 
     final Map<String, Object?> settingsJson = _obj(storyJson['settings']);
     final String coverPath = _str(storyJson['coverPath']);
+
+    // Branch set: v3 exports carry every branch; v1/v2 have one legacy branch.
+    final List<Map<String, Object?>> branchJsons = <Map<String, Object?>>[];
+    final Object? branchesRaw = json['branches'];
+    if (branchesRaw is List && branchesRaw.isNotEmpty) {
+      for (final Object? entry in branchesRaw) {
+        final Map<String, Object?> b = _obj(entry);
+        if (b.isEmpty) continue;
+        branchJsons.add(b);
+      }
+    }
+    if (branchJsons.isEmpty) {
+      branchJsons.add(<String, Object?>{
+        ...branchJson,
+        'isMain': true,
+        'isActive': true,
+        'state': stateJson,
+        'messages': json['messages'],
+      });
+    }
+    final List<String> branchNewIds = <String>[];
+    final Map<String, String> branchIdMap = <String, String>{};
+    for (final Map<String, Object?> b in branchJsons) {
+      final String newId = runtime.newId();
+      branchNewIds.add(newId);
+      final String oldId = _str(b['id']);
+      if (oldId.isNotEmpty) branchIdMap[oldId] = newId;
+    }
+    int mainIndex = branchJsons.indexWhere((Map<String, Object?> b) => b['isMain'] == true);
+    if (mainIndex < 0) mainIndex = 0;
+    int activeIndex = branchJsons.indexWhere((Map<String, Object?> b) => b['isActive'] == true);
+    if (activeIndex < 0) activeIndex = mainIndex;
+    final String mainBranchId = branchNewIds[mainIndex];
+    final String activeBranchId = branchNewIds[activeIndex];
+    final String oldStoryId = _str(storyJson['id']);
+
     runtime.stories.create(
       Story(
         id: storyId,
@@ -218,7 +258,7 @@ class BackupRestoreService {
         title: _str(storyJson['title'], 'Restored story'),
         personaId: personaId,
         synopsis: _str(storyJson['synopsis']),
-        activeBranchId: branchId,
+        activeBranchId: activeBranchId,
         coverPath: coverPath.isEmpty ? null : (pathMap[coverPath] ?? coverPath),
         createdAt: _dt(storyJson['createdAt'], now),
         updatedAt: _dt(storyJson['createdAt'], now),
@@ -227,86 +267,203 @@ class BackupRestoreService {
             : StorySettings.fromJson(settingsJson),
       ),
       Branch(
-        id: branchId,
+        id: mainBranchId,
         storyId: storyId,
-        name: _str(branchJson['name'], 'main'),
+        name: _str(branchJsons[mainIndex]['name'], 'main'),
         isMain: true,
-        headVersion: _int(branchJson['headVersion']),
-        createdAt: now,
+        headVersion: _int(branchJsons[mainIndex]['headVersion']),
+        archived: branchJsons[mainIndex]['archived'] == true,
+        createdAt: _dt(branchJsons[mainIndex]['createdAt'], now),
       ),
     );
+    for (int i = 0; i < branchJsons.length; i += 1) {
+      if (i == mainIndex) continue;
+      final Map<String, Object?> b = branchJsons[i];
+      runtime.stories.insertBranch(Branch(
+        id: branchNewIds[i],
+        storyId: storyId,
+        name: _str(b['name'], 'branch ${i + 1}'),
+        isMain: false,
+        archived: b['archived'] == true,
+        headVersion: _int(b['headVersion']),
+        createdAt: _dt(b['createdAt'], now),
+      ));
+    }
+    if (activeIndex != mainIndex) {
+      runtime.stories.setActiveBranch(storyId, activeBranchId);
+    }
 
-    final StoryState state = StoryState.fromJson(stateJson);
-    final Object? messagesRaw = json['messages'];
-    int index = 0;
-    if (messagesRaw is List) {
-      for (final Object? entry in messagesRaw) {
-        final Map<String, Object?> m = _obj(entry);
-        final List<String> images = _stringList(m['images'])
-            .map((String path) => pathMap[path] ?? path)
-            .toList(growable: false);
-        index++;
-        runtime.messages.insert(Message(
+    final String branchId = activeBranchId;
+
+    final Map<String, String> messageIdMap = <String, String>{};
+    for (int i = 0; i < branchJsons.length; i += 1) {
+      final Map<String, Object?> b = branchJsons[i];
+      final String targetBranchId = branchNewIds[i];
+      final Object? messagesRaw = i == activeIndex ? (json['branches'] is List ? b['messages'] : json['messages']) : b['messages'];
+      int index = 0;
+      if (messagesRaw is List) {
+        for (final Object? entry in messagesRaw) {
+          final Map<String, Object?> m = _obj(entry);
+          final List<String> images = _stringList(m['images'])
+              .map((String path) => pathMap[path] ?? path)
+              .toList(growable: false);
+          final String? characterName = _strOrNull(m['characterName']);
+          final String? speakerName = _strOrNull(m['speaker']);
+          final String? characterId = characterName != null
+              ? castByName[characterName]
+              : (m['role'] == MessageRole.character.name ? castByName[speakerName] : null);
+          index++;
+          final String newMessageId = runtime.newId();
+          final String? oldId = _strOrNull(m['id']);
+          if (oldId != null) messageIdMap[oldId] = newMessageId;
+          runtime.messages.insert(Message(
+            id: newMessageId,
+            storyId: storyId,
+            branchId: targetBranchId,
+            seq: _int(m['seq'], index),
+            role: _enumByName(MessageRole.values, _str(m['role']), MessageRole.narrator),
+            kind: _enumByName(MessageKind.values, _str(m['kind']), MessageKind.text),
+            characterId: characterId,
+            content: _str(m['content']),
+            reasoning: _str(m['reasoning']),
+            segments: segmentsFromJson(_strOrNull(m['segments'])),
+            meta: _obj(m['meta']),
+            imagePaths: images,
+            edited: m['edited'] == true,
+            deleted: m['deleted'] == true,
+            version: _int(m['version']),
+            includeInPrompt: m['includeInPrompt'] != false,
+            activeSwipeIndex: _int(m['activeSwipeIndex']),
+            createdAt: _dt(m['createdAt'], now),
+          ));
+          // Candidate versions + edit history travel with the message; state
+          // snapshot links are dropped because snapshots are re-created below.
+          final Object? swipesRaw = m['swipes'];
+          if (swipesRaw is List) {
+            for (final Object? swipeEntry in swipesRaw) {
+              final Map<String, Object?> sw = _obj(swipeEntry);
+              runtime.swipes.insert(MessageSwipe(
+                id: runtime.newId(),
+                messageId: newMessageId,
+                branchId: targetBranchId,
+                swipeIndex: _int(sw['swipeIndex']),
+                content: _str(sw['content']),
+                segments: segmentsFromJson(_strOrNull(sw['segments'])),
+                reasoning: _str(sw['reasoning']),
+                createdAt: _dt(sw['createdAt'], now),
+              ));
+            }
+          }
+          final Object? revisionsRaw = m['revisions'];
+          if (revisionsRaw is List) {
+            for (final Object? revEntry in revisionsRaw) {
+              final Map<String, Object?> rev = _obj(revEntry);
+              runtime.messages.insertRevision(MessageRevision(
+                id: runtime.newId(),
+                messageId: newMessageId,
+                content: _str(rev['content']),
+                reason: _str(rev['reason']),
+                editedBy: _enumByName(
+                  RevisionAuthor.values,
+                  _str(rev['editedBy']),
+                  RevisionAuthor.user,
+                ),
+                createdAt: _dt(rev['createdAt'], now),
+              ));
+            }
+          }
+        }
+      }
+      final Object? branchStateRaw = b['state'];
+      final Map<String, Object?> branchStateJson =
+          branchStateRaw is Map ? _obj(branchStateRaw) : (i == activeIndex ? stateJson : <String, Object?>{});
+      if (branchStateJson.isNotEmpty) {
+        runtime.states.insertSnapshot(
           id: runtime.newId(),
           storyId: storyId,
-          branchId: branchId,
-          seq: _int(m['seq'], index),
-          role: _enumByName(MessageRole.values, _str(m['role']), MessageRole.narrator),
-          kind: _enumByName(MessageKind.values, _str(m['kind']), MessageKind.text),
-          content: _str(m['content']),
-          imagePaths: images,
-          edited: m['edited'] == true,
-          createdAt: _dt(m['createdAt'], now),
-        ));
+          branchId: targetBranchId,
+          version: _int(b['headVersion']),
+          seq: index,
+          state: StoryState.fromJson(branchStateJson),
+          reason: 'import',
+          createdAt: now,
+        );
       }
     }
 
-    runtime.states.insertSnapshot(
-      id: runtime.newId(),
-      storyId: storyId,
-      branchId: branchId,
-      version: _int(branchJson['headVersion']),
-      seq: index,
-      state: state,
-      reason: 'import',
-      createdAt: now,
-    );
-
+    final Map<String, String> memoryIdMap = <String, String>{};
+    final List<MemoryRecord> restoredMemories = <MemoryRecord>[];
+    final List<String?> restoredSupersedes = <String?>[];
     final Object? memoriesRaw = json['memories'];
     if (memoriesRaw is List) {
       for (final Object? entry in memoriesRaw) {
         final Map<String, Object?> m = _obj(entry);
         final String content = _str(m['content']);
         if (content.isEmpty) continue;
-        runtime.memory.insert(MemoryRecord(
-          id: runtime.newId(),
+        final String newId = runtime.newId();
+        final String? oldId = _strOrNull(m['id']);
+        if (oldId != null) memoryIdMap[oldId] = newId;
+        final String? oldBranch = _strOrNull(m['branchId']);
+        final String targetBranchId = (oldBranch != null ? branchIdMap[oldBranch] : null) ?? branchId;
+        final String? oldSourceBranch = _strOrNull(m['sourceBranchId']);
+        final String? characterId = castByName[_str(m['characterName'])] ??
+            castByName[_str(m['character'])];
+        final MemoryRecord record = MemoryRecord(
+          id: newId,
           storyId: storyId,
-          branchId: branchId,
+          branchId: targetBranchId,
           layer: _enumByName(MemoryLayer.values, _str(m['layer']), MemoryLayer.scene),
           cognition: _enumByName(
             CognitionLayer.values,
             _str(m['cognition'], 'objective'),
             CognitionLayer.objective,
           ),
+          characterId: characterId,
           content: content,
           importance: _int(m['importance'], 3),
           pinned: m['pinned'] == true,
+          stale: m['stale'] == true,
           fromSeq: _intOrNull(m['fromSeq']),
           toSeq: _intOrNull(m['toSeq']),
+          sourceTurnId: _strOrNull(m['sourceTurnId']),
           conflictKey: _strOrNull(m['conflictKey']),
           status: MemoryStatus.values.firstWhere(
             (MemoryStatus e) => e.name == _str(m['status']),
             orElse: () => MemoryStatus.active,
           ),
           tags: _stringList(m['tags']),
-          createdAt: now,
-        ));
+          createdAt: _dt(m['createdAt'], now),
+          scope: MemoryScope.values.firstWhere(
+            (MemoryScope e) => e.name == _str(m['scope'], 'story'),
+            orElse: () => MemoryScope.story,
+          ),
+          ownerCharacterId: castByName[_str(m['ownerName'])],
+          sourceStoryId: oldStoryId.isNotEmpty && _str(m['sourceStoryId']) == oldStoryId
+              ? storyId
+              : _strOrNull(m['sourceStoryId']),
+          sourceBranchId: oldSourceBranch == null ? null : (branchIdMap[oldSourceBranch] ?? branchId),
+          sourceMessageId: messageIdMap[_str(m['sourceMessageId'])],
+          updatedAt: _dt(m['updatedAt'], now),
+          meta: _obj(m['meta']),
+        );
+        runtime.memory.insert(record);
+        restoredMemories.add(record);
+        restoredSupersedes.add(_strOrNull(m['supersedesId']));
       }
+    }
+    // Link supersedes only after every id exists in the new story.
+    for (int i = 0; i < restoredMemories.length; i += 1) {
+      final String? oldSupersedes = restoredSupersedes[i];
+      if (oldSupersedes == null) continue;
+      final String? mapped = memoryIdMap[oldSupersedes];
+      if (mapped == null) continue;
+      runtime.memory.update(restoredMemories[i].copyWith(supersedesId: mapped));
     }
 
     // Shared facts are restored as copies owned by the re-keyed character, so
     // the restored story never points at an id that does not exist here.
     int sharedCount = 0;
+    final Map<String, String> sharedIdMap = <String, String>{};
     final Object? sharedRaw = json['sharedMemories'];
     if (sharedRaw is List) {
       for (final Object? entry in sharedRaw) {
@@ -315,27 +472,65 @@ class BackupRestoreService {
         final String ownerName = _str(m['ownerName']);
         final String? ownerId = castByName[ownerName];
         if (content.isEmpty || ownerId == null) continue;
+        final String newId = runtime.newId();
+        final String? oldId = _strOrNull(m['id']);
+        if (oldId != null) sharedIdMap[oldId] = newId;
+        final String? oldSourceBranch = _strOrNull(m['sourceBranchId']);
+        final String? characterId = castByName[_str(m['characterName'])];
         final bool inserted = runtime.memory.insertSharedIfAbsent(MemoryRecord(
-          id: runtime.newId(),
+          id: newId,
           layer: _enumByName(MemoryLayer.values, _str(m['layer']), MemoryLayer.canon),
-          cognition: CognitionLayer.objective,
+          cognition: _enumByName(
+            CognitionLayer.values,
+            _str(m['cognition'], 'objective'),
+            CognitionLayer.objective,
+          ),
+          characterId: characterId,
           content: content,
           importance: _int(m['importance'], 4),
           pinned: m['pinned'] != false,
+          stale: m['stale'] == true,
           tags: _stringList(m['tags']),
-          createdAt: now,
+          createdAt: _dt(m['createdAt'], now),
           scope: MemoryScope.character,
           ownerCharacterId: ownerId,
-          sourceStoryId: storyId,
-          sourceBranchId: branchId,
+          sourceStoryId: oldStoryId.isNotEmpty && _str(m['sourceStoryId']) == oldStoryId
+              ? storyId
+              : (oldStoryId.isNotEmpty ? null : storyId),
+          sourceBranchId: oldSourceBranch == null ? branchId : (branchIdMap[oldSourceBranch] ?? branchId),
+          sourceMessageId: messageIdMap[_str(m['sourceMessageId'])],
+          sourceTurnId: _strOrNull(m['sourceTurnId']),
           status: MemoryStatus.values.firstWhere(
             (MemoryStatus e) => e.name == _str(m['status']),
             orElse: () => MemoryStatus.active,
           ),
           conflictKey: _strOrNull(m['conflictKey']),
-          updatedAt: now,
+          updatedAt: _dt(m['updatedAt'], now),
+          meta: _obj(m['meta']),
         ));
         if (inserted) sharedCount += 1;
+      }
+    }
+
+    // Per-character knowledge and secrets.
+    final Object? knowledgeRaw = json['knowledge'];
+    if (knowledgeRaw is List) {
+      for (final Object? entry in knowledgeRaw) {
+        final Map<String, Object?> k = _obj(entry);
+        final String? characterId = castByName[_str(k['characterName'])];
+        final String statement = _str(k['statement']);
+        if (characterId == null || statement.isEmpty) continue;
+        runtime.knowledge.upsert(KnowledgeEntry(
+          id: runtime.newId(),
+          storyId: storyId,
+          characterId: characterId,
+          subject: _str(k['subject']),
+          statement: statement,
+          certainty: (_num(k['certainty'], 0.8)).clamp(0.0, 1.0).toDouble(),
+          knownSinceSeq: _intOrNull(k['knownSinceSeq']),
+          secret: k['secret'] == true,
+          createdAt: _dt(k['createdAt'], now),
+        ));
       }
     }
 
@@ -369,13 +564,20 @@ class BackupRestoreService {
       }
     }
 
-    final Object? threadsRaw = json['threads'];    if (threadsRaw is List) {
+    final Map<String, String> threadIdMap = <String, String>{};
+    final Object? threadsRaw = json['narrativeThreads'] is List
+        ? json['narrativeThreads']
+        : json['threads'];
+    if (threadsRaw is List) {
       for (final Object? entry in threadsRaw) {
         final Map<String, Object?> t = _obj(entry);
         final String title = _str(t['title']);
         if (title.isEmpty) continue;
+        final String newThreadId = runtime.newId();
+        final String? oldId = _strOrNull(t['id']);
+        if (oldId != null) threadIdMap[oldId] = newThreadId;
         runtime.narrative.upsertThread(NarrativeThread(
-          id: runtime.newId(),
+          id: newThreadId,
           storyId: storyId,
           branchId: branchId,
           title: title,
@@ -385,9 +587,66 @@ class BackupRestoreService {
             _str(t['status'], 'active'),
             ThreadStatus.active,
           ),
+          priority: _int(t['priority'], 3).clamp(1, 5),
+          openedSeq: _intOrNull(t['openedSeq']),
+          closedSeq: _intOrNull(t['closedSeq']),
+          stakes: _str(t['stakes']),
           nextBeatHint: _str(t['nextBeatHint']),
-          createdAt: now,
+          tags: _stringList(t['tags']),
+          createdAt: _dt(t['createdAt'], now),
         ));
+      }
+    }
+
+    // Narrative beats + offscreen events keep thread progress intact.
+    final Object? beatsRaw = json['narrativeBeats'];
+    if (beatsRaw is List) {
+      for (final Object? entry in beatsRaw) {
+        final Map<String, Object?> b = _obj(entry);
+        final String? threadId = threadIdMap[_str(b['threadId'])];
+        if (threadId == null) continue;
+        runtime.narrative.insertBeat(NarrativeBeat(
+          id: runtime.newId(),
+          storyId: storyId,
+          threadId: threadId,
+          kind: _enumByName(BeatKind.values, _str(b['kind']), BeatKind.setup),
+          note: _str(b['note']),
+          seq: _intOrNull(b['seq']) ?? 0,
+          // Turns are not restored; keep the label but drop the dangling id.
+          turnId: null,
+          createdAt: _dt(b['createdAt'], now),
+        ));
+      }
+    }
+    final Object? offscreenRaw = json['offscreen'];
+    if (offscreenRaw is List) {
+      for (final Object? entry in offscreenRaw) {
+        final Map<String, Object?> e = _obj(entry);
+        final String description = _str(e['description']);
+        if (description.isEmpty) continue;
+        final String? actorName = _strOrNull(e['actorName']);
+        runtime.narrative.upsertOffscreen(OffscreenEvent(
+          id: runtime.newId(),
+          storyId: storyId,
+          threadId: threadIdMap[_str(e['threadId'])],
+          actorId: actorName == null ? null : castByName[actorName],
+          description: description,
+          dueSeq: _intOrNull(e['dueSeq']) ?? 0,
+          resolved: e['resolved'] == true,
+          createdAt: _dt(e['createdAt'], now),
+        ));
+      }
+    }
+
+    // Shared-memory preferences for this story.
+    final Map<String, Object?> prefs = _obj(json['memoryPrefs']);
+    if (prefs.isNotEmpty) {
+      if (prefs['inheritsShared'] is bool) {
+        runtime.memory.setStoryInherits(storyId, prefs['inheritsShared']! as bool, now);
+      }
+      for (final String oldId in _stringList(prefs['excludedSharedIds'])) {
+        final String? mapped = sharedIdMap[oldId];
+        if (mapped != null) runtime.memory.excludeFromStory(storyId, mapped, now);
       }
     }
 
@@ -423,10 +682,37 @@ class BackupRestoreService {
               OutlineNodeStatus.pending,
             ),
             completedSeq: _intOrNull(n['completedSeq']),
+            worldRef: _str(n['worldRef']),
+            source: _str(n['source'], kOutlineSourceManual),
             createdAt: now,
           ));
           pos += 1;
         }
+      }
+    }
+
+    // AI cast proposals: remap branch/message/character references; old
+    // backups without this key restore unchanged.
+    final Object? proposalsRaw = json['castProposals'];
+    if (proposalsRaw is List) {
+      for (final Object? entry in proposalsRaw) {
+        final Map<String, Object?> p = _obj(entry);
+        final CastProposalDraft? draft = CastProposalDraft.fromJson(p['payload']);
+        if (draft == null) continue;
+        final String? oldBranch = _strOrNull(p['branchId']);
+        final String? characterName = _strOrNull(p['characterName']);
+        runtime.castProposals.insert(CastProposal(
+          id: runtime.newId(),
+          storyId: storyId,
+          branchId: oldBranch == null ? branchId : (branchIdMap[oldBranch] ?? branchId),
+          turnId: _strOrNull(p['turnId']),
+          messageId: messageIdMap[_str(p['messageId'])],
+          draft: draft,
+          status: castProposalStatusFrom(_str(p['status'], 'pending')),
+          characterId: characterName == null ? null : castByName[characterName],
+          createdAt: _dt(p['createdAt'], now),
+          resolvedAt: p['resolvedAt'] == null ? null : _dt(p['resolvedAt'], now),
+        ));
       }
     }
 
@@ -496,6 +782,12 @@ int? _intOrNull(Object? value) {
   if (value is num) return value.toInt();
   if (value is String) return int.tryParse(value);
   return null;
+}
+
+double _num(Object? value, [double fallback = 0]) {
+  if (value is num) return value.toDouble();
+  if (value is String) return double.tryParse(value) ?? fallback;
+  return fallback;
 }
 
 DateTime _dt(Object? value, DateTime fallback) {

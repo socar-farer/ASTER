@@ -845,6 +845,13 @@ Future<String?> showCreateStoryDialog(
                 maxLines: 2,
                 decoration: InputDecoration(labelText: s['world.premise']),
               ),
+              if (ref.read(runtimeProvider).worlds.byId(worldId)?.outline.isNotEmpty == true) ...<Widget>[
+                const SizedBox(height: 10),
+                Text(
+                  s['story.outlineTemplateHint'],
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ],
               if (ref.read(runtimeProvider).worlds.personas(worldId).isEmpty) ...<Widget>[
                 const SizedBox(height: 10),
                 Text(

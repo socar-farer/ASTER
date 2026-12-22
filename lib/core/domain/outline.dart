@@ -18,6 +18,8 @@ class OutlineNode {
     this.detail = '',
     this.status = OutlineNodeStatus.pending,
     this.completedSeq,
+    this.worldRef = '',
+    this.source = kOutlineSourceManual,
   });
 
   final String id;
@@ -34,6 +36,12 @@ class OutlineNode {
   final int? completedSeq;
   final DateTime createdAt;
 
+  /// Which world-outline beat / constraint this node serves (empty = none).
+  final String worldRef;
+
+  /// `manual` / `ai` / `world` — provenance for UI badges and exports.
+  final String source;
+
   bool get isOpen => status == OutlineNodeStatus.pending;
 
   OutlineNode copyWith({
@@ -43,6 +51,8 @@ class OutlineNode {
     OutlineNodeStatus? status,
     int? completedSeq,
     bool clearCompletedSeq = false,
+    String? worldRef,
+    String? source,
   }) =>
       OutlineNode(
         id: id,
@@ -53,6 +63,8 @@ class OutlineNode {
         detail: detail ?? this.detail,
         status: status ?? this.status,
         completedSeq: clearCompletedSeq ? null : (completedSeq ?? this.completedSeq),
+        worldRef: worldRef ?? this.worldRef,
+        source: source ?? this.source,
       );
 
   static OutlineNode fromRow(Row r) => OutlineNode(
@@ -67,6 +79,10 @@ class OutlineNode {
           orElse: () => OutlineNodeStatus.pending,
         ),
         completedSeq: r['completed_seq'] as int?,
+        worldRef: (r['world_ref'] as String?) ?? '',
+        source: (r['source'] as String?)?.trim().isNotEmpty == true
+            ? r['source']! as String
+            : kOutlineSourceManual,
       );
 
   Row toRow() => <String, Object?>{
@@ -78,8 +94,14 @@ class OutlineNode {
         'status': status.name,
         'completed_seq': completedSeq,
         'created_at': msOf(createdAt),
+        'world_ref': worldRef,
+        'source': source,
       };
 }
+
+const String kOutlineSourceManual = 'manual';
+const String kOutlineSourceAi = 'ai';
+const String kOutlineSourceWorld = 'world';
 
 /// The outline header: the original free text plus the on/off switch. Nodes
 /// live in their own table so completion can be rolled back per node.

@@ -10,6 +10,35 @@ import 'database.dart';
 /// any real transcript while staying a plain int for SQL binding.
 const int kSeqInfinity = 1 << 30;
 
+/// One candidate considered by [MemoryDao.recallForTurn], with the reason it
+/// was kept or skipped. Written into the generation trace so preview can answer
+/// "why wasn't this memory injected?".
+class RecallDiagnostic {
+  const RecallDiagnostic({
+    required this.record,
+    required this.score,
+    required this.reason,
+    required this.selected,
+    this.relevance = 0,
+  });
+
+  final MemoryRecord record;
+  final double score;
+  final double relevance;
+  final String reason;
+  final bool selected;
+}
+
+class RecallResult {
+  const RecallResult({required this.selected, required this.diagnostics});
+
+  final List<MemoryRecord> selected;
+  final List<RecallDiagnostic> diagnostics;
+
+  List<RecallDiagnostic> get skipped =>
+      diagnostics.where((RecallDiagnostic d) => !d.selected).toList(growable: false);
+}
+
 /// Memory records plus the recall scoring used by the context compiler.
 ///
 /// The doc asks for four time-scales (immediate / scene / arc / canon) and three
@@ -27,8 +56,8 @@ class MemoryDao {
       'INSERT INTO memory_records(id, story_id, branch_id, layer, cognition, character_id, content, '
       'importance, pinned, stale, from_seq, to_seq, source_turn_id, tags, created_at, scope, '
       'owner_character_id, source_story_id, source_branch_id, source_message_id, status, conflict_key, '
-      'content_hash, updated_at) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'content_hash, updated_at, meta_json, supersedes_id) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       <Object?>[
         r['id'],
         r['story_id'],
@@ -54,6 +83,8 @@ class MemoryDao {
         r['conflict_key'],
         r['content_hash'],
         r['updated_at'],
+        r['meta_json'],
+        r['supersedes_id'],
       ],
     );
   }
@@ -71,8 +102,8 @@ class MemoryDao {
       'INSERT OR IGNORE INTO memory_records(id, story_id, branch_id, layer, cognition, character_id, '
       'content, importance, pinned, stale, from_seq, to_seq, source_turn_id, tags, created_at, scope, '
       'owner_character_id, source_story_id, source_branch_id, source_message_id, status, conflict_key, '
-      'content_hash, updated_at) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'content_hash, updated_at, meta_json, supersedes_id) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       <Object?>[
         r['id'],
         r['story_id'],
@@ -98,6 +129,8 @@ class MemoryDao {
         r['conflict_key'],
         r['content_hash'],
         r['updated_at'],
+        r['meta_json'],
+        r['supersedes_id'],
       ],
     );
     return db.scalarInt('SELECT count(*) FROM memory_records') > before;
@@ -105,9 +138,13 @@ class MemoryDao {
 
   void update(MemoryRecord m) {
     db.db.execute(
-      'UPDATE memory_records SET content = ?, importance = ?, pinned = ?, stale = ?, tags = ?, '
-      'status = ?, conflict_key = ?, updated_at = ? WHERE id = ?',
+      'UPDATE memory_records SET layer = ?, cognition = ?, character_id = ?, content = ?, '
+      'importance = ?, pinned = ?, stale = ?, tags = ?, status = ?, conflict_key = ?, '
+      'updated_at = ?, meta_json = ?, supersedes_id = ? WHERE id = ?',
       <Object?>[
+        m.layer.name,
+        m.cognition.name,
+        m.characterId,
         m.content,
         m.importance,
         m.pinned ? 1 : 0,
@@ -116,6 +153,8 @@ class MemoryDao {
         m.status.name,
         m.conflictKey,
         msOf(m.updatedAt ?? DateTime.now().toUtc()),
+        jsonEncode(m.meta),
+        m.supersedesId,
         m.id,
       ],
     );
@@ -144,19 +183,27 @@ class MemoryDao {
     MemoryLayer? layer,
     CognitionLayer? cognition,
     String? characterId,
+    String? branchId,
+    bool includeStale = true,
+    int? limit,
   }) {
     final List<Map<String, Object?>> rows = db.query(
       'SELECT * FROM memory_records WHERE story_id = ? AND scope = ? '
+      '${branchId == null ? '' : 'AND (branch_id = ? OR branch_id IS NULL)'} '
       '${layer == null ? '' : 'AND layer = ?'} '
       '${cognition == null ? '' : 'AND cognition = ?'} '
       '${characterId == null ? '' : 'AND character_id = ?'} '
-      'ORDER BY pinned DESC, importance DESC, created_at DESC',
+      '${includeStale ? '' : 'AND stale = 0'} '
+      'ORDER BY pinned DESC, importance DESC, created_at DESC '
+      '${limit == null ? '' : 'LIMIT ?'}',
       <Object?>[
         storyId,
         MemoryScope.story.name,
+        if (branchId != null) branchId,
         if (layer != null) layer.name,
         if (cognition != null) cognition.name,
         if (characterId != null) characterId,
+        if (limit != null) limit,
       ],
     );
     return rows.map(MemoryRecord.fromRow).toList(growable: false);
@@ -250,6 +297,16 @@ class MemoryDao {
     return rows.map(MemoryRecord.fromRow).toList(growable: false);
   }
 
+  /// Story-scoped record with the same normalised content, if any. Used to
+  /// keep fact/summary writes idempotent under retries.
+  MemoryRecord? byStoryHash(String storyId, String contentHash) {
+    final Map<String, Object?>? row = db.queryOne(
+      'SELECT * FROM memory_records WHERE story_id = ? AND scope = ? AND content_hash = ? LIMIT 1',
+      <Object?>[storyId, MemoryScope.story.name, contentHash],
+    );
+    return row == null ? null : MemoryRecord.fromRow(row);
+  }
+
   MemoryRecord? byOwnerAndHash(String ownerCharacterId, String contentHash) {
     final Map<String, Object?>? row = db.queryOne(
       'SELECT * FROM memory_records WHERE scope = ? AND owner_character_id = ? AND content_hash = ?',
@@ -302,6 +359,15 @@ class MemoryDao {
         <Object?>[MemoryScope.character.name, ownerCharacterId],
       );
 
+  MemoryRecord? immediateForTurn(String storyId, String sourceTurnId) {
+    final Map<String, Object?>? row = db.queryOne(
+      'SELECT * FROM memory_records WHERE story_id = ? AND scope = ? AND layer = ? '
+      'AND source_turn_id = ? LIMIT 1',
+      <Object?>[storyId, MemoryScope.story.name, MemoryLayer.immediate.name, sourceTurnId],
+    );
+    return row == null ? null : MemoryRecord.fromRow(row);
+  }
+
   /// Marks every derived memory covering [fromSeq]..[toSeq] as stale.
   ///
   /// Called when the transcript is edited or a branch forks: summaries that
@@ -345,12 +411,20 @@ class MemoryDao {
   /// hard filter on the cognition layer so a character never "remembers" things
   /// they were not told. Deterministic given the same inputs, which keeps tests
   /// and GenerationTrace reproducible.
+  ///
+  /// [branchId] (when given) isolates recall to that branch; [queryText] and
+  /// [entities] enable the deterministic relevance score used by
+  /// [recallForTurn]; [minScore] applies an explicit floor.
   List<MemoryRecord> recall({
     required String storyId,
     required int currentSeq,
+    String? branchId,
     CognitionLayer? cognition,
     String? characterId,
+    String? queryText,
+    Iterable<String> entities = const <String>[],
     int limit = 12,
+    double minScore = 0,
     Set<MemoryLayer> layers = const <MemoryLayer>{
       MemoryLayer.immediate,
       MemoryLayer.scene,
@@ -359,41 +433,367 @@ class MemoryDao {
     },
     bool includeStale = false,
   }) {
-    if (limit <= 0) return const <MemoryRecord>[];
+    return recallForTurn(
+      storyId: storyId,
+      currentSeq: currentSeq,
+      branchId: branchId,
+      cognition: cognition,
+      characterId: characterId,
+      queryText: queryText,
+      entities: entities,
+      limit: limit,
+      minScore: minScore,
+      layers: layers,
+      includeStale: includeStale,
+    ).selected;
+  }
+
+  /// Same as [recall], but also returns diagnostics for every candidate: its
+  /// score, relevance, and why it was skipped (gate / budget / stale / branch).
+  /// Never throws; a missing runtime field simply yields no lexical relevance.
+  RecallResult recallForTurn({
+    required String storyId,
+    required int currentSeq,
+    String? branchId,
+    CognitionLayer? cognition,
+    String? characterId,
+    Set<String>? awayCharacterIds,
+    String? queryText,
+    Iterable<String> entities = const <String>[],
+    int limit = 12,
+    double minScore = 0,
+    double minRelevance = 0.06,
+    Set<MemoryLayer> layers = const <MemoryLayer>{
+      MemoryLayer.immediate,
+      MemoryLayer.scene,
+      MemoryLayer.arc,
+      MemoryLayer.canon,
+    },
+    bool includeStale = false,
+    bool applyGate = true,
+    int maxCandidates = 1500,
+  }) {
+    if (limit <= 0) {
+      return const RecallResult(selected: <MemoryRecord>[], diagnostics: <RecallDiagnostic>[]);
+    }
+    final List<String> layerNames = layers.map((MemoryLayer l) => l.name).toList(growable: false);
     final List<Map<String, Object?>> rows = db.query(
-      'SELECT * FROM memory_records WHERE story_id = ? '
-      '${cognition == null ? '' : 'AND (cognition = ? OR cognition = \'objective\')'} '
+      'SELECT * FROM memory_records WHERE story_id = ? AND scope = ? '
+      '${branchId == null ? '' : 'AND (branch_id = ? OR branch_id IS NULL)'} '
+      '${cognition == null ? '' : "AND (cognition = ? OR cognition = 'objective')"} '
       '${characterId == null ? '' : 'AND (character_id IS NULL OR character_id = ?)'} '
       '${includeStale ? '' : 'AND stale = 0'} '
-      'AND layer IN (${List<String>.filled(layers.length, '?').join(', ')}) '
-      'ORDER BY created_at DESC LIMIT 400',
+      "AND status NOT IN ('superseded', 'conflict') "
+      'AND layer IN (${List<String>.filled(layerNames.length, '?').join(', ')}) '
+      'ORDER BY pinned DESC, importance DESC, COALESCE(to_seq, 0) DESC, created_at DESC LIMIT ?',
       <Object?>[
         storyId,
+        MemoryScope.story.name,
+        if (branchId != null) branchId,
         if (cognition != null) cognition.name,
         if (characterId != null) characterId,
-        ...layers.map((MemoryLayer l) => l.name),
+        ...layerNames,
+        maxCandidates,
       ],
     );
 
-    final List<({MemoryRecord record, double score})> scored = <({MemoryRecord record, double score})>[];
+    final Set<String> queryTokens = _tokens((queryText ?? '').trim());
+    final List<String> entityList = <String>[
+      for (final String e in entities)
+        if (e.trim().isNotEmpty) e.trim().toLowerCase(),
+    ];
+    final bool hasQuerySignal = queryTokens.isNotEmpty || entityList.isNotEmpty;
+    final bool gateEnabled = applyGate && hasQuerySignal;
+    final List<RecallDiagnostic> diagnostics = <RecallDiagnostic>[];
+    final List<({MemoryRecord record, double score})> eligible =
+        <({MemoryRecord record, double score})>[];
+
     for (final Map<String, Object?> row in rows) {
       final MemoryRecord m = MemoryRecord.fromRow(row);
+      if (!includeStale && m.stale) {
+        diagnostics.add(RecallDiagnostic(record: m, score: -1, reason: 'stale', selected: false));
+        continue;
+      }
+      // A record covering a future seq belongs to a timeline that has not
+      // happened yet in this branch. Structured meta can override the row
+      // window (validFromSeq / validToSeq); an expired fact is filtered unless
+      // the caller explicitly asks to see history.
+      if (!m.isValidAt(currentSeq)) {
+        final int? from = m.explicitValidFromSeq ?? m.fromSeq;
+        final bool future = from != null && from > currentSeq;
+        diagnostics.add(RecallDiagnostic(
+          record: m,
+          score: -1,
+          reason: future ? 'future_seq' : 'expired',
+          selected: false,
+        ));
+        continue;
+      }
+      if (m.fromSeq != null && m.fromSeq! > currentSeq) {
+        diagnostics.add(RecallDiagnostic(record: m, score: -1, reason: 'future_seq', selected: false));
+        continue;
+      }
+      if (m.toSeq != null && m.toSeq! > currentSeq) {
+        diagnostics.add(RecallDiagnostic(record: m, score: -1, reason: 'future_seq', selected: false));
+        continue;
+      }
+      if (awayCharacterIds != null &&
+          m.characterId != null &&
+          awayCharacterIds.contains(m.characterId) &&
+          m.cognition == CognitionLayer.character) {
+        diagnostics.add(RecallDiagnostic(record: m, score: -1, reason: 'away', selected: false));
+        continue;
+      }
       final int age = m.toSeq == null ? 0 : math.max(0, currentSeq - m.toSeq!);
-      // Recency halves roughly every 40 messages; pinned/canon items ignore it.
       final double recency = m.layer == MemoryLayer.canon ? 1.0 : 1.0 / (1.0 + age / 40.0);
+      final double relevance = _relevance(m, queryTokens, entityList);
       double score = m.importance / 5.0 * 0.55 + recency * 0.35;
       if (m.pinned) score += 0.25;
       if (m.stale) score -= 0.5;
       if (m.cognition == CognitionLayer.objective) score += 0.05;
-      scored.add((record: m, score: score));
+      score += relevance * 0.45;
+      if (m.layer == MemoryLayer.canon) score += 0.12;
+      if (m.layer == MemoryLayer.arc) score += 0.04;
+      if (m.status == MemoryStatus.pending) score -= 0.08;
+      // Player-confirmed / pinned facts outrank inferred summaries; structured
+      // entity references are a stronger signal than raw substring overlap.
+      score += (m.confidence - 0.7) * 0.25;
+      final double metaBoost = _metaEntityBoost(m, entityList);
+      if (metaBoost > 0) score += metaBoost;
+
+      if (gateEnabled) {
+        final bool qualifies = m.pinned ||
+            m.layer == MemoryLayer.canon ||
+            relevance >= minRelevance ||
+            (m.layer == MemoryLayer.arc && m.importance >= 4) ||
+            (m.layer == MemoryLayer.immediate && age <= 4);
+        if (!qualifies) {
+          diagnostics.add(RecallDiagnostic(
+            record: m,
+            score: score,
+            relevance: relevance,
+            reason: 'below_relevance_threshold',
+            selected: false,
+          ));
+          continue;
+        }
+      }
+      if (minScore > 0 && score < minScore) {
+        diagnostics.add(RecallDiagnostic(
+          record: m,
+          score: score,
+          relevance: relevance,
+          reason: 'below_min_score',
+          selected: false,
+        ));
+        continue;
+      }
+      eligible.add((record: m, score: score));
+      diagnostics.add(RecallDiagnostic(
+        record: m,
+        score: score,
+        relevance: relevance,
+        reason: 'candidate',
+        selected: false,
+      ));
     }
-    scored.sort((a, b) {
+
+    eligible.sort((a, b) {
       final int byScore = b.score.compareTo(a.score);
       if (byScore != 0) return byScore;
-      // Stable tiebreak: newer first, then id, so traces never flap.
       return b.record.createdAt.compareTo(a.record.createdAt);
     });
-    return scored.take(limit).map((s) => s.record).toList(growable: false);
+    // Deduplicate by normalised content hash, keeping the higher-ranked copy
+    // (canon/pinned outranks summaries via the score above).
+    final Set<String> seenHashes = <String>{};
+    final List<MemoryRecord> selected = <MemoryRecord>[];
+    final Set<String> selectedIds = <String>{};
+    for (final ({MemoryRecord record, double score}) s in eligible) {
+      if (selected.length >= limit) {
+        _markDiagnostic(diagnostics, s.record.id, 'over_limit', s.score);
+        continue;
+      }
+      if (!seenHashes.add(s.record.contentHash)) {
+        _markDiagnostic(diagnostics, s.record.id, 'duplicate_content', s.score);
+        continue;
+      }
+      selected.add(s.record);
+      selectedIds.add(s.record.id);
+      _markDiagnostic(diagnostics, s.record.id, 'selected', s.score, selected: true);
+    }
+    for (final RecallDiagnostic d in diagnostics) {
+      if (selectedIds.contains(d.record.id)) continue;
+      if (d.reason == 'candidate') continue;
+    }
+    return RecallResult(selected: selected, diagnostics: diagnostics);
+  }
+
+  static void _markDiagnostic(
+    List<RecallDiagnostic> list,
+    String recordId,
+    String reason,
+    double score, {
+    bool selected = false,
+  }) {
+    for (int i = 0; i < list.length; i += 1) {
+      if (list[i].record.id != recordId) continue;
+      list[i] = RecallDiagnostic(
+        record: list[i].record,
+        score: score,
+        relevance: list[i].relevance,
+        reason: reason,
+        selected: selected,
+      );
+      return;
+    }
+  }
+
+  static double _relevance(MemoryRecord m, Set<String> queryTokens, List<String> entities) {
+    if (queryTokens.isEmpty && entities.isEmpty) return 0;
+    final String metaEntities = m.metaEntities.join(' ');
+    final String haystack = '${m.content} ${m.tags.join(' ')} $metaEntities'.toLowerCase();
+    if (haystack.trim().isEmpty) return 0;
+    double score = 0;
+    if (queryTokens.isNotEmpty) {
+      final Set<String> tokens = _tokens(haystack);
+      int hits = 0;
+      for (final String q in queryTokens) {
+        if (tokens.contains(q) || haystack.contains(q)) hits += 1;
+      }
+      score += hits / queryTokens.length;
+    }
+    if (entities.isNotEmpty) {
+      int entityHits = 0;
+      for (final String e in entities) {
+        if (e.length >= 2 && haystack.contains(e)) entityHits += 1;
+      }
+      if (entityHits > 0) score += math.min(0.5, 0.25 * entityHits);
+      final double boost = _metaEntityBoost(m, entities);
+      if (boost > 0) score += boost;
+    }
+    return score.clamp(0.0, 1.5).toDouble();
+  }
+
+  /// Extra score when a structured `meta.entities` reference matches a query
+  /// entity (id / name / alias). Alias equivalence is supplied by the caller:
+  /// [StorySession] puts both ids and names/aliases in the entity list.
+  static double _metaEntityBoost(MemoryRecord m, List<String> entities) {
+    if (entities.isEmpty) return 0;
+    final List<String> own = m.metaEntities.map((String e) => e.toLowerCase()).toList(growable: false);
+    if (own.isEmpty) return 0;
+    int hits = 0;
+    for (final String e in entities) {
+      if (e.length < 2) continue;
+      for (final String o in own) {
+        if (o.length < 2) continue;
+        if (o == e || o.contains(e) || e.contains(o)) {
+          hits += 1;
+          break;
+        }
+      }
+    }
+    return math.min(0.35, 0.18 * hits);
+  }
+
+  /// CJK text has no spaces, so bigrams are the smallest deterministic unit
+  /// that still carries meaning; Latin runs are lower-cased words.
+  static Set<String> _tokens(String text) {
+    final Set<String> out = <String>{};
+    if (text.isEmpty) return out;
+    final String lower = text.toLowerCase();
+    for (final RegExpMatch m in RegExp(r'[a-z0-9_]{2,}').allMatches(lower)) {
+      out.add(m.group(0)!);
+    }
+    for (final RegExpMatch m in RegExp('[\u4e00-\u9fff]+').allMatches(lower)) {
+      final String run = m.group(0)!;
+      if (run.length == 1) {
+        out.add(run);
+        continue;
+      }
+      for (int i = 0; i < run.length - 1; i += 1) {
+        out.add(run.substring(i, i + 2));
+      }
+    }
+    return out;
+  }
+
+  /// Copies story memories that cover only `seq <= fromSeq` into a forked
+  /// branch. Future facts never cross the fork boundary.
+  int copyBranchMemories({
+    required String storyId,
+    required String fromBranchId,
+    required String toBranchId,
+    required int fromSeq,
+    required String Function() newId,
+    required DateTime now,
+  }) {
+    final List<Map<String, Object?>> rows = db.query(
+      'SELECT * FROM memory_records WHERE story_id = ? AND scope = ? AND branch_id = ? '
+      'AND (to_seq IS NULL OR to_seq <= ?) ORDER BY from_seq ASC',
+      <Object?>[storyId, MemoryScope.story.name, fromBranchId, fromSeq],
+    );
+    int copied = 0;
+    for (final Map<String, Object?> row in rows) {
+      final MemoryRecord m = MemoryRecord.fromRow(row);
+      if (m.stale || m.isSuperseded) continue;
+      final MemoryRecord copy = MemoryRecord(
+        id: newId(),
+        storyId: m.storyId,
+        branchId: toBranchId,
+        layer: m.layer,
+        cognition: m.cognition,
+        characterId: m.characterId,
+        content: m.content,
+        importance: m.importance,
+        pinned: m.pinned,
+        stale: false,
+        fromSeq: m.fromSeq,
+        toSeq: m.toSeq,
+        sourceTurnId: m.sourceTurnId,
+        tags: m.tags,
+        createdAt: now,
+        scope: m.scope,
+        ownerCharacterId: m.ownerCharacterId,
+        sourceStoryId: m.sourceStoryId,
+        sourceBranchId: m.sourceBranchId,
+        sourceMessageId: m.sourceMessageId,
+        status: m.status,
+        conflictKey: m.conflictKey,
+        updatedAt: now,
+        meta: m.meta,
+        supersedesId: null,
+      );
+      insert(copy);
+      copied += 1;
+    }
+    return copied;
+  }
+
+  /// Marks story memories overlapping `[fromSeq, ...]` on a branch stale (used
+  /// by undo / edit / delete). Shared facts are only marked pending, never
+  /// rolled back.
+  int invalidateRangeInBranch(String storyId, String branchId, int fromSeq) {
+    final int at = DateTime.now().toUtc().millisecondsSinceEpoch;
+    db.db.execute(
+      'UPDATE memory_records SET stale = 1, updated_at = ? '
+      'WHERE story_id = ? AND scope = ? AND branch_id = ? AND stale = 0 '
+      'AND (from_seq IS NULL OR from_seq >= ? OR to_seq >= ?)',
+      <Object?>[
+        at,
+        storyId,
+        MemoryScope.story.name,
+        branchId,
+        fromSeq,
+        fromSeq,
+      ],
+    );
+    // Derived artifacts scoped to the same branch follow the same rule.
+    db.db.execute(
+      'UPDATE derived_artifacts SET stale = 1 '
+      'WHERE story_id = ? AND branch_id = ? AND stale = 0 AND to_seq >= ?',
+      <Object?>[storyId, branchId, fromSeq],
+    );
+    return db.db.updatedRows;
   }
 
   /// The seq covered by the freshest arc summary, if any — used to decide whether
@@ -434,6 +834,14 @@ class KnowledgeDao {
         r['created_at'],
       ],
     );
+  }
+
+  List<KnowledgeEntry> forStory(String storyId) {
+    final List<Map<String, Object?>> rows = db.query(
+      'SELECT * FROM knowledge_entries WHERE story_id = ? ORDER BY known_since_seq ASC, created_at ASC',
+      <Object?>[storyId],
+    );
+    return rows.map(KnowledgeEntry.fromRow).toList(growable: false);
   }
 
   List<KnowledgeEntry> forCharacter(String storyId, String characterId, {bool includeSecrets = true}) {

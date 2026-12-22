@@ -3,36 +3,165 @@ import 'dart:convert';
 import 'common.dart';
 import 'story_state.dart' show normalizePath, validatePath;
 
+/// How a status-bar field should be presented and edited.
+///
+/// Stored as an optional string in `stories.settings` JSON; unknown values fall
+/// back to [auto] so old JSON and hand-edited settings never break the bar.
+enum StatusBarDisplay { auto, number, progress, boolean, choice, text }
+
+StatusBarDisplay _statusDisplayFrom(Object? raw) => StatusBarDisplay.values
+    .firstWhere((StatusBarDisplay d) => d.name == raw, orElse: () => StatusBarDisplay.auto);
+
 /// One field rendered by the in-chat status bar.
 ///
 /// The bar is a view over [StoryState]: [path] is the canonical dotted path the
 /// model patches and the user edits, so the bar never drifts from the truth the
 /// narrator sees. [label] is purely the reader-facing name.
 class StatusBarItem {
-  const StatusBarItem({required this.label, required this.path});
+  const StatusBarItem({
+    required this.label,
+    required this.path,
+    this.characterId,
+    this.display = StatusBarDisplay.auto,
+    this.min,
+    this.max,
+    this.step,
+    this.options = const <String>[],
+    this.pinned = false,
+  });
 
   final String label;
+
+  /// Canonical dotted state path. When [characterId] is set, `{characterId}`
+  /// is substituted with the bound character before reading/writing state
+  /// (e.g. `characters.{characterId}.affection`).
   final String path;
+
+  /// Null = story-level field. Non-null = rendered only while that character is
+  /// the active speaker (or selected in the sheet).
+  final String? characterId;
+
+  /// Optional presentation metadata. All defaults keep legacy JSON byte-stable.
+  final StatusBarDisplay display;
+  final double? min;
+  final double? max;
+  final double? step;
+  final List<String> options;
+  final bool pinned;
+
+  bool get isCharacterBound => characterId != null && characterId!.isNotEmpty;
+  bool get hasTemplate => path.contains('{characterId}');
+
+  /// Concrete state path for [characterId].
+  String resolvePath([String? characterId]) {
+    final String id = characterId ?? this.characterId ?? '';
+    final String substituted = path.replaceAll('{characterId}', id);
+    return normalizePath(substituted);
+  }
+
+  StatusBarItem copyWith({
+    String? label,
+    String? path,
+    String? characterId,
+    bool clearCharacter = false,
+    StatusBarDisplay? display,
+    double? min,
+    double? max,
+    double? step,
+    bool clearMin = false,
+    bool clearMax = false,
+    bool clearStep = false,
+    List<String>? options,
+    bool? pinned,
+  }) =>
+      StatusBarItem(
+        label: label ?? this.label,
+        path: path ?? this.path,
+        characterId: clearCharacter ? null : (characterId ?? this.characterId),
+        display: display ?? this.display,
+        min: clearMin ? null : (min ?? this.min),
+        max: clearMax ? null : (max ?? this.max),
+        step: clearStep ? null : (step ?? this.step),
+        options: options ?? this.options,
+        pinned: pinned ?? this.pinned,
+      );
 
   Map<String, Object?> toJson() => <String, Object?>{
         'label': label,
         'path': path,
+        if (characterId != null) 'characterId': characterId,
+        if (display != StatusBarDisplay.auto) 'display': display.name,
+        if (min != null) 'min': min,
+        if (max != null) 'max': max,
+        if (step != null) 'step': step,
+        if (options.isNotEmpty) 'options': options,
+        if (pinned) 'pinned': true,
       };
 
   static StatusBarItem? fromJson(Object? raw) {
     if (raw is! Map) return null;
     final String label = ((raw['label'] ?? '') as Object).toString().trim();
-    final String path = normalizePath(((raw['path'] ?? '') as Object).toString().trim());
-    if (path.isEmpty || validatePath(path) != null) return null;
-    return StatusBarItem(label: label.isEmpty ? path : label, path: path);
+    final String rawPath = ((raw['path'] ?? '') as Object).toString().trim();
+    final String path = normalizePath(rawPath);
+    final String charId = ((raw['characterId'] ?? '') as Object).toString().trim();
+    if (path.isEmpty) return null;
+    // `{characterId}` itself is not a valid path segment; validate the template
+    // after substituting a placeholder so templates survive a JSON round-trip.
+    final String probe = normalizePath(path.replaceAll('{characterId}', 'placeholder'));
+    if (validatePath(probe) != null) return null;
+    double? optNum(Object? v) => v is num ? v.toDouble() : (v is String ? double.tryParse(v) : null);
+    final List<String> options = raw['options'] is List
+        ? (raw['options']! as List)
+            .map((Object? e) => e?.toString().trim() ?? '')
+            .where((String e) => e.isNotEmpty)
+            .toList(growable: false)
+        : const <String>[];
+    return StatusBarItem(
+      label: label.isEmpty ? path : label,
+      path: path,
+      characterId: charId.isEmpty ? null : charId,
+      display: _statusDisplayFrom(raw['display']),
+      min: optNum(raw['min']),
+      max: optNum(raw['max']),
+      step: optNum(raw['step']),
+      options: options,
+      pinned: raw['pinned'] == true,
+    );
   }
 
   @override
   bool operator ==(Object other) =>
-      other is StatusBarItem && other.label == label && other.path == path;
+      other is StatusBarItem &&
+      other.label == label &&
+      other.path == path &&
+      other.characterId == characterId &&
+      other.display == display &&
+      other.min == min &&
+      other.max == max &&
+      other.step == step &&
+      other.pinned == pinned &&
+      _sameStrings(other.options, options);
 
   @override
-  int get hashCode => Object.hash(label, path);
+  int get hashCode => Object.hash(
+        label,
+        path,
+        characterId,
+        display,
+        min,
+        max,
+        step,
+        pinned,
+        Object.hashAll(options),
+      );
+
+  static bool _sameStrings(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i += 1) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
 }
 
 /// Built-in fields used until the reader customises the bar.
@@ -90,6 +219,18 @@ class StorySettings {
     this.statusBarEnabled = true,
     this.statusBarItems = const <StatusBarItem>[],
     this.statusBarItemsCustomized = false,
+    this.contextMode = ContextBudgetMode.auto,
+    this.transcriptReserveRatio = 0.4,
+    this.memoryBudgetRatio = 0.2,
+    this.loreBudgetRatio = 0.2,
+    this.pluginBudgetRatio = 0.12,
+    this.awayCharacterIds = const <String>[],
+    this.lorebookScanState = true,
+    this.characterIntakeMode = CharacterIntakeMode.ask,
+    this.enableCritic = false,
+    this.contextLayoutMode = ContextLayoutMode.defaultLayout,
+    this.fallbackProviderId,
+    this.fallbackModelId,
   });
 
   final int maxContextTokens;
@@ -190,6 +331,49 @@ class StorySettings {
 
   static const int maxStatusBarItems = 12;
 
+  /// How the effective input budget is derived. [auto] follows the selected
+  /// provider's `contextWindow` (minus reply reservation) and only uses
+  /// [maxContextTokens] as a manual cap; [manual] keeps the historical
+  /// `min(maxContextTokens, contextWindow)` behaviour.
+  final ContextBudgetMode contextMode;
+
+  /// Share of the input budget reserved for the recent transcript so memory /
+  /// lore / plugin blocks can never evict the whole conversation.
+  final double transcriptReserveRatio;
+
+  /// Per-category caps as a share of the input budget (0 disables the cap).
+  final double memoryBudgetRatio;
+  final double loreBudgetRatio;
+  final double pluginBudgetRatio;
+
+  /// Characters the reader marked as off stage. Persisted with the story so the
+  /// compiler can exclude their private memories/knowledge and mark them in
+  /// the cast block.
+  final List<String> awayCharacterIds;
+
+  /// Whether the lorebook scanner also looks at the current state snapshot,
+  /// scene location and present character names (not just recent messages).
+  final bool lorebookScanState;
+
+  /// How AI-proposed cast members are handled: ignore, ask (pending card) or
+  /// auto-add after deterministic validation. Defaults to [ask].
+  final CharacterIntakeMode characterIntakeMode;
+
+  /// Optional LLM continuity critic. Deterministic checks always run locally;
+  /// turning this on only adds an expert-mode utility-model review.
+  final bool enableCritic;
+
+  /// Context layout mode. [defaultLayout] preserves the historical prefix
+  /// byte-for-byte; [cacheFriendly] only changes bookkeeping today.
+  final ContextLayoutMode contextLayoutMode;
+
+  /// Optional fallback provider/model used when the primary fails and the
+  /// reader explicitly configured one. Never switched silently.
+  final String? fallbackProviderId;
+  final String? fallbackModelId;
+
+  double get effectiveTranscriptReserveRatio => transcriptReserveRatio.clamp(0.0, 0.8).toDouble();
+
   static const StorySettings defaults = StorySettings();
 
   StorySettings copyWith({
@@ -240,6 +424,20 @@ class StorySettings {
     bool? statusBarEnabled,
     List<StatusBarItem>? statusBarItems,
     bool? statusBarItemsCustomized,
+    ContextBudgetMode? contextMode,
+    double? transcriptReserveRatio,
+    double? memoryBudgetRatio,
+    double? loreBudgetRatio,
+    double? pluginBudgetRatio,
+    List<String>? awayCharacterIds,
+    bool? lorebookScanState,
+    CharacterIntakeMode? characterIntakeMode,
+    bool? enableCritic,
+    ContextLayoutMode? contextLayoutMode,
+    String? fallbackProviderId,
+    String? fallbackModelId,
+    bool clearFallbackProvider = false,
+    bool clearFallbackModel = false,
   }) {
     return StorySettings(
       maxContextTokens: maxContextTokens ?? this.maxContextTokens,
@@ -287,6 +485,18 @@ class StorySettings {
       statusBarEnabled: statusBarEnabled ?? this.statusBarEnabled,
       statusBarItems: statusBarItems ?? this.statusBarItems,
       statusBarItemsCustomized: statusBarItemsCustomized ?? this.statusBarItemsCustomized,
+      contextMode: contextMode ?? this.contextMode,
+      transcriptReserveRatio: transcriptReserveRatio ?? this.transcriptReserveRatio,
+      memoryBudgetRatio: memoryBudgetRatio ?? this.memoryBudgetRatio,
+      loreBudgetRatio: loreBudgetRatio ?? this.loreBudgetRatio,
+      pluginBudgetRatio: pluginBudgetRatio ?? this.pluginBudgetRatio,
+      awayCharacterIds: awayCharacterIds ?? this.awayCharacterIds,
+      lorebookScanState: lorebookScanState ?? this.lorebookScanState,
+      characterIntakeMode: characterIntakeMode ?? this.characterIntakeMode,
+      enableCritic: enableCritic ?? this.enableCritic,
+      contextLayoutMode: contextLayoutMode ?? this.contextLayoutMode,
+      fallbackProviderId: clearFallbackProvider ? null : (fallbackProviderId ?? this.fallbackProviderId),
+      fallbackModelId: clearFallbackModel ? null : (fallbackModelId ?? this.fallbackModelId),
     );
   }
 
@@ -332,6 +542,18 @@ class StorySettings {
         'statusBarEnabled': statusBarEnabled,
         'statusBarItems': statusBarItems.map((StatusBarItem e) => e.toJson()).toList(growable: false),
         'statusBarItemsCustomized': statusBarItemsCustomized,
+        'contextMode': contextMode.name,
+        'transcriptReserveRatio': transcriptReserveRatio,
+        'memoryBudgetRatio': memoryBudgetRatio,
+        'loreBudgetRatio': loreBudgetRatio,
+        'pluginBudgetRatio': pluginBudgetRatio,
+        'awayCharacterIds': awayCharacterIds,
+        'lorebookScanState': lorebookScanState,
+        'characterIntakeMode': characterIntakeMode.name,
+        'enableCritic': enableCritic,
+        'contextLayoutMode': contextLayoutMode.name,
+        'fallbackProviderId': fallbackProviderId,
+        'fallbackModelId': fallbackModelId,
       };
 
   static StorySettings fromJson(Json j) {
@@ -404,6 +626,37 @@ class StorySettings {
       statusBarItemsCustomized: j['statusBarItemsCustomized'] is bool
           ? j['statusBarItemsCustomized']! as bool
           : false,
+      contextMode: ContextBudgetMode.values.firstWhere(
+        (ContextBudgetMode m) => m.name == j['contextMode'],
+        orElse: () => d.contextMode,
+      ),
+      transcriptReserveRatio:
+          ((j['transcriptReserveRatio'] as num?)?.toDouble() ?? d.transcriptReserveRatio)
+              .clamp(0.0, 0.8)
+              .toDouble(),
+      memoryBudgetRatio: ((j['memoryBudgetRatio'] as num?)?.toDouble() ?? d.memoryBudgetRatio)
+          .clamp(0.0, 0.6)
+          .toDouble(),
+      loreBudgetRatio: ((j['loreBudgetRatio'] as num?)?.toDouble() ?? d.loreBudgetRatio)
+          .clamp(0.0, 0.6)
+          .toDouble(),
+      pluginBudgetRatio: ((j['pluginBudgetRatio'] as num?)?.toDouble() ?? d.pluginBudgetRatio)
+          .clamp(0.0, 0.4)
+          .toDouble(),
+      awayCharacterIds: stringsOf(j['awayCharacterIds']),
+      lorebookScanState:
+          j['lorebookScanState'] is bool ? j['lorebookScanState']! as bool : d.lorebookScanState,
+      characterIntakeMode: CharacterIntakeMode.values.firstWhere(
+        (CharacterIntakeMode m) => m.name == j['characterIntakeMode'],
+        orElse: () => d.characterIntakeMode,
+      ),
+      enableCritic: j['enableCritic'] is bool ? j['enableCritic']! as bool : d.enableCritic,
+      contextLayoutMode: ContextLayoutMode.values.firstWhere(
+        (ContextLayoutMode m) => m.name == j['contextLayoutMode'],
+        orElse: () => d.contextLayoutMode,
+      ),
+      fallbackProviderId: strOrNull(j['fallbackProviderId']),
+      fallbackModelId: strOrNull(j['fallbackModelId']),
     );
   }
 
@@ -413,13 +666,19 @@ class StorySettings {
     for (final Object? entry in raw) {
       final StatusBarItem? item = StatusBarItem.fromJson(entry);
       if (item == null) continue;
-      if (out.any((StatusBarItem e) => e.path == item.path)) continue;
+      if (out.any((StatusBarItem e) =>
+          e.path == item.path && e.characterId == item.characterId)) {
+        continue;
+      }
       out.add(item);
       if (out.length >= maxStatusBarItems) break;
     }
     return out;
   }
 }
+
+/// How the story derives its effective context budget.
+enum ContextBudgetMode { auto, manual }
 
 enum NarratorVoice { secondPerson, thirdPerson }
 
@@ -431,6 +690,22 @@ enum StateWriteMode {
   /// Queue the patch and wait for one-tap confirmation.
   confirm,
 }
+
+/// Lifecycle for AI-proposed cast members.
+enum CharacterIntakeMode {
+  /// Never ask the model for cast blocks and ignore any that appear.
+  off,
+
+  /// Validate and queue proposals; the reader accepts each one.
+  ask,
+
+  /// Explicitly opted-in auto-add after deterministic validation.
+  auto,
+}
+
+/// Optional prompt layout profiles. The default keeps the historical prefix
+/// byte-for-byte; cache-friendly is an opt-in bookkeeping mode.
+enum ContextLayoutMode { defaultLayout, cacheFriendly }
 
 class Story {
   const Story({

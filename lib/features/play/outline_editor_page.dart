@@ -15,6 +15,7 @@ import '../../core/failures.dart';
 import '../../core/services/app_runtime.dart';
 import '../../core/services/outline_service.dart';
 import '../../l10n/strings.dart';
+import 'outline_sheet.dart' show WorldOutlinePreviewDialog, WorldPlanOutcome;
 import 'widgets/outline_metrics_panel.dart';
 
 class OutlineEditorPage extends ConsumerStatefulWidget {
@@ -51,6 +52,12 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
   }
 
   Story? get _story => _runtime.stories.byId(widget.storyId);
+
+  String get _worldOutline {
+    final Story? story = _story;
+    if (story == null) return '';
+    return _runtime.worlds.byId(story.worldId)?.outline.trim() ?? '';
+  }
 
   int _headSeq() {
     final Story? story = _story;
@@ -155,6 +162,40 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _generateFromWorld() async {
+    final AppStrings s = ref.read(stringsProvider);
+    final Story? story = _story;
+    if (story == null || _busy) return;
+    setState(() => _busy = true);
+    final List<OutlinePlanNode> plan;
+    try {
+      plan = await _service.generateFromWorld(story, includeExisting: true);
+    } on AppException catch (e) {
+      _toast(e.message);
+      return;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (!mounted) return;
+    final WorldPlanOutcome? outcome = await showDialog<WorldPlanOutcome>(
+      context: context,
+      builder: (BuildContext context) => WorldOutlinePreviewDialog(
+        strings: s,
+        plan: plan,
+        hasExisting: _service.nodes(widget.storyId).isNotEmpty,
+      ),
+    );
+    if (outcome == null || !mounted) return;
+    if (outcome.replace) {
+      if (!await _confirm(s['play.outlineConfirmReplace'])) return;
+      _service.replaceNodesFromPlan(widget.storyId, outcome.nodes);
+    } else {
+      _service.appendNodesFromPlan(widget.storyId, outcome.nodes);
+    }
+    _reload();
+    _toast(s.t('play.outlineGenerated', <String, Object?>{'n': outcome.nodes.length}));
   }
 
   Future<void> _editNode(OutlineNode? node) async {
@@ -285,11 +326,58 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
                 _reload();
               },
             ),
+            if (_worldOutline.isNotEmpty) ...<Widget>[
+              Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.primaryContainer.withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Icon(Icons.public, size: 18, color: theme.colorScheme.primary),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            s['play.outlineWorldCard'],
+                            style: theme.textTheme.titleSmall
+                                ?.copyWith(color: theme.colorScheme.primary),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _worldOutline.length > 160
+                          ? '${_worldOutline.substring(0, 160)}…'
+                          : _worldOutline,
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      s['play.outlineWorldHint'],
+                      style: theme.textTheme.labelSmall
+                          ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 6),
+                    FilledButton.tonalIcon(
+                      onPressed: _busy ? null : () => unawaited(_generateFromWorld()),
+                      icon: const Icon(Icons.auto_awesome, size: 18),
+                      label: Text(s['play.outlineGenerateFromWorld']),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             if (nodes.isEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Text(
-                  s['outline.freeModeHint'],
+                  _worldOutline.isEmpty ? s['outline.freeModeHint'] : s['play.outlineWorldHint'],
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
@@ -417,9 +505,23 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
                         '${index + 1}. ${node.title}',
                         style: isCurrent ? TextStyle(color: theme.colorScheme.tertiary) : null,
                       ),
-                      subtitle: node.detail.isEmpty
-                          ? null
-                          : Text(node.detail, maxLines: 3, overflow: TextOverflow.ellipsis),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          if (node.detail.isNotEmpty)
+                            Text(node.detail, maxLines: 3, overflow: TextOverflow.ellipsis),
+                          if (node.worldRef.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: Text(
+                                '${s['play.outlineWorldCard']}: ${node.worldRef}',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: theme.colorScheme.primary,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
                       trailing: PopupMenuButton<String>(
                         onSelected: (String action) => _nodeAction(node, action),
                         itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[

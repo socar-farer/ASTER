@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,10 +13,16 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../app/providers.dart';
 import '../../core/context/context_compiler.dart';
+import '../../core/context/state_view.dart'
+    show formatStateValue, kStateGroupLabels, stateGroupKeyOf;
+import '../../core/domain/cast_proposal.dart';
 import '../../core/domain/message.dart';
 import '../../core/domain/narrative_segments.dart';
 import '../../core/domain/sampling.dart';
+import '../../core/domain/state_patch.dart';
 import '../../core/domain/story.dart';
+import '../../core/domain/story_state.dart';
+import '../../core/domain/turn.dart';
 import '../../core/domain/world.dart';
 import '../../core/failures.dart';
 import '../../core/logger.dart';
@@ -42,6 +49,7 @@ import 'reading_settings_sheet.dart';
 import 'search_sheet.dart';
 import 'state_browser_sheet.dart';
 import 'status_bar.dart';
+import 'turn_diagnostics_sheet.dart';
 import 'widgets/avg_reader.dart';
 import 'widgets/presence_bar.dart';
 import 'widgets/quick_symbols_bar.dart';
@@ -361,6 +369,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
               PopupMenuItem<String>(value: 'branches', child: Text(s['branch.title'])),
               PopupMenuItem<String>(value: 'state', child: Text(s['play.state'])),
               PopupMenuItem<String>(value: 'statusbar', child: Text(s['play.statusBar'])),
+              PopupMenuItem<String>(value: 'diagnostics', child: Text(s['play.diagnostics'])),
               PopupMenuItem<String>(value: 'memory', child: Text(s['play.memory'])),
               PopupMenuItem<String>(value: 'lore', child: Text(s['play.lore'])),
               PopupMenuItem<String>(value: 'outline', child: Text(s['outline.title'])),
@@ -454,6 +463,12 @@ class _PlayPageState extends ConsumerState<PlayPage> {
               strings: s,
               onEditValue: controller.setUserStateValue,
               onManage: () => unawaited(showStatusBarSheet(context, storyId: widget.storyId)),
+              speakerId: state.streamingSpeaker?.id ??
+                  state.messages.reversed
+                      .where((Message m) =>
+                          m.role == MessageRole.character && m.characterId != null)
+                      .map((Message m) => m.characterId)
+                      .firstOrNull,
             ),
           if (state.anchorSeq != null)
             Container(
@@ -593,20 +608,36 @@ class _PlayPageState extends ConsumerState<PlayPage> {
               ),
             ),
           ),
-          if (state.streaming.isNotEmpty || state.streamingReasoning.isNotEmpty)
+          if (state.streaming.isNotEmpty ||
+              state.streamingReasoning.isNotEmpty ||
+              state.stage != null)
             _StreamingBubble(
               text: state.streaming,
               reasoning: state.streamingReasoning,
               strings: s,
               speaker: state.streamingSpeaker?.name,
+              stageLabel: state.stage == null ? null : _stageLabel(s, state.stage!),
             ),
           if (state.pending != null)
-            _PendingPatchCard(
+            PendingPatchCard(
               strings: s,
               proposal: state.pendingProposal,
+              turn: state.pending,
+              state: session?.state,
               onApply: controller.applyPending,
               onDiscard: controller.discardPending,
             ),
+          if (state.castProposals.isNotEmpty)
+            for (final CastProposal proposal in state.castProposals)
+              PendingCastCard(
+                key: ValueKey<String>(proposal.id),
+                strings: s,
+                proposal: proposal,
+                onAccept: (CastProposalDraft draft) => unawaited(
+                  controller.acceptCastProposal(proposal.id, edits: draft),
+                ),
+                onDismiss: () => controller.dismissCastProposal(proposal.id),
+              ),
           // Suggestions come from a live turn, so on a fresh story with no
           // provider they would be buttons that cannot do anything.
           if (state.suggestions.isNotEmpty &&
@@ -664,6 +695,12 @@ class _PlayPageState extends ConsumerState<PlayPage> {
         await showStateBrowser(context, storyId: widget.storyId);
       case 'statusbar':
         await showStatusBarSheet(context, storyId: widget.storyId);
+      case 'diagnostics':
+        await showTurnDiagnosticsSheet(
+          context,
+          storyId: widget.storyId,
+          turn: state.lastTurn,
+        );
       case 'memory':
         await showMemoryBrowser(context, storyId: widget.storyId);
       case 'image':
@@ -1606,18 +1643,35 @@ class _MessageBubble extends StatelessWidget {
   }
 }
 
+String _stageLabel(AppStrings s, TurnStage stage) {
+  switch (stage) {
+    case TurnStage.preparing:
+      return s['play.stage.preparing'];
+    case TurnStage.recalling:
+      return s['play.stage.recalling'];
+    case TurnStage.generating:
+      return s['play.stage.generating'];
+    case TurnStage.validating:
+      return s['play.stage.validating'];
+    case TurnStage.committing:
+      return s['play.stage.committing'];
+  }
+}
+
 class _StreamingBubble extends StatelessWidget {
   const _StreamingBubble({
     required this.text,
     required this.strings,
     this.reasoning = '',
     this.speaker,
+    this.stageLabel,
   });
 
   final String text;
   final String reasoning;
   final AppStrings strings;
   final String? speaker;
+  final String? stageLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -1648,10 +1702,31 @@ class _StreamingBubble extends StatelessWidget {
               ),
             if (reasoning.isNotEmpty)
               _ReasoningPanel(reasoning: reasoning, strings: strings),
-            Text(
-              text.isEmpty ? '…' : text,
-              style: Theme.of(context).textTheme.bodyLarge?.copyWith(height: 1.68),
-            ),
+            if (stageLabel != null && stageLabel!.isNotEmpty)
+              Padding(
+                padding: EdgeInsets.only(bottom: text.isEmpty ? 0 : 6),
+                child: Row(
+                  children: <Widget>[
+                    SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(strokeWidth: 1.6, color: scheme.primary),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      stageLabel!,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+            if (text.isNotEmpty || stageLabel == null)
+              Text(
+                text.isEmpty ? '…' : text,
+                style: Theme.of(context).textTheme.bodyLarge?.copyWith(height: 1.68),
+              ),
           ],
         ),
       ),
@@ -1696,22 +1771,35 @@ class _ReasoningPanel extends StatelessWidget {
   }
 }
 
-class _PendingPatchCard extends StatelessWidget {
-  const _PendingPatchCard({
+class PendingPatchCard extends StatelessWidget {
+  const PendingPatchCard({
+    super.key,
     required this.strings,
     required this.proposal,
     required this.onApply,
     required this.onDiscard,
+    this.turn,
+    this.state,
   });
 
   final AppStrings strings;
   final String? proposal;
   final Future<void> Function() onApply;
   final VoidCallback onDiscard;
+  final Turn? turn;
+  final StoryState? state;
 
   @override
   Widget build(BuildContext context) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
+    final ThemeData theme = Theme.of(context);
+    final List<PatchOp> ops = turn?.patch.ops ?? const <PatchOp>[];
+    final Map<String, List<PatchOp>> grouped = <String, List<PatchOp>>{};
+    for (final PatchOp op in ops) {
+      final List<String> parts = splitPath(op.path);
+      final String group = stateGroupKeyOf(parts.isEmpty ? 'other' : parts.first);
+      grouped.putIfAbsent(group, () => <PatchOp>[]).add(op);
+    }
     return Container(
       margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
       padding: const EdgeInsets.all(14),
@@ -1729,18 +1817,57 @@ class _PendingPatchCard extends StatelessWidget {
               Expanded(
                 child: Text(
                   strings['play.pendingPatch'],
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                  style: theme.textTheme.titleSmall?.copyWith(
                         color: scheme.onTertiaryContainer,
                       ),
                 ),
               ),
             ],
           ),
-          if (proposal != null) ...<Widget>[
+          if (ops.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            for (final MapEntry<String, List<PatchOp>> group in grouped.entries) ...<Widget>[
+              Padding(
+                padding: const EdgeInsets.only(top: 4, bottom: 2),
+                child: Text(
+                  kStateGroupLabels[group.key] ?? group.key,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onTertiaryContainer.withValues(alpha: 0.8),
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              for (final PatchOp op in group.value) _opRow(context, op),
+            ],
+            Material(
+              type: MaterialType.transparency,
+              child: ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: EdgeInsets.zero,
+                title: Text(
+                  strings['play.patchAdvanced'],
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onTertiaryContainer.withValues(alpha: 0.75),
+                  ),
+                ),
+                children: <Widget>[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: SelectableText(
+                      turn!.patch.toJson().toString(),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onTertiaryContainer,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ] else if (proposal != null) ...<Widget>[
             const SizedBox(height: 8),
             Text(
               proposal!,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              style: theme.textTheme.bodySmall?.copyWith(
                     color: scheme.onTertiaryContainer,
                     height: 1.5,
                   ),
@@ -1760,6 +1887,259 @@ class _PendingPatchCard extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _opRow(BuildContext context, PatchOp op) {
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme scheme = theme.colorScheme;
+    final Object? before = state?.read(op.path);
+    String afterText;
+    switch (op.kind) {
+      case PatchKind.remove:
+        afterText = strings['play.patchRemoved'];
+      case PatchKind.increment:
+        final num base = before is num ? before : 0;
+        final num delta = op.value is num ? op.value! as num : 0;
+        afterText = formatStateValue(base + delta);
+      case PatchKind.append:
+      case PatchKind.appendUnique:
+        final List<Object?> list = before is List ? List<Object?>.of(before) : <Object?>[];
+        if (op.kind == PatchKind.append || !list.contains(op.value)) list.add(op.value);
+        afterText = formatStateValue(list);
+      case PatchKind.set:
+      case PatchKind.merge:
+        afterText = formatStateValue(op.value);
+    }
+    final String beforeText = formatStateValue(before);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            '${op.kind.name} ${op.path}',
+            style: theme.textTheme.labelSmall?.copyWith(color: scheme.onTertiaryContainer),
+          ),
+          Text(
+            '$beforeText → $afterText',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: scheme.onTertiaryContainer,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          if (op.reason.isNotEmpty || op.evidence.isNotEmpty)
+            Text(
+              <String>[
+                if (op.reason.isNotEmpty) op.reason,
+                if (op.evidence.isNotEmpty) '“${op.evidence}”',
+              ].join(' · '),
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: scheme.onTertiaryContainer.withValues(alpha: 0.75),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class PendingCastCard extends StatelessWidget {
+  const PendingCastCard({
+    super.key,
+    required this.strings,
+    required this.proposal,
+    required this.onAccept,
+    required this.onDismiss,
+  });
+
+  final AppStrings strings;
+  final CastProposal proposal;
+  final void Function(CastProposalDraft draft) onAccept;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme scheme = theme.colorScheme;
+    final CastProposalDraft d = proposal.draft;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: scheme.secondaryContainer,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.person_add_alt_1, size: 18, color: scheme.onSecondaryContainer),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  strings['play.castProposalTitle'],
+                  style: theme.textTheme.titleSmall?.copyWith(color: scheme.onSecondaryContainer),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '${d.name}${d.role.isEmpty ? '' : ' · ${d.role}'} · ${d.importance}/5',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: scheme.onSecondaryContainer,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          if (d.persona.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                d.persona,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSecondaryContainer),
+              ),
+            ),
+          if (d.evidence.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                '“${d.evidence}”',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: scheme.onSecondaryContainer.withValues(alpha: 0.8),
+                  fontStyle: FontStyle.italic,
+                ),
+              ),
+            ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: <Widget>[
+              TextButton(onPressed: onDismiss, child: Text(strings['play.castDismiss'])),
+              const SizedBox(width: 6),
+              TextButton(
+                onPressed: () async {
+                  final CastProposalDraft? edited = await showDialog<CastProposalDraft>(
+                    context: context,
+                    builder: (BuildContext context) =>
+                        _CastEditDialog(strings: strings, draft: d),
+                  );
+                  if (edited != null) onAccept(edited);
+                },
+                child: Text(strings['statusBar.editField']),
+              ),
+              const SizedBox(width: 6),
+              FilledButton.tonal(
+                onPressed: () => onAccept(d),
+                child: Text(strings['play.castAccept']),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CastEditDialog extends StatefulWidget {
+  const _CastEditDialog({required this.strings, required this.draft});
+
+  final AppStrings strings;
+  final CastProposalDraft draft;
+
+  @override
+  State<_CastEditDialog> createState() => _CastEditDialogState();
+}
+
+class _CastEditDialogState extends State<_CastEditDialog> {
+  late final TextEditingController _name = TextEditingController(text: widget.draft.name);
+  late final TextEditingController _role = TextEditingController(text: widget.draft.role);
+  late final TextEditingController _persona = TextEditingController(text: widget.draft.persona);
+  late final TextEditingController _aliases =
+      TextEditingController(text: widget.draft.aliases.join(', '));
+  late int _importance = widget.draft.importance;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _role.dispose();
+    _persona.dispose();
+    _aliases.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppStrings s = widget.strings;
+    return AlertDialog(
+      title: Text(s['play.castAccept']),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            TextField(
+              controller: _name,
+              decoration: InputDecoration(labelText: s['card.name']),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _role,
+              decoration: InputDecoration(labelText: s['card.role']),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _persona,
+              maxLines: 4,
+              decoration: InputDecoration(labelText: s['card.description']),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _aliases,
+              decoration: InputDecoration(labelText: s['world.aliases']),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: <Widget>[
+                const Expanded(child: SizedBox()),
+                IconButton(
+                  onPressed: _importance > 1 ? () => setState(() => _importance -= 1) : null,
+                  icon: const Icon(Icons.remove_circle_outline),
+                ),
+                Text('$_importance/5'),
+                IconButton(
+                  onPressed: _importance < 5 ? () => setState(() => _importance += 1) : null,
+                  icon: const Icon(Icons.add_circle_outline),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(s['common.cancel']),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(widget.draft.copyWith(
+            name: _name.text.trim(),
+            role: _role.text.trim(),
+            persona: _persona.text.trim(),
+            aliases: _aliases.text
+                .split(RegExp(r'[,，]'))
+                .map((String e) => e.trim())
+                .where((String e) => e.isNotEmpty)
+                .toList(growable: false),
+            importance: _importance,
+          )),
+          child: Text(s['common.save']),
+        ),
+      ],
     );
   }
 }

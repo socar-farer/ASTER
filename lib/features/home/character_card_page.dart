@@ -14,23 +14,30 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
+import '../../core/context/character_state.dart';
+import '../../core/context/state_view.dart' show formatStateValue;
 import '../../core/domain/memory.dart';
+import '../../core/domain/story.dart';
+import '../../core/domain/story_state.dart';
 // Character card page also shows the embedded lorebook count from the export.
 import '../../core/domain/world.dart';
 import '../../core/services/app_runtime.dart';
 import '../../core/tavern/character_card_export.dart';
 import '../../l10n/strings.dart';
 import '../art/art.dart';
+import '../play/status_bar.dart' show showStatusBarSheet;
 
 class CharacterCardPage extends ConsumerStatefulWidget {
   const CharacterCardPage({
     super.key,
     required this.worldId,
     required this.characterId,
+    this.storyId,
   });
 
   final String worldId;
   final String characterId;
+  final String? storyId;
 
   @override
   ConsumerState<CharacterCardPage> createState() => _CharacterCardPageState();
@@ -137,6 +144,29 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
     final List<MemoryRecord> conflicts = memories
         .where((MemoryRecord m) => m.status == MemoryStatus.conflict)
         .toList(growable: false);
+    final Story? statusStory = widget.storyId != null
+        ? _runtime.stories.byId(widget.storyId!)
+        : _runtime.stories.forWorld(widget.worldId).firstOrNull;
+    final Branch? statusBranch = statusStory == null
+        ? null
+        : (statusStory.activeBranchId == null
+            ? _runtime.stories.mainBranch(statusStory.id)
+            : _runtime.stories.branchById(statusStory.activeBranchId!));
+    final StoryState? statusState =
+        statusBranch == null ? null : _runtime.states.latest(statusBranch.id);
+    final List<StatusBarItem> boundItems = statusStory == null
+        ? const <StatusBarItem>[]
+        : statusStory.settings.effectiveStatusBarItems
+            .where((StatusBarItem item) =>
+                item.isCharacterBound &&
+                (item.characterId == character.id ||
+                    item.characterId == character.name ||
+                    item.characterId == null))
+            .toList(growable: false);
+    final Object? aiIntakeRaw = character.extra['aiIntake'];
+    final Map<String, Object?>? aiIntake = aiIntakeRaw is Map
+        ? aiIntakeRaw.map((Object? k, Object? v) => MapEntry(k.toString(), v))
+        : null;
 
     return Scaffold(
       appBar: AppBar(
@@ -209,6 +239,42 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
               ),
             ],
           ),
+          if (aiIntake != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.secondaryContainer.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Icon(Icons.auto_awesome, size: 16, color: Theme.of(context).colorScheme.primary),
+                      const SizedBox(width: 6),
+                      Text(
+                        s['card.aiIntake'],
+                        style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                              color: Theme.of(context).colorScheme.primary,
+                            ),
+                      ),
+                    ],
+                  ),
+                  if ((aiIntake['evidence'] ?? '').toString().trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        s.t('card.aiIntakeEvidence',
+                            <String, Object?>{'evidence': aiIntake['evidence'].toString()}),
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           _field(s['card.name'], _name),
           _field(s['card.role'], _role),
@@ -268,6 +334,55 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
             icon: const Icon(Icons.save_outlined),
             label: Text(s['card.saveFields']),
           ),
+          const Divider(height: 32),
+          // ------------------------------------------------------- status fields
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  s['card.statusFields'],
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+              if (statusStory != null)
+                TextButton.icon(
+                  onPressed: () => showStatusBarSheet(
+                    context,
+                    storyId: statusStory.id,
+                    initialCharacterId: character.id,
+                    openAdd: true,
+                  ),
+                  icon: const Icon(Icons.add, size: 18),
+                  label: Text(s['card.addStatusField']),
+                ),
+            ],
+          ),
+          if (statusStory == null)
+            Text(s['card.noStoryForStatus'], style: Theme.of(context).textTheme.bodySmall)
+          else ...<Widget>[
+            if (boundItems.isEmpty)
+              Text(s['statusBar.empty'], style: Theme.of(context).textTheme.bodySmall),
+            for (final StatusBarItem item in boundItems)
+              Builder(builder: (BuildContext context) {
+                final String path =
+                    CharacterStateResolver.resolveTemplatePath(statusState ?? StoryState.empty(), item.path, character);
+                final Object? value = statusState?.read(path);
+                return ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(item.label),
+                  subtitle: Text(
+                    <String>[character.name, formatStateValue(value)].join(' · '),
+                  ),
+                  trailing: const Icon(Icons.edit_outlined, size: 18),
+                  onTap: () => showStatusBarSheet(
+                    context,
+                    storyId: statusStory.id,
+                    initialCharacterId: character.id,
+                  ),
+                );
+              }),
+          ],
           const Divider(height: 32),
           // ------------------------------------------------------- shared memory
           Row(
@@ -381,6 +496,7 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
         MemoryStatus.active => s['card.status.active'],
         MemoryStatus.pending => s['card.status.pending'],
         MemoryStatus.conflict => s['card.status.conflict'],
+        MemoryStatus.superseded => '已取代',
       };
 
   Future<void> _save(Character character) async {

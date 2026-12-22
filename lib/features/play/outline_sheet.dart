@@ -66,6 +66,66 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
     );
   }
 
+  String get _worldOutline {
+    final Story? story = _story;
+    if (story == null) return '';
+    return _runtime.worlds.byId(story.worldId)?.outline.trim() ?? '';
+  }
+
+  Future<void> _generateFromWorld() async {
+    final AppStrings s = ref.read(stringsProvider);
+    final Story? story = _story;
+    if (story == null || _busy) return;
+    setState(() => _busy = true);
+    final List<OutlinePlanNode> plan;
+    try {
+      plan = await _service.generateFromWorld(story, includeExisting: true);
+    } on AppException catch (e) {
+      _toast(e.message);
+      return;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (!mounted) return;
+    final WorldPlanOutcome? outcome = await showDialog<WorldPlanOutcome>(
+      context: context,
+      builder: (BuildContext context) => WorldOutlinePreviewDialog(
+        strings: s,
+        plan: plan,
+        hasExisting: _service.nodes(widget.storyId).isNotEmpty,
+      ),
+    );
+    if (outcome == null || !mounted) return;
+    if (outcome.replace) {
+      if (!await _confirmReplace(s)) return;
+      _service.replaceNodesFromPlan(widget.storyId, outcome.nodes);
+    } else {
+      _service.appendNodesFromPlan(widget.storyId, outcome.nodes);
+    }
+    _reload();
+    _toast(s.t('play.outlineGenerated', <String, Object?>{'n': outcome.nodes.length}));
+  }
+
+  Future<bool> _confirmReplace(AppStrings s) async {
+    final bool? ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext context) => AlertDialog(
+        content: Text(s['play.outlineConfirmReplace']),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: Text(s['common.cancel']),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: Text(s['common.confirm']),
+          ),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
   void _setLimits({int? minTurns, int? maxTurns}) {
     _service.setHardLimits(widget.storyId, minTurns: minTurns, maxTurns: maxTurns);
     _reload();
@@ -164,6 +224,8 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
     final int pacing = story?.settings.pacing ?? 5;
     final OutlineMetrics metrics =
         _service.metrics(widget.storyId, headSeq: _headSeq());
+    final String worldOutline = _worldOutline;
+    final bool hasWorldOutline = worldOutline.isNotEmpty;
 
     final List<Widget> children = <Widget>[
       Padding(
@@ -187,6 +249,56 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
           ],
         ),
       ),
+      if (hasWorldOutline)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: scheme.primaryContainer.withValues(alpha: 0.35),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Icon(Icons.public, size: 18, color: scheme.primary),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        s['play.outlineWorldCard'],
+                        style: theme.textTheme.titleSmall?.copyWith(color: scheme.primary),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  worldOutline.length > 160 ? '${worldOutline.substring(0, 160)}…' : worldOutline,
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  s['play.outlineWorldHint'],
+                  style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilledButton.tonalIcon(
+                    onPressed: _busy ? null : () => unawaited(_generateFromWorld()),
+                    icon: _busy
+                        ? const SizedBox(
+                            width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.auto_awesome, size: 18),
+                    label: Text(s['play.outlineGenerateFromWorld']),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
     ];
 
     if (nodes.isEmpty) {
@@ -201,38 +313,39 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
           style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
         ),
       ));
-      children.add(Padding(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-        child: Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: scheme.secondaryContainer.withValues(alpha: 0.45),
-            borderRadius: BorderRadius.circular(12),
+      if (!hasWorldOutline)
+        children.add(Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: scheme.secondaryContainer.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Icon(Icons.explore_outlined, size: 18, color: scheme.primary),
+                    const SizedBox(width: 6),
+                    Text(
+                      s['outline.freeModeTitle'],
+                      style: theme.textTheme.titleSmall?.copyWith(color: scheme.primary),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(s['outline.freeModeHint'], style: theme.textTheme.bodySmall),
+                const SizedBox(height: 4),
+                Text(
+                  s['outline.freeModeSuggestion'],
+                  style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ],
+            ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Row(
-                children: <Widget>[
-                  Icon(Icons.explore_outlined, size: 18, color: scheme.primary),
-                  const SizedBox(width: 6),
-                  Text(
-                    s['outline.freeModeTitle'],
-                    style: theme.textTheme.titleSmall?.copyWith(color: scheme.primary),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Text(s['outline.freeModeHint'], style: theme.textTheme.bodySmall),
-              const SizedBox(height: 4),
-              Text(
-                s['outline.freeModeSuggestion'],
-                style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
-              ),
-            ],
-          ),
-        ),
-      ));
+        ));
     } else {
       children.add(Padding(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -284,12 +397,28 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
                       )
                     : null,
           ),
-          subtitle: node.status == OutlineNodeStatus.skipped
-              ? Text(s['outline.status.skipped'],
-                  style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant))
-              : node.detail.isEmpty
-                  ? null
-                  : Text(node.detail, maxLines: 2, overflow: TextOverflow.ellipsis),
+          subtitle: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              if (node.status == OutlineNodeStatus.skipped)
+                Text(s['outline.status.skipped'],
+                    style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant))
+              else if (node.detail.isNotEmpty)
+                Text(node.detail, maxLines: 2, overflow: TextOverflow.ellipsis),
+              if (node.worldRef.isNotEmpty || (node.source == kOutlineSourceAi && hasWorldOutline && node.worldRef.isEmpty))
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    node.worldRef.isEmpty
+                        ? s['play.outlineNoWorldRef']
+                        : '${s['play.outlineWorldCard']}: ${node.worldRef}',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: node.worldRef.isEmpty ? scheme.error : scheme.primary,
+                    ),
+                  ),
+                ),
+            ],
+          ),
           trailing: PopupMenuButton<String>(
             onSelected: (String action) => _nodeAction(node, action),
             itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
@@ -368,6 +497,121 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
         padding: const EdgeInsets.only(bottom: 32),
         children: children,
       ),
+    );
+  }
+}
+
+class WorldPlanOutcome {
+  const WorldPlanOutcome({required this.nodes, required this.replace});
+
+  final List<OutlinePlanNode> nodes;
+  final bool replace;
+}
+
+class WorldOutlinePreviewDialog extends StatefulWidget {
+  const WorldOutlinePreviewDialog({
+    super.key,
+    required this.strings,
+    required this.plan,
+    required this.hasExisting,
+  });
+
+  final AppStrings strings;
+  final List<OutlinePlanNode> plan;
+  final bool hasExisting;
+
+  @override
+  State<WorldOutlinePreviewDialog> createState() => _WorldOutlinePreviewDialogState();
+}
+
+class _WorldOutlinePreviewDialogState extends State<WorldOutlinePreviewDialog> {
+  late final List<TextEditingController> _titles;
+  late final List<TextEditingController> _details;
+  late final List<TextEditingController> _refs;
+
+  @override
+  void initState() {
+    super.initState();
+    _titles = <TextEditingController>[
+      for (final OutlinePlanNode n in widget.plan) TextEditingController(text: n.title),
+    ];
+    _details = <TextEditingController>[
+      for (final OutlinePlanNode n in widget.plan) TextEditingController(text: n.detail),
+    ];
+    _refs = <TextEditingController>[
+      for (final OutlinePlanNode n in widget.plan) TextEditingController(text: n.worldRef),
+    ];
+  }
+
+  @override
+  void dispose() {
+    for (final TextEditingController c in <TextEditingController>[..._titles, ..._details, ..._refs]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  List<OutlinePlanNode> _nodes() => <OutlinePlanNode>[
+        for (int i = 0; i < _titles.length; i += 1)
+          if (_titles[i].text.trim().isNotEmpty || _details[i].text.trim().isNotEmpty)
+            OutlinePlanNode(
+              title: _titles[i].text.trim().isEmpty
+                  ? _details[i].text.trim()
+                  : _titles[i].text.trim(),
+              detail: _titles[i].text.trim().isEmpty ? '' : _details[i].text.trim(),
+              worldRef: _refs[i].text.trim(),
+            ),
+      ];
+
+  @override
+  Widget build(BuildContext context) {
+    final AppStrings s = widget.strings;
+    return AlertDialog(
+      title: Text(s['play.outlinePreviewTitle']),
+      content: SizedBox(
+        width: 520,
+        height: 420,
+        child: ListView.separated(
+          itemCount: _titles.length,
+          separatorBuilder: (_, __) => const SizedBox(height: 10),
+          itemBuilder: (BuildContext context, int i) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text('${i + 1}', style: Theme.of(context).textTheme.labelMedium),
+              TextField(
+                controller: _titles[i],
+                decoration: InputDecoration(labelText: s['outline.nodeTitle']),
+              ),
+              const SizedBox(height: 4),
+              TextField(
+                controller: _details[i],
+                maxLines: 2,
+                decoration: InputDecoration(labelText: s['outline.nodeDetail']),
+              ),
+              const SizedBox(height: 4),
+              TextField(
+                controller: _refs[i],
+                decoration: InputDecoration(labelText: s['play.outlineWorldCard']),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(s['common.cancel']),
+        ),
+        if (widget.hasExisting)
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(WorldPlanOutcome(nodes: _nodes(), replace: false)),
+            child: Text(s['play.outlineAppend']),
+          ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(WorldPlanOutcome(nodes: _nodes(), replace: true)),
+          child: Text(s['play.outlineReplace']),
+        ),
+      ],
     );
   }
 }

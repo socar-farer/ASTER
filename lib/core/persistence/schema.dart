@@ -10,7 +10,7 @@
 library;
 
 /// Bump this and append a [kMigrations] entry when changing DDL.
-const int kSchemaVersion = 8;
+const int kSchemaVersion = 10;
 
 /// Sentinel `story_id` for art that belongs to no story: character portraits
 /// and world/story covers generated from an editor screen.
@@ -806,5 +806,54 @@ const List<Migration> kMigrations = <Migration>[
     'ALTER TABLE lore_entries ADD COLUMN match_whole_words INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE lore_entries ADD COLUMN character_id TEXT',
     'CREATE INDEX idx_lore_character ON lore_entries(character_id)',
+  ]),
+
+  // v9 — memory/context overhaul.
+  //
+  // Purely additive columns and indexes: existing rows keep working, old
+  // backups restore with defaults, and no table is rebuilt. `meta_json` carries
+  // structured summary payloads; `supersedes_id` links a newer canon fact to
+  // the version it replaced; `trace_json` finally persists the generation trace
+  // that `turns.trace_id` only named; lore source columns let card re-imports
+  // clean up only the entries they previously owned.
+  Migration(9, 'memory_context_trace_lore_sources', <String>[
+    "ALTER TABLE memory_records ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'",
+    'ALTER TABLE memory_records ADD COLUMN supersedes_id TEXT',
+    "ALTER TABLE turns ADD COLUMN trace_json TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE lore_entries ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'manual'",
+    "ALTER TABLE lore_entries ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''",
+    'CREATE INDEX idx_memory_recall ON memory_records(story_id, branch_id, stale, layer, importance DESC)',
+    'CREATE INDEX idx_memory_owner_recall ON memory_records(scope, owner_character_id, stale, layer, importance DESC)',
+    'CREATE INDEX idx_memory_meta_story ON memory_records(story_id, branch_id, to_seq)',
+  ]),
+
+  // v10 — RP-OS five-layer upgrade.
+  //
+  // Purely additive: AI-proposed characters wait in `character_proposals`
+  // until the reader accepts (or auto-intake is explicitly enabled), outline
+  // nodes record which world-outline beat they serve, and turns store real
+  // TTFT / total timing so cost and latency are queryable instead of only
+  // living inside `trace_json`.
+  Migration(10, 'proposals_outline_refs_turn_timing', <String>[
+    '''
+    CREATE TABLE character_proposals (
+      id TEXT PRIMARY KEY,
+      story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+      branch_id TEXT,
+      turn_id TEXT,
+      message_id TEXT,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending',
+      character_id TEXT,
+      created_at INTEGER NOT NULL,
+      resolved_at INTEGER
+    )
+    ''',
+    'CREATE INDEX idx_cast_proposals_story ON character_proposals(story_id, status, created_at DESC)',
+    'CREATE INDEX idx_cast_proposals_turn ON character_proposals(turn_id)',
+    "ALTER TABLE outline_nodes ADD COLUMN world_ref TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE outline_nodes ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+    'ALTER TABLE turns ADD COLUMN ttft_ms INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE turns ADD COLUMN total_ms INTEGER NOT NULL DEFAULT 0',
   ]),
 ];

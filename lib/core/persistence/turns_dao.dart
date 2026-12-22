@@ -1,3 +1,4 @@
+import '../domain/cast_proposal.dart';
 import '../domain/common.dart';
 import '../domain/message.dart';
 import '../domain/state_patch.dart';
@@ -56,12 +57,14 @@ class TurnDao {
     final Row r = turn.toRow();
     db.db.execute(
       'INSERT INTO turns(id, story_id, branch_id, base_version, status, player_message_id, message_ids, '
-      'request_id, prompt_tokens, completion_tokens, estimated, trace_id, patch, applied_patch, '
-      'failure_kind, failure_message, created_at, updated_at) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'request_id, prompt_tokens, completion_tokens, ttft_ms, total_ms, estimated, trace_id, trace_json, '
+      'patch, applied_patch, failure_kind, failure_message, created_at, updated_at) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(id) DO UPDATE SET status = excluded.status, message_ids = excluded.message_ids, '
       'prompt_tokens = excluded.prompt_tokens, completion_tokens = excluded.completion_tokens, '
-      'estimated = excluded.estimated, trace_id = excluded.trace_id, patch = excluded.patch, '
+      'ttft_ms = excluded.ttft_ms, total_ms = excluded.total_ms, '
+      'estimated = excluded.estimated, trace_id = excluded.trace_id, trace_json = excluded.trace_json, '
+      'patch = excluded.patch, '
       'applied_patch = excluded.applied_patch, failure_kind = excluded.failure_kind, '
       'failure_message = excluded.failure_message, updated_at = excluded.updated_at',
       <Object?>[
@@ -75,8 +78,11 @@ class TurnDao {
         r['request_id'],
         r['prompt_tokens'],
         r['completion_tokens'],
+        r['ttft_ms'],
+        r['total_ms'],
         r['estimated'],
         r['trace_id'],
+        r['trace_json'],
         r['patch'],
         r['applied_patch'],
         r['failure_kind'],
@@ -140,6 +146,30 @@ class TurnDao {
 
       // 2. Messages.
       _messages.writeMessages(request.messages);
+
+      // 2b. Cast proposals land in the same transaction as the reply so a
+      // confirm-mode prose-only commit still keeps them (and a crash cannot
+      // strand one without its turn).
+      for (final CastProposal p in request.proposals) {
+        final Row r = p.toRow();
+        db.db.execute(
+          'INSERT OR IGNORE INTO character_proposals(id, story_id, branch_id, turn_id, message_id, '
+          'payload_json, status, character_id, created_at, resolved_at) '
+          'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          <Object?>[
+            r['id'],
+            r['story_id'],
+            r['branch_id'],
+            r['turn_id'],
+            r['message_id'],
+            r['payload_json'],
+            r['status'],
+            r['character_id'],
+            r['created_at'],
+            r['resolved_at'],
+          ],
+        );
+      }
 
       // 3. State snapshot (only when the patch actually lands).
       if (pass.applyPatch) {

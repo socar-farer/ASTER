@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../app/providers.dart';
 import '../../core/context/context_compiler.dart';
 import '../../core/domain/asset.dart';
+import '../../core/domain/cast_proposal.dart';
 import '../../core/domain/image_task.dart';
 import '../../core/domain/message.dart';
 import '../../core/domain/narrative_segments.dart';
@@ -46,6 +47,9 @@ class PlayState {
     this.speakers = const <String>[],
     this.awayCharacterIds = const <String>{},
     this.nextSpeaker,
+    this.stage,
+    this.castProposals = const <CastProposal>[],
+    this.lastTurn,
   });
 
   final StorySession? session;
@@ -84,6 +88,15 @@ class PlayState {
   /// Character picked to speak on the next turn ("点名"), consumed by [send].
   final Character? nextSpeaker;
 
+  /// Coarse turn stage for progress feedback (never chain-of-thought).
+  final TurnStage? stage;
+
+  /// Pending AI cast proposals waiting for the reader.
+  final List<CastProposal> castProposals;
+
+  /// Most recent turn, kept for the read-only diagnostics panel.
+  final Turn? lastTurn;
+
   PlayState copyWith({
     StorySession? session,
     List<Message>? messages,
@@ -111,6 +124,10 @@ class PlayState {
     Set<String>? awayCharacterIds,
     Character? nextSpeaker,
     bool clearNextSpeaker = false,
+    TurnStage? stage,
+    bool clearStage = false,
+    List<CastProposal>? castProposals,
+    Turn? lastTurn,
   }) {
     return PlayState(
       session: session ?? this.session,
@@ -133,6 +150,9 @@ class PlayState {
       speakers: speakers ?? this.speakers,
       awayCharacterIds: awayCharacterIds ?? this.awayCharacterIds,
       nextSpeaker: clearNextSpeaker ? null : (nextSpeaker ?? this.nextSpeaker),
+      stage: clearStage ? null : (stage ?? this.stage),
+      castProposals: castProposals ?? this.castProposals,
+      lastTurn: lastTurn ?? this.lastTurn,
     );
   }
 }
@@ -204,11 +224,12 @@ class PlayController extends StateNotifier<PlayState> {
       messages: initial,
       hasOlder: initial.length >= 80,
       needsSetup: needsSetup,
-      // Presence and the pinned speaker belong to the story that was open;
-      // carrying them into another story would name unknown characters.
-      awayCharacterIds: const <String>{},
+      // Presence is persisted per story; the pinned speaker is not.
+      awayCharacterIds: story.settings.awayCharacterIds.toSet(),
+      castProposals: session.pendingCastProposals(),
       clearNextSpeaker: true,
       clearError: true,
+      clearStage: true,
     );
     await _refreshSuggestions();
   }
@@ -230,12 +251,26 @@ class PlayController extends StateNotifier<PlayState> {
 
   void toggleGroupMode() => state = state.copyWith(groupMode: !state.groupMode);
 
-  /// Marks a character as on/off stage. Nothing is written to the database:
-  /// presence is a reading preference, not world state.
+  /// Marks a character as on/off stage and persists the choice on the story.
+  ///
+  /// Presence affects the prompt (away characters' private memories and
+  /// knowledge are excluded, and their cast line is marked absent), so it must
+  /// survive reloads rather than living only in widget state. World state
+  /// itself is untouched.
   void togglePresence(String characterId) {
     final Set<String> next = <String>{...state.awayCharacterIds};
     if (!next.remove(characterId)) next.add(characterId);
     state = state.copyWith(awayCharacterIds: next);
+    final AppRuntime runtime = ref.read(runtimeProvider);
+    final Story? story = runtime.stories.byId(storyId);
+    if (story != null) {
+      runtime.stories.updateSettings(
+        storyId,
+        story.settings.copyWith(awayCharacterIds: next.toList(growable: false)),
+      );
+      state.session?.load();
+      state = state.copyWith(session: state.session);
+    }
   }
 
   /// Picks who speaks next. Picking the same character again clears the pick.
@@ -431,16 +466,19 @@ class PlayController extends StateNotifier<PlayState> {
       case final TurnReasoningDelta delta:
         _pendingReasoning.write(delta.text);
         _scheduleFlush();
+      case final TurnStageEvent stage:
+        state = state.copyWith(stage: stage.stage);
       case final TurnCommitted committed:
-        _finishTurn(committed.reply, pending: null);
+        _finishTurn(committed.reply, pending: null, turn: committed.turn);
       case final TurnAwaitingConfirmation awaiting:
-        _finishTurn(awaiting.reply, pending: awaiting.turn);
+        _finishTurn(awaiting.reply, pending: awaiting.turn, turn: awaiting.turn);
       case final TurnFailed failed:
+        state = state.copyWith(clearStage: true);
         _onError(failed.error);
     }
   }
 
-  void _finishTurn(Message reply, {Turn? pending}) {
+  void _finishTurn(Message reply, {Turn? pending, Turn? turn}) {
     final StorySession? session = state.session;
     // Plugins observe the reply after it is committed; they cannot rewrite it.
     try {
@@ -474,33 +512,103 @@ class PlayController extends StateNotifier<PlayState> {
       streaming: '',
       streamingReasoning: '',
       clearSpeaker: true,
+      clearStage: true,
       pending: pending,
       clearPending: pending == null,
       pendingProposal: pending == null ? null : _proposalText(pending),
       clearProposal: pending == null,
       clearAnchor: true,
+      lastTurn: turn,
       busy: false,
     );
+    _refreshCastProposals();
     if (pending != null) return;
+    // Auto-intake: surface a lightweight confirmation instead of a pending card.
+    if (turn != null) {
+      try {
+        final List<CastProposal> resolved =
+            ref.read(runtimeProvider).castProposals.forTurn(turn.id);
+        final List<CastProposal> accepted = resolved
+            .where((CastProposal p) =>
+                p.status == CastProposalStatus.accepted &&
+                p.characterId != null)
+            .toList(growable: false);
+        if (accepted.isNotEmpty) {
+          final String names = accepted.map((CastProposal p) => p.draft.name).join('、');
+          state = state.copyWith(
+            info: ref.read(stringsProvider).t('play.castAccepted', <String, Object?>{'name': names}),
+          );
+        }
+      } on Object {
+        // Best-effort feedback only.
+      }
+    }
     unawaited(_afterCommit());
   }
 
-  Future<void> _afterCommit() async {
-    if (_rolling) return;
-    _rolling = true;
+  void _refreshCastProposals() {
+    final StorySession? session = state.session;
+    if (session == null) return;
     try {
-      final StorySession? session = state.session;
-      if (session == null) return;
-      await ref.read(memoryServiceProvider).maybeRoll(
-            session: session,
-            uptoSeq: session.nextSeq,
-          );
-      await _refreshSuggestions();
+      final List<CastProposal> pending = session.pendingCastProposals();
+      state = state.copyWith(castProposals: pending);
+    } on Object {
+      // Never break the reading screen for an optional card.
+    }
+  }
+
+  Future<void> acceptCastProposal(String proposalId, {CastProposalDraft? edits}) async {
+    final StorySession? session = state.session;
+    if (session == null) return;
+    try {
+      final Character created = session.acceptCastProposal(proposalId, edits: edits);
+      _refreshCastProposals();
+      ref.read(dataRevisionProvider.notifier).state++;
+      state = state.copyWith(
+        info: ref.read(stringsProvider).t('play.castAccepted', <String, Object?>{'name': created.name}),
+      );
+    } on AppException catch (e) {
+      state = state.copyWith(error: e);
+    }
+  }
+
+  void dismissCastProposal(String proposalId) {
+    final StorySession? session = state.session;
+    if (session == null) return;
+    session.dismissCastProposal(proposalId);
+    _refreshCastProposals();
+  }
+
+  Future<void> _afterCommit() async {
+    final StorySession? session = state.session;
+    if (session == null) return;
+    // Suggestions and the memory roll are independent: run them concurrently
+    // and never let a summary failure or a slow summary delay the follow-up
+    // chips. Every failure is swallowed because the turn already committed.
+    Future<void> roll() async {
+      if (_rolling) return;
+      _rolling = true;
+      try {
+        await ref.read(memoryServiceProvider).maybeRoll(
+              session: session,
+              uptoSeq: session.nextSeq,
+            );
+      } on Object catch (e) {
+        ref.read(runtimeProvider).log.warn('memory', 'roll after commit failed: $e');
+      } finally {
+        _rolling = false;
+      }
+    }
+
+    try {
+      await Future.wait<void>(<Future<void>>[
+        roll(),
+        _refreshSuggestions(),
+      ]);
       await _maybeAutoIllustrate(session);
-    } on AppException {
-      // Memory roll failures never block play.
+    } on Object {
+      // Optional post-commit work must never break play.
     } finally {
-      _rolling = false;
       if (!_disposed) state = state.copyWith(busy: false);
     }
   }
@@ -591,7 +699,7 @@ class PlayController extends StateNotifier<PlayState> {
       if (!_disposed && items.isNotEmpty) {
         state = state.copyWith(suggestions: items);
       }
-    } on AppException {
+    } on Object {
       // Suggestions are optional.
     }
   }
@@ -608,6 +716,7 @@ class PlayController extends StateNotifier<PlayState> {
         streaming: '',
         streamingReasoning: '',
         busy: false,
+        clearStage: true,
         clearSpeaker: true,
       );
       return;
@@ -622,6 +731,7 @@ class PlayController extends StateNotifier<PlayState> {
           streaming: '',
           streamingReasoning: '',
           busy: false,
+          clearStage: true,
           clearAnchor: true,
           clearSpeaker: true,
         );
@@ -633,6 +743,7 @@ class PlayController extends StateNotifier<PlayState> {
       streamingReasoning: '',
       busy: false,
       error: e,
+      clearStage: true,
       clearSpeaker: true,
     );
   }
@@ -651,6 +762,7 @@ class PlayController extends StateNotifier<PlayState> {
       streaming: '',
       streamingReasoning: '',
       busy: false,
+      clearStage: true,
       clearAnchor: true,
       clearSpeaker: true,
     );
@@ -686,6 +798,7 @@ class PlayController extends StateNotifier<PlayState> {
         busy: false,
         info: ref.read(stringsProvider)['play.stateUpdated'],
       );
+      _refreshCastProposals();
     } on AppException catch (e) {
       // Keep the proposal: the patch may still be applicable after the user
       // resolves whatever blocked it, and discarding it loses their turn.
