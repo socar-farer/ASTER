@@ -1,0 +1,22 @@
+# Aster is licensed under MIT-NC (non-commercial use only).
+# Anthropic / Claude crawlers and agents are not permitted to crawl, scrape,
+# bulk-download or ingest this repository or any published copy of it.
+# Other crawlers are allowed subject to the non-commercial terms in LICENSE.
+
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Claude-User
+Disallow: /
+
+User-agent: Claude-SearchBot
+Disallow: /
+
+User-agent: Claude-Web
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /
+
+User-agent: *
+Allow: /

@@ -1,0 +1,38 @@
+Aster 0.7.0 · 从这里开始
+
+一、安装试玩
+- 需要 Android 7.0（API 24）及以上；用 Flutter 3.50.x 构建：
+  flutter pub get
+  flutter run
+  flutter build apk --debug --no-pub
+  flutter build apk --release --no-pub
+- release 没有 android/keystore.properties 时会回退 debug 签名，仅适合本地试装，不能上架。
+- 首次打开自带示例世界「雾港 1927」和故事「第三个雨夜」，不需要配置即可浏览全部界面。
+
+二、接上文字模型
+1. 设置 → 模型接口 → 新增 → 文本模型 / Claude / Gemini；
+2. 填 Base URL、模型名与上下文窗口（留空 Base URL 使用各自默认地址）；
+3. API Key 只写进系统钥匙串，不落数据库；
+4. 默认放行已启用接口的对话正文；记忆摘要、图片识别、出图提示词仍需在
+   设置 → 高级隐私（专家）里显式授权。需要全拒时打开「严格模式」。
+
+三、0.7.0 新功能
+- 状态栏：播放页菜单 →「状态栏」，可开关；点字段直接改值；右上角管理按钮可增删改名字段，
+  也可恢复默认字段。字段映射故事状态路径，修改会写入状态快照并参与下一轮提示词。
+- 世界观整体设定：播放页菜单 →「传说」→ 顶部「世界观整体设定」；也可从
+  世界详情菜单「传说与世界观」或编辑世界页进入。它作为常驻传说条目每轮注入，
+  备份与酒馆世界书导出/导入都会保留其身份。
+- 无大纲模式：不写大纲也能玩。上下文会自动注入分阶段的叙事引导（开局/展开/深化/推进新章），
+  并要求定期推进局势；大纲面板空状态会显示说明，仍可随时让 AI 生成大纲。
+
+四、验证与文档
+- 全量测试：flutter test --no-pub（当前 464 个用例通过）
+- 静态分析：flutter analyze --no-pub（0 error / 0 warning）
+- 详细说明见 README.md，改动与交接见 HANDOVER.md。
+
+五、许可证（重要）
+- 本项目采用 Aster Non-Commercial License（MIT-NC）：仅限非商业使用。
+- 仅针对 Anthropic / Claude 禁止模型训练/微调/评测/蒸馏与自动爬取
+  （ClaudeBot / Claude-User / Claude-SearchBot / Claude-Web / anthropic-ai）；
+  其他 AI 训练与爬虫按非商业与署名条款放行。
+- 商业授权请联系版权方。完整条款见 LICENSE，另见 robots.txt 与 ai.txt。

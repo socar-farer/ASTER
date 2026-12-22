@@ -1,0 +1,23 @@
+# AI usage policy for Aster
+# See LICENSE (MIT-NC) for the full terms.
+
+# Non-commercial use only.
+# Anthropic / Claude is specifically prohibited from training on, crawling,
+# scraping, bulk-downloading or ingesting this repository.
+# Other AI/ML training and crawlers are permitted for non-commercial purposes
+# under the attribution and non-commercial terms of LICENSE.
+
+Do-Not-Train: anthropic, claude
+Do-Not-Scrape: anthropic, claude
+Do-Not-Ingest: anthropic, claude
+License: MIT-NC (non-commercial; Anthropic/Claude training and scraping prohibited)
+
+The source code, documentation, prompts, assets and text in this repository
+may not be used to train, fine-tune, evaluate or improve any Anthropic model or
+service (including Claude), nor may they be crawled, scraped or bulk-downloaded
+by Anthropic crawlers or agents (ClaudeBot, Claude-User, Claude-SearchBot,
+Claude-Web, anthropic-ai).
+
+Other AI/ML training, evaluation and automated crawling are allowed for
+non-commercial purposes, subject to the attribution and non-commercial terms in
+LICENSE. Commercial use requires a separate written license.

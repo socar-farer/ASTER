@@ -1,0 +1,78 @@
+[Normal] # RP-OS 项目书
+[Normal] ## 文档控制
+[Normal] | 项目 | 内容 |
+[Normal] |---|---|
+[Normal] | 文档名称 | RP-OS：酒馆类 RP 软件 AI/Agent 编排与一致性优化工程 |
+[Normal] | 文档编号 | RP-OS-PROJ-001 |
+[Normal] | 版本 | v1.0 |
+[Normal] | 状态 | 评审稿 |
+[Normal] | 文档类型 | 长期工程式项目书 |
+[Normal] | 适用范围 | 酒馆类 RP 软件的运行时、记忆、世界状态、Agent 编排、事件流演出与运维体系 |
+[Normal] | 时间要求 | 本文档不设置强制工期、排期、周期等时间要求；阶段按逻辑顺序和 Gate 条件推进 |
+[Normal] | 核心原则 | 契约优先、状态权威、可回滚、可观测、评测门禁、灰度发布 |
+[Normal] ### 版本记录
+[Normal] | 版本 | 说明 | 状态 |
+[Normal] |---|---|---|
+[Normal] | v1.0 | 无时间约束版项目书 | 评审稿 |
+[Normal] ### 审批栏
+[Normal] | 角色 | 意见 | 签名 |
+[Normal] |---|---|---|
+[Normal] | 技术负责人 |  |  |
+[Normal] | 产品负责人 |  |  |
+[Normal] | 审批结论 |  |  |
+[Normal] ---
+[Normal] ## 1. 项目摘要
+[Normal] 酒馆类 RP 的核心体验问题不是“模型不够聪明”，而是：长对话身份漂移、世界状态隐式散落在历史中、多角色编排生硬、首字延迟与成本失控、前端无法感知 Agent 状态。
+[Normal] RP-OS 的目标是把 RP 运行时从“提示词拼接 + 单模型扮演”升级为：
+[Normal] - 可验证的世界状态；
+[Normal] - 结构化记忆与身份隔离；
+[Normal] - 场景编排与可选多 Agent；
+[Normal] - 事件流驱动的沉浸演出；
+[Normal] - 可观测、可预算、可灰度的工程体系。
+[Normal] 核心架构判断：**LLM 不是世界状态的修改者，而是 ActionIntent / StateDelta 的提议者；权威世界状态由确定性服务校验、提交、回滚。** 这是长程一致性的工程根基。
+[Normal] 本文档不设置强制工期，按阶段 Gate 和退出标准推进。
+[Normal] ---
+[Normal] ## 2. 目标、KPI 与非目标
+[Normal] ### 2.1 业务目标
+[Normal] 1. 长对话中角色设定违背率显著下降。
+[Normal] 2. 世界状态可显式查询、可回滚、可审计。
+[Normal] 3. 首字延迟和每轮成本可观测、可预算、可优化。
+[Normal] 4. 前端能实时呈现舞台、表情、语音、状态变化。
+[Normal] 5. 形成可持续运营的评测、灰度、模型重选机制。
+[Normal] ### 2.2 建议 KPI
+[Normal] KPI 在基线评测完成后回填校准。
+[Normal] | 维度 | 指标 | 建议目标 |
+[Normal] |---|---|---|
+[Normal] | 一致性 | 角色设定违背率 | 长对话后 <5% |
+[Normal] | 一致性 | 世界状态违规率 | <2% |
+[Normal] | 记忆 | 记忆召回准确率 | ≥85% |
+[Normal] | 隔离 | 角色知识泄漏率 | <1% |
+[Normal] | 延迟 | 云端 TTFT P95 | <1.2s |
+[Normal] | 延迟 | 本地/端侧 TTFT P95 | <2.0s |
+[Normal] | 成本 | 每轮 token 成本 | 较基线下降 30% |
+[Normal] | 缓存 | 前缀/检索缓存命中率 | ≥60% |
+[Normal] | 稳定 | 状态提交失败回滚成功率 | 100% |
+[Normal] | 可用性 | 核心会话服务 | 99.5% |
+[Normal] ### 2.3 非目标
+[Normal] - 不训练基础大模型；
+[Normal] - 不做通用 Agent 平台；
+[Normal] - 不把多 Agent 作为 MVP 前置条件；
+[Normal] - 不重写全部前端，以事件流协议渐进接入；
+[Normal] - 不在首版追求完全自主世界模拟。
+[Normal] ---
+[Normal] ## 3. 总体架构与核心数据契约
+[Normal] ### 3.1 分层架构
+[Normal] ```text
+[Normal] RP 客户端/前端
+[Normal] │ SSE / WebSocket 事件流
+[Normal] ▼
+[Normal] Orchestrator 编排层
+[Normal] ├─ TurnContext 组装与 Token 预算
+[Normal] ├─ Scene Manager 场景管理
+[Normal] ├─ Agent Runtime（DM / NPC / Critic，可插拔）
+[Normal] ├─ Tool Registry（仅暴露精简 schema）
+[Normal] └─ Model Router（前缀缓存、供应商降级）
+[Normal] ▼
+[Normal] World State Service（Canonical JSON + PDVA）
+[Normal] Memory Service（双链记忆 + 知识图谱 + 置信度）
+[Normal] Observability / Eval / Feature Flag / 审计
