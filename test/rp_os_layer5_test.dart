@@ -384,6 +384,54 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('已提交状态值变化触发一次性高亮动画；初始渲染不高亮', (WidgetTester tester) async {
+      _bigView(tester);
+      final _H h = _build();
+      addTearDown(() {
+        h.rt.close();
+        h.db.close();
+      });
+      final Story story = h.rt.stories.byId(h.storyId)!;
+      h.rt.stories.updateSettings(
+        h.storyId,
+        story.settings.copyWith(
+          statusBarItemsCustomized: true,
+          statusBarItems: const <StatusBarItem>[
+            StatusBarItem(label: '地点', path: 'scene.location'),
+          ],
+        ),
+      );
+      Widget wrap(StoryState state) => ProviderScope(
+            overrides: <Override>[runtimeProvider.overrideWithValue(h.rt)],
+            child: MaterialApp(
+              home: Scaffold(
+                body: StatusBarView(
+                  storyId: h.storyId,
+                  state: state,
+                  strings: AppStrings.zh,
+                  onEditValue: (String path, Object? value) {},
+                  onManage: () {},
+                ),
+              ),
+            ),
+          );
+      await tester.pumpWidget(wrap(StoryState(<String, Object?>{
+        'scene': <String, Object?>{'location': '码头'},
+      })));
+      expect(find.text('码头'), findsOneWidget);
+      expect(find.byType(TweenAnimationBuilder<double>), findsNothing);
+
+      await tester.pumpWidget(wrap(StoryState(<String, Object?>{
+        'scene': <String, Object?>{'location': '仓库'},
+      })));
+      expect(find.text('仓库'), findsOneWidget);
+      expect(find.byType(TweenAnimationBuilder<double>), findsOneWidget,
+          reason: '已提交状态变化应触发轻量高亮');
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('选项字段用 ChoiceChip 类型化编辑', (WidgetTester tester) async {
       _bigView(tester);
       final _H h = _build(

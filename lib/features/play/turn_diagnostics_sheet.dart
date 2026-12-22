@@ -79,6 +79,7 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
         : runtime.worlds.characterById(reply!.characterId!);
     final List<CastProposal> proposals = runtime.castProposals.forTurn(turn.id);
     final List<PatchIssue> storedIssues = _storedPatchIssues(runtime, turn.id);
+    final Map<String, Object?>? fallbackInfo = _fallbackInfo(turn.traceJson);
     final StorySession? session = story == null ? null : (StorySession(runtime, story: story)..load());
     if (_criticFuture == null && session != null) {
       _criticFuture = runtime.critic.review(
@@ -145,6 +146,15 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
               }),
               style: theme.textTheme.bodySmall,
             ),
+            if (fallbackInfo != null)
+              Text(
+                s.t('play.diagFallback', <String, Object?>{
+                  'provider': (fallbackInfo['providerName'] ?? fallbackInfo['providerId'] ?? '—').toString(),
+                  'model': (fallbackInfo['model'] ?? '—').toString(),
+                  'reason': (fallbackInfo['reason'] ?? '—').toString(),
+                }),
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.tertiary),
+              ),
             if (trace.warnings.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
@@ -274,6 +284,19 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
         ],
       ),
     );
+  }
+
+  Map<String, Object?>? _fallbackInfo(String rawTraceJson) {
+    if (rawTraceJson.trim().isEmpty) return null;
+    try {
+      final Object? decoded = jsonDecode(rawTraceJson);
+      if (decoded is! Map) return null;
+      final Object? fb = decoded['fallback'];
+      if (fb is! Map) return null;
+      return fb.map((Object? k, Object? v) => MapEntry(k.toString(), v));
+    } on FormatException {
+      return null;
+    }
   }
 
   List<PatchIssue> _storedPatchIssues(AppRuntime runtime, String turnId) {

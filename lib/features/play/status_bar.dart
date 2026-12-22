@@ -39,7 +39,7 @@ class _BarEntry {
 }
 
 /// Compact, horizontally scrollable status bar shown above the transcript.
-class StatusBarView extends ConsumerWidget {
+class StatusBarView extends ConsumerStatefulWidget {
   const StatusBarView({
     super.key,
     required this.storyId,
@@ -61,16 +61,84 @@ class StatusBarView extends ConsumerWidget {
   /// after the speaker) instead of disappearing silently.
   final String? speakerId;
 
+  static String _displayValue(Object? value, AppStrings strings) {
+    if (value == null) return '—';
+    if (value is String) return value.trim().isEmpty ? '—' : value.trim();
+    if (value is bool) return value ? strings['common.yes'] : strings['common.no'];
+    if (value is num) return formatStateValue(value);
+    if (value is List || value is Map) return formatStateValue(value);
+    return value.toString();
+  }
+
+  static String _editableText(Object? value) {
+    if (value == null) return '';
+    if (value is String) return value;
+    if (value is bool) return value ? 'true' : 'false';
+    if (value is num) return formatStateValue(value);
+    if (value is List || value is Map) {
+      try {
+        return const JsonEncoder.withIndent('  ').convert(value);
+      } on Object {
+        return formatStateValue(value);
+      }
+    }
+    return value.toString();
+  }
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<StatusBarView> createState() => _StatusBarViewState();
+}
+
+class _StatusBarViewState extends ConsumerState<StatusBarView> {
+  final Map<String, String> _previousText = <String, String>{};
+  Set<String> _changed = <String>{};
+  StoryState? _lastState;
+  String? _lastStoryId;
+
+  void _detectChanges(StoryState state) {
+    if (identical(state, _lastState) && widget.storyId == _lastStoryId) return;
+    final bool sameStory = widget.storyId == _lastStoryId;
+    final Set<String> changed = <String>{};
+    if (sameStory && _lastState != null) {
+      final Map<String, String> current = <String, String>{};
+      for (final String path in state.leafPaths()) {
+        final String text = formatStateValue(state.read(path));
+        current[path] = text;
+        if (_previousText.containsKey(path) && _previousText[path] != text) {
+          changed.add(path);
+        }
+      }
+      for (final String path in _previousText.keys) {
+        if (!current.containsKey(path)) changed.add(path);
+      }
+      _previousText
+        ..clear()
+        ..addAll(current);
+    } else {
+      _previousText.clear();
+      for (final String path in state.leafPaths()) {
+        _previousText[path] = formatStateValue(state.read(path));
+      }
+    }
+    _changed = changed;
+    _lastState = state;
+    _lastStoryId = widget.storyId;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppStrings strings = widget.strings;
+    final StoryState state = widget.state;
     final AppRuntime runtime = ref.read(runtimeProvider);
-    final Story? story = runtime.stories.byId(storyId);
+    final Story? story = runtime.stories.byId(widget.storyId);
     final StorySettings settings = story?.settings ?? StorySettings.defaults;
     final List<StatusBarItem> allItems = settings.effectiveStatusBarItems;
     final List<Character> cast = story == null
         ? const <Character>[]
         : runtime.worlds.characters(story.worldId);
     final Set<String> away = settings.awayCharacterIds.toSet();
+    _detectChanges(state);
+    final bool reduceMotion = MediaQuery.of(context).disableAnimations;
 
     final List<_BarEntry> storyEntries = <_BarEntry>[];
     final List<StatusBarItem> storyItems =
@@ -86,8 +154,8 @@ class StatusBarView extends ConsumerWidget {
     final List<_BarEntry> characterEntries = <_BarEntry>[];
     final List<Character> orderedCast = List<Character>.of(cast.where((Character c) => !c.isNarrator))
       ..sort((Character a, Character b) {
-        final int aRank = a.id == speakerId ? 0 : (away.contains(a.id) ? 2 : 1);
-        final int bRank = b.id == speakerId ? 0 : (away.contains(b.id) ? 2 : 1);
+        final int aRank = a.id == widget.speakerId ? 0 : (away.contains(a.id) ? 2 : 1);
+        final int bRank = b.id == widget.speakerId ? 0 : (away.contains(b.id) ? 2 : 1);
         if (aRank != bRank) return aRank.compareTo(bRank);
         final int byImportance = b.importance.compareTo(a.importance);
         return byImportance != 0 ? byImportance : a.sortOrder.compareTo(b.sortOrder);
@@ -106,7 +174,7 @@ class StatusBarView extends ConsumerWidget {
           path: path,
           value: state.read(path),
           character: c,
-          isSpeaker: c.id == speakerId,
+          isSpeaker: c.id == widget.speakerId,
           isAway: away.contains(c.id),
         ));
       }
@@ -150,13 +218,32 @@ class StatusBarView extends ConsumerWidget {
                 separatorBuilder: (_, __) => const SizedBox(width: 6),
                 itemBuilder: (BuildContext context, int index) {
                   final _BarEntry entry = visible[index];
-                  return _StatusChip(
+                  final String value = StatusBarView._displayValue(entry.value, strings);
+                  final Widget chip = _StatusChip(
                     label: entry.item.label,
-                    value: _displayValue(entry.value, strings),
+                    value: value,
                     character: entry.character,
                     highlighted: entry.isSpeaker,
                     dimmed: entry.isAway,
+                    flash: 0,
                     onTap: () => _editValue(context, entry),
+                  );
+                  if (!_changed.contains(entry.path) || reduceMotion) return chip;
+                  // Committed state changed: a short one-shot highlight; no
+                  // timers and no prediction of unconfirmed pending patches.
+                  return TweenAnimationBuilder<double>(
+                    key: ValueKey<String>('${entry.path}=$value'),
+                    tween: Tween<double>(begin: 1, end: 0),
+                    duration: const Duration(milliseconds: 700),
+                    builder: (BuildContext context, double t, Widget? child) => _StatusChip(
+                      label: entry.item.label,
+                      value: value,
+                      character: entry.character,
+                      highlighted: entry.isSpeaker,
+                      dimmed: entry.isAway,
+                      flash: t,
+                      onTap: () => _editValue(context, entry),
+                    ),
                   );
                 },
               ),
@@ -168,14 +255,14 @@ class StatusBarView extends ConsumerWidget {
                 visualDensity: VisualDensity.compact,
                 minimumSize: const Size(44, 44),
               ),
-              onPressed: onManage,
+              onPressed: widget.onManage,
               child: Text('+$hiddenCount'),
             ),
           IconButton(
             tooltip: strings['statusBar.manage'],
             icon: const Icon(Icons.tune, size: 18),
             constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-            onPressed: onManage,
+            onPressed: widget.onManage,
           ),
         ],
       ),
@@ -190,13 +277,13 @@ class StatusBarView extends ConsumerWidget {
         item: entry.item,
         path: entry.path,
         existing: existing,
-        strings: strings,
+        strings: widget.strings,
         characterName: entry.character?.name,
       ),
     );
     if (outcome == null || outcome.cancelled || !context.mounted) return;
     try {
-      onEditValue(entry.path, outcome.value);
+      widget.onEditValue(entry.path, outcome.value);
     } on AppException catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -205,29 +292,6 @@ class StatusBarView extends ConsumerWidget {
     }
   }
 
-  static String _displayValue(Object? value, AppStrings strings) {
-    if (value == null) return '—';
-    if (value is String) return value.trim().isEmpty ? '—' : value.trim();
-    if (value is bool) return value ? strings['common.yes'] : strings['common.no'];
-    if (value is num) return formatStateValue(value);
-    if (value is List || value is Map) return formatStateValue(value);
-    return value.toString();
-  }
-
-  static String _editableText(Object? value) {
-    if (value == null) return '';
-    if (value is String) return value;
-    if (value is bool) return value ? 'true' : 'false';
-    if (value is num) return formatStateValue(value);
-    if (value is List || value is Map) {
-      try {
-        return const JsonEncoder.withIndent('  ').convert(value);
-      } on Object {
-        return formatStateValue(value);
-      }
-    }
-    return value.toString();
-  }
 }
 
 class _EditOutcome {
@@ -466,6 +530,7 @@ class _StatusChip extends StatelessWidget {
     this.character,
     this.highlighted = false,
     this.dimmed = false,
+    this.flash = 0,
   });
 
   final String label;
@@ -474,6 +539,9 @@ class _StatusChip extends StatelessWidget {
   final Character? character;
   final bool highlighted;
   final bool dimmed;
+
+  /// 0..1 one-shot highlight for a value that just changed in committed state.
+  final double flash;
 
   @override
   Widget build(BuildContext context) {
@@ -553,14 +621,22 @@ class _StatusChip extends StatelessWidget {
         ],
       ],
     );
+    final Color baseColor = highlighted ? scheme.primaryContainer : scheme.surface;
+    final Color chipColor = flash > 0
+        ? (Color.lerp(baseColor, scheme.tertiaryContainer, flash.clamp(0.0, 1.0)) ?? baseColor)
+        : baseColor;
     return Opacity(
       opacity: dimmed ? 0.55 : 1,
       child: Material(
-        color: highlighted ? scheme.primaryContainer : scheme.surface,
+        color: chipColor,
         shape: StadiumBorder(
           side: BorderSide(
-            color: highlighted ? accent : (c == null ? scheme.outlineVariant : accent.withValues(alpha: 0.45)),
-            width: highlighted ? 1.4 : 1,
+            color: flash > 0.05
+                ? Color.lerp(accent, scheme.tertiary, flash) ?? accent
+                : (highlighted
+                    ? accent
+                    : (c == null ? scheme.outlineVariant : accent.withValues(alpha: 0.45))),
+            width: highlighted || flash > 0.05 ? 1.4 : 1,
           ),
         ),
         child: InkWell(

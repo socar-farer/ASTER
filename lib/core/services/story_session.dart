@@ -35,6 +35,7 @@ import 'app_runtime.dart';
 import 'authorization.dart' show sanitizeDestination;
 import 'outline_service.dart';
 import 'memory_service.dart';
+import 'model_router.dart';
 import 'plugin_manager.dart';
 import 'scene_manager.dart';
 
@@ -553,7 +554,7 @@ class StorySession {
     yield const TurnStageEvent(TurnStage.generating);
 
     final ProviderProfile provider = prepped.provider;
-    final TextAdapter adapter = runtime.textAdapter(provider);
+    TextAdapter adapter = runtime.textAdapter(provider);
     _activeAdapter = adapter;
     final StringBuffer prose = StringBuffer();
     final StringBuffer reasoning = StringBuffer();
@@ -564,55 +565,149 @@ class StorySession {
     TokenUsage? usage;
     String finish = '';
     DateTime? firstVisibleAt;
+    // Optional explicit fallback route: only when configured AND authorized.
+    // It is tried only if the primary fails before producing any output, and
+    // the switch is recorded in the turn trace and audit (never silent).
+    final List<ModelRoute> routeCandidates =
+        runtime.modelRouter.candidates(_story.settings, ModelTask.prose);
+    final ModelRoute? fallbackRoute = routeCandidates.length > 1 &&
+            routeCandidates.last.provider.id != provider.id &&
+            runtime.auth.isAllowed(_story.id, routeCandidates.last.provider.id, DataCategory.chat)
+        ? routeCandidates.last
+        : null;
+    Map<String, Object?>? traceExtra;
+    AppException? lastStreamError;
+    final int maxAttempts = fallbackRoute == null ? 1 : 2;
     // True once the model stream was fully consumed (or errored). If the
     // listener cancels before that — the stop button — the finally block aborts
     // the HTTP call so a stopped turn stops billing tokens, and records the
     // turn as cancelled instead of leaving it stuck in `drafting`.
     bool streamSettled = false;
 
-    try {
-      await for (final GenerationChunk chunk in adapter.stream(prepped.generation)) {
-        if (chunk.delta.isNotEmpty) {
-          prose.write(chunk.delta);
-          final String visible = display.push(chunk.delta);
-          if (visible.isNotEmpty) {
-            firstVisibleAt ??= runtime.clock.nowUtc();
-            yield TurnDelta(visible);
+    for (int attempt = 0; attempt < maxAttempts; attempt += 1) {
+      final bool isFallback = attempt > 0;
+      GenerationRequest attemptRequest = prepped.generation;
+      if (isFallback) {
+        final ModelRoute route = fallbackRoute!;
+        final ProviderProfile fb = route.provider;
+        try {
+          runtime.auth.assertAllowed(
+            storyId: _story.id,
+            providerId: fb.id,
+            category: DataCategory.chat,
+          );
+        } on Object catch (e) {
+          log.warn('session', 'fallback provider not allowed: $e');
+          break;
+        }
+        runtime.auth.record(
+          id: runtime.newId(),
+          storyId: _story.id,
+          providerId: fb.id,
+          category: DataCategory.chat,
+          destination: sanitizeDestination(fb.baseUrl),
+          model: route.model,
+          estimatedTokens: prepped.prompt.trace.totalInputTokens,
+          at: runtime.clock.nowUtc(),
+        );
+        attemptRequest = runtime.modelRouter.buildRequest(
+          route: route,
+          messages: prepped.generation.messages,
+          maxTokens: prepped.generation.maxTokens,
+          stream: _story.settings.streamingEnabled && fb.capabilities.streaming,
+          temperature: prepped.generation.temperature,
+          topP: prepped.generation.topP,
+          stop: prepped.generation.stop,
+          frequencyPenalty: prepped.generation.frequencyPenalty ?? 0,
+          presencePenalty: prepped.generation.presencePenalty ?? 0,
+          minP: prepped.generation.minP ?? 0,
+        );
+        adapter = runtime.textAdapter(fb);
+        _activeAdapter = adapter;
+        usage = null;
+        finish = '';
+        firstVisibleAt = null;
+        traceExtra = <String, Object?>{
+          'fallback': <String, Object?>{
+            'providerId': fb.id,
+            'providerName': fb.name,
+            'model': route.model,
+            'reason': lastStreamError?.kind.name ?? 'primary_failed',
+          },
+        };
+        log.info('session', 'fallback to ${fb.name}/${route.model} after ${lastStreamError?.kind.name}');
+        yield const TurnStageEvent(TurnStage.generating);
+      }
+      streamSettled = false;
+      try {
+        await for (final GenerationChunk chunk in adapter.stream(attemptRequest)) {
+          if (chunk.delta.isNotEmpty) {
+            prose.write(chunk.delta);
+            final String visible = display.push(chunk.delta);
+            if (visible.isNotEmpty) {
+              firstVisibleAt ??= runtime.clock.nowUtc();
+              yield TurnDelta(visible);
+            }
           }
+          if (chunk.reasoningDelta.isNotEmpty) {
+            reasoning.write(chunk.reasoningDelta);
+            yield TurnReasoningDelta(chunk.reasoningDelta);
+          }
+          if (chunk.usage != null) usage = chunk.usage;
+          if (chunk.finishReason != null) finish = chunk.finishReason!;
         }
-        if (chunk.reasoningDelta.isNotEmpty) {
-          reasoning.write(chunk.reasoningDelta);
-          yield TurnReasoningDelta(chunk.reasoningDelta);
+        streamSettled = true;
+        break;
+      } on AppException catch (e) {
+        streamSettled = true;
+        final bool canRetry = !isFallback &&
+            e.kind != FailureKind.cancelled &&
+            prose.isEmpty &&
+            reasoning.isEmpty &&
+            attempt + 1 < maxAttempts;
+        if (canRetry) {
+          lastStreamError = e;
+          continue;
         }
-        if (chunk.usage != null) usage = chunk.usage;
-        if (chunk.finishReason != null) finish = chunk.finishReason!;
+        _fail(turn, e);
+        yield TurnFailed(e, turn: turn);
+        return;
+      } on Object catch (e, st) {
+        streamSettled = true;
+        // Anything that is not an AppException would otherwise escape as a raw
+        // stream error and leave the turn stuck in `drafting` forever.
+        final AppException wrapped = AppException(
+          FailureKind.server,
+          '生成失败：$e',
+          cause: st,
+        );
+        final bool canRetry = !isFallback &&
+            prose.isEmpty &&
+            reasoning.isEmpty &&
+            attempt + 1 < maxAttempts;
+        if (canRetry) {
+          lastStreamError = wrapped;
+          continue;
+        }
+        _fail(turn, wrapped);
+        yield TurnFailed(wrapped, turn: turn);
+        return;
+      } finally {
+        if (!streamSettled) {
+          adapter.cancelCurrent();
+          runtime.turns.upsert(turn.copyWith(
+            status: TurnStatus.cancelled,
+            updatedAt: runtime.clock.nowUtc(),
+          ));
+        }
       }
-      streamSettled = true;
-    } on AppException catch (e) {
-      streamSettled = true;
-      _fail(turn, e);
-      yield TurnFailed(e, turn: turn);
+    }
+    if (lastStreamError != null && prose.isEmpty && reasoning.isEmpty) {
+      // Fallback was configured but refused/never attempted; fail with the
+      // original primary error rather than hanging.
+      _fail(turn, lastStreamError);
+      yield TurnFailed(lastStreamError, turn: turn);
       return;
-    } on Object catch (e, st) {
-      streamSettled = true;
-      // Anything that is not an AppException would otherwise escape as a raw
-      // stream error and leave the turn stuck in `drafting` forever.
-      final AppException wrapped = AppException(
-        FailureKind.server,
-        '生成失败：$e',
-        cause: st,
-      );
-      _fail(turn, wrapped);
-      yield TurnFailed(wrapped, turn: turn);
-      return;
-    } finally {
-      if (!streamSettled) {
-        adapter.cancelCurrent();
-        runtime.turns.upsert(turn.copyWith(
-          status: TurnStatus.cancelled,
-          updatedAt: runtime.clock.nowUtc(),
-        ));
-      }
     }
 
     final String raw = prose.toString();
@@ -673,6 +768,7 @@ class StorySession {
         castDrafts: castDrafts,
         ttftMs: ttftMs,
         totalMs: totalMs,
+        traceExtra: traceExtra,
       );
       _applyOutlineReport(outlineBlock, result.reply.seq);
       yield TurnCommitted(
@@ -681,6 +777,7 @@ class StorySession {
           appliedPatch: result.outcome.appliedPatch,
           ttftMs: ttftMs,
           totalMs: totalMs,
+          traceJson: _mergeTraceJson(turn.traceJson, traceExtra),
         ),
         outcome: result.outcome,
         reply: result.reply,
@@ -972,6 +1069,7 @@ class StorySession {
     List<CastProposalDraft> castDrafts = const <CastProposalDraft>[],
     int ttftMs = 0,
     int totalMs = 0,
+    Map<String, Object?>? traceExtra,
   }) {
     final DateTime now = runtime.clock.nowUtc();
     // tidyProse normalises model whitespace (stray blank lines, trailing
@@ -1074,6 +1172,7 @@ class StorySession {
             castDrafts: castDrafts,
             ttftMs: ttftMs,
             totalMs: totalMs,
+            traceExtra: traceExtra,
           );
           final Turn waiting = turn.copyWith(
             status: TurnStatus.awaitingConfirmation,
@@ -1081,6 +1180,7 @@ class StorySession {
             patch: patch,
             ttftMs: ttftMs,
             totalMs: totalMs,
+            traceJson: _mergeTraceJson(turn.traceJson, traceExtra),
             updatedAt: runtime.clock.nowUtc(),
           );
           runtime.turns.upsert(waiting);
@@ -1127,6 +1227,7 @@ class StorySession {
           ttftMs: ttftMs,
           totalMs: totalMs,
           estimated: estimated,
+          traceJson: _mergeTraceJson(turn.traceJson, traceExtra),
           patch: effective,
           appliedPatch: pass.applyPatch,
           updatedAt: now,
@@ -2269,6 +2370,22 @@ class StorySession {
 
   static String _hash(List<Object?> parts) =>
       sha256.convert(utf8.encode(jsonEncode(parts))).toString();
+
+  /// Adds routing/degradation metadata (e.g. fallback provider) to the stored
+  /// generation trace without touching its existing entries.
+  static String _mergeTraceJson(String raw, Map<String, Object?>? extra) {
+    if (extra == null || extra.isEmpty || raw.trim().isEmpty) return raw;
+    try {
+      final Object? decoded = jsonDecode(raw);
+      if (decoded is! Map) return raw;
+      final Map<String, Object?> merged =
+          decoded.map((Object? k, Object? v) => MapEntry(k.toString(), v));
+      merged.addAll(extra);
+      return jsonEncode(merged);
+    } on FormatException {
+      return raw;
+    }
+  }
 
   /// Tavern `post_history_instructions` and `depth_prompt` for the active
   /// speaker/narrator, injected as author-note blocks near the tail of the
