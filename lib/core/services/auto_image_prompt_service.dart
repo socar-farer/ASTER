@@ -8,11 +8,9 @@ import '../domain/story.dart';
 import '../domain/world.dart';
 import '../failures.dart';
 import '../json_x.dart';
-import '../text/token_estimator.dart';
 import '../../data/adapters/text_generation.dart';
 import 'app_runtime.dart';
 import 'art_direction.dart';
-import 'authorization.dart' show sanitizeDestination;
 import 'model_router.dart';
 import 'story_session.dart';
 
@@ -56,11 +54,6 @@ class AutoImagePromptService {
       temperature: 0.6,
     );
     final ProviderProfile provider = route?.provider ?? runtime.requireTextProvider(story.settings);
-    runtime.auth.assertAllowed(
-      storyId: story.id,
-      providerId: provider.id,
-      category: DataCategory.chat,
-    );
 
     final List<Message> recent = session.recent(limit: 6);
     final String transcript = _clip(
@@ -94,34 +87,19 @@ class AutoImagePromptService {
     final AutoImageDraft? cached = _readCachedDraft(cacheKey);
     if (cached != null) return cached;
 
-    // The transcript is about to leave the device, so it is audited before the
-    // call — a failed request must still leave a trace of what was shared.
-    const TokenEstimator estimator = TokenEstimator();
-    runtime.auth.record(
-      id: runtime.newId(),
+    final outcome = await runtime.modelRouter.completeWithFallback(
+      settings: story.settings,
+      task: ModelTask.imagePrompt,
       storyId: story.id,
-      providerId: provider.id,
       category: DataCategory.chat,
-      destination: sanitizeDestination(provider.baseUrl),
-      model: model,
-      estimatedTokens: estimator.estimate(_instruction) + estimator.estimate(userContent),
-      at: runtime.clock.nowUtc(),
+      messages: <ChatMessage>[
+        const ChatMessage('system', _instruction),
+        ChatMessage('user', userContent),
+      ],
+      maxTokens: 500,
+      temperature: 0.6,
     );
-
-    final GenerationResult result = await runtime.textAdapter(provider).complete(
-      runtime.modelRouter.buildRequest(
-        route: route ?? ModelRoute(task: ModelTask.imagePrompt, provider: provider, model: model),
-        messages: <ChatMessage>[
-          const ChatMessage('system', _instruction),
-          ChatMessage('user', userContent),
-        ],
-        temperature: 0.6,
-        maxTokens: 500,
-        stream: false,
-      ),
-    );
-
-    final Map<String, dynamic> json = _decodeObject(result.text.trim());
+    final Map<String, dynamic> json = _decodeObject(outcome.result.text.trim());
     final String scene = _field(json['scene']);
     if (scene.isEmpty) {
       throw AppException(FailureKind.invalidOutput, '模型没有给出可画的画面描述');

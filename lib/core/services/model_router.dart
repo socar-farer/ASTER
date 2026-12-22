@@ -1,7 +1,10 @@
 import '../domain/provider.dart';
 import '../domain/story.dart';
+import '../failures.dart';
+import '../text/token_estimator.dart';
 import '../../data/adapters/text_generation.dart';
 import 'app_runtime.dart';
+import 'authorization.dart' show sanitizeDestination;
 
 /// Logical task a model call serves. Routing is deterministic and never adds
 /// an extra call: a task maps to exactly one primary route (plus an optional
@@ -153,6 +156,98 @@ class ModelRouter {
       presencePenalty: caps.presencePenalty ? presencePenalty : null,
       minP: caps.minP ? minP : null,
     );
+  }
+
+  /// Runs a non-streaming completion with authorization, audit and optional
+  /// explicit fallback. Each attempted provider is audited with its real model
+  /// and destination; a fallback is only tried when configured, allowed and
+  /// after the primary failed (never silent — it is logged).
+  Future<({GenerationResult result, ModelRoute route, bool usedFallback})> completeWithFallback({
+    required StorySettings settings,
+    required ModelTask task,
+    required String storyId,
+    required DataCategory category,
+    required List<ChatMessage> messages,
+    required int maxTokens,
+    double temperature = 0.7,
+    double topP = 0.95,
+    List<String> stop = const <String>[],
+    double frequencyPenalty = 0,
+    double presencePenalty = 0,
+    double minP = 0,
+    Duration? timeout,
+  }) async {
+    final List<ModelRoute> routes = candidates(
+      settings,
+      task,
+      maxTokens: maxTokens,
+      temperature: temperature,
+    );
+    if (routes.isEmpty) {
+      throw AppException(FailureKind.notConfigured, 'no model route available for ${task.name}');
+    }
+    Object? lastError;
+    for (int i = 0; i < routes.length; i += 1) {
+      final ModelRoute route = routes[i];
+      final ProviderProfile provider = route.provider;
+      try {
+        runtime.auth.assertAllowed(
+          storyId: storyId,
+          providerId: provider.id,
+          category: category,
+        );
+      } on Object catch (e) {
+        lastError = e;
+        if (i + 1 < routes.length) {
+          runtime.log.warn('router', '${task.name} route ${provider.name} not allowed; trying fallback');
+          continue;
+        }
+        rethrow;
+      }
+      final GenerationRequest request = buildRequest(
+        route: route,
+        messages: messages,
+        maxTokens: maxTokens,
+        stream: false,
+        temperature: temperature,
+        topP: topP,
+        stop: stop,
+        frequencyPenalty: frequencyPenalty,
+        presencePenalty: presencePenalty,
+        minP: minP,
+      );
+      runtime.auth.record(
+        id: runtime.newId(),
+        storyId: storyId,
+        providerId: provider.id,
+        category: category,
+        destination: sanitizeDestination(provider.baseUrl),
+        model: route.model,
+        estimatedTokens: const TokenEstimator()
+                .estimate(messages.map((ChatMessage m) => m.content).join('\n')) +
+            maxTokens,
+        at: runtime.clock.nowUtc(),
+      );
+      try {
+        Future<GenerationResult> pending = runtime.textAdapter(provider).complete(request);
+        if (timeout != null) pending = pending.timeout(timeout);
+        final GenerationResult result = await pending;
+        if (i > 0) {
+          runtime.log.warn('router', 'fallback ${provider.name}/${route.model} used for ${task.name}');
+        }
+        return (result: result, route: route, usedFallback: i > 0);
+      } on Object catch (e) {
+        lastError = e;
+        if (i + 1 < routes.length) {
+          runtime.log.warn('router', 'primary ${task.name} route failed; trying fallback');
+          continue;
+        }
+        rethrow;
+      }
+    }
+    throw lastError is AppException
+        ? lastError
+        : AppException(FailureKind.server, '$lastError');
   }
 
   /// All routes to try for a task: primary first, then the explicit fallback.

@@ -237,7 +237,7 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
                 controller: worldRef,
                 decoration: InputDecoration(
                   labelText: s['play.outlineWorldCard'],
-                  helperText: s['play.outlineWorldHint'],
+                  helperText: s['play.outlineWorldRefHint'],
                 ),
               ),
             ],

@@ -12,10 +12,8 @@ import '../domain/world.dart';
 import '../failures.dart';
 import '../json_x.dart';
 import '../persistence/outline_dao.dart';
-import '../text/token_estimator.dart';
 import '../../data/adapters/text_generation.dart';
 import 'app_runtime.dart';
-import 'authorization.dart' show sanitizeDestination;
 import 'model_router.dart';
 
 /// A node as produced by splitting, before it gets an id and a position.
@@ -855,40 +853,16 @@ class OutlineService {
     required int maxTokens,
     double temperature = 0.7,
   }) async {
-    final ({ProviderProfile provider, String model}) route =
-        _resolveRoute(story, maxTokens: maxTokens, temperature: temperature);
-    final ProviderProfile provider = route.provider;
-    runtime.auth.assertAllowed(
+    final outcome = await runtime.modelRouter.completeWithFallback(
+      settings: story.settings,
+      task: ModelTask.outline,
       storyId: story.id,
-      providerId: provider.id,
       category: DataCategory.chat,
-    );
-    final String model = route.model;
-    final GenerationRequest request = runtime.modelRouter.buildRequest(
-      route: ModelRoute(
-        task: ModelTask.outline,
-        provider: provider,
-        model: model,
-        maxTokens: maxTokens,
-        temperature: temperature,
-      ),
       messages: <ChatMessage>[ChatMessage('user', prompt)],
-      temperature: temperature,
       maxTokens: maxTokens,
-      stream: false,
+      temperature: temperature,
     );
-    runtime.auth.record(
-      id: runtime.newId(),
-      storyId: story.id,
-      providerId: provider.id,
-      category: DataCategory.chat,
-      destination: sanitizeDestination(provider.baseUrl),
-      model: model,
-      estimatedTokens: const TokenEstimator().estimate(prompt) + maxTokens,
-      at: runtime.clock.nowUtc(),
-    );
-    final GenerationResult result = await runtime.textAdapter(provider).complete(request);
-    final String text = result.text.trim();
+    final String text = outcome.result.text.trim();
     if (text.isEmpty) {
       throw AppException(FailureKind.invalidOutput, '模型没有返回内容，请重试');
     }

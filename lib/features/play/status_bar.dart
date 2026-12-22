@@ -19,6 +19,7 @@ import '../../core/failures.dart';
 import '../../core/services/app_runtime.dart';
 import '../../core/services/story_session.dart';
 import '../../l10n/strings.dart';
+import '../art/art.dart';
 
 /// One rendered bar chip with its resolved path/value and optional character.
 class _BarEntry {
@@ -670,12 +671,20 @@ class _StatusChip extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         if (c != null) ...<Widget>[
-          CircleAvatar(
-            radius: 10,
-            backgroundColor: accent.withValues(alpha: 0.22),
-            child: Text(
-              c.name.isEmpty ? '?' : c.name.characters.first,
-              style: TextStyle(fontSize: 10, color: accent, fontWeight: FontWeight.w700),
+          ClipOval(
+            child: SizedBox(
+              width: 20,
+              height: 20,
+              child: (c.avatarPath ?? '').trim().isNotEmpty
+                  ? ArtBox(path: c.avatarPath, seed: c.id, label: c.name)
+                  : CircleAvatar(
+                      radius: 10,
+                      backgroundColor: accent.withValues(alpha: 0.22),
+                      child: Text(
+                        c.name.isEmpty ? '?' : c.name.characters.first,
+                        style: TextStyle(fontSize: 10, color: accent, fontWeight: FontWeight.w700),
+                      ),
+                    ),
             ),
           ),
           const SizedBox(width: 5),
@@ -759,7 +768,7 @@ class _StatusChip extends StatelessWidget {
           onTap: onTap,
           onLongPress: onLongPress,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
+            constraints: BoxConstraints(minHeight: c == null ? 44 : 48, minWidth: 44),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
               child: Center(child: content),

@@ -8,10 +8,8 @@ import '../domain/story.dart';
 import '../domain/world.dart';
 import '../failures.dart';
 import '../logger.dart';
-import '../text/token_estimator.dart';
 import '../../data/adapters/text_generation.dart';
 import 'app_runtime.dart';
-import 'authorization.dart' show sanitizeDestination;
 import 'model_router.dart';
 import 'story_session.dart';
 
@@ -954,34 +952,7 @@ ${arc ? '6. arc 层更侧重主线进展、人物关系变化、承诺与伏笔�
     String previous = '',
   }) async {
     final int maxTokens = layer == MemoryLayer.arc ? 1000 : 900;
-    final ModelRoute? route = runtime.modelRouter.route(
-      session.story.settings,
-      ModelTask.summary,
-      maxTokens: maxTokens,
-      temperature: 0.2,
-    );
-    final ProviderProfile provider = route?.provider ?? _summaryProvider(session);
-    runtime.auth.assertAllowed(
-      storyId: session.story.id,
-      providerId: provider.id,
-      category: DataCategory.memory,
-    );
-    final TextAdapter adapter = runtime.textAdapter(provider);
     final String instruction = _instructionFor(layer);
-    GenerationRequest summaryRequest({
-      required List<ChatMessage> messages,
-      required double temperature,
-    }) {
-      final ModelRoute effective =
-          route ?? ModelRoute(task: ModelTask.summary, provider: provider, model: _summaryModel(session, provider));
-      return runtime.modelRouter.buildRequest(
-        route: effective,
-        messages: messages,
-        maxTokens: maxTokens,
-        stream: false,
-        temperature: temperature,
-      );
-    }
     final String payload = _truncateForBudget(
       <String>[
         '片段范围：seq $fromSeq-$toSeq',
@@ -991,34 +962,31 @@ ${arc ? '6. arc 层更侧重主线进展、人物关系变化、承诺与伏笔�
       9000,
     );
 
-    void audit(int estimated, String model) {
-      runtime.auth.record(
-        id: runtime.newId(),
+    Future<GenerationResult> completeSummary(
+      List<ChatMessage> messages,
+      double temperature,
+    ) async {
+      final outcome = await runtime.modelRouter.completeWithFallback(
+        settings: session.story.settings,
+        task: ModelTask.summary,
         storyId: session.story.id,
-        providerId: provider.id,
         category: DataCategory.memory,
-        destination: sanitizeDestination(provider.baseUrl),
-        model: model,
-        estimatedTokens: estimated,
-        at: runtime.clock.nowUtc(),
+        messages: messages,
+        maxTokens: maxTokens,
+        temperature: temperature,
       );
+      return outcome.result;
     }
-
-    final String model = route?.model ?? _summaryModel(session, provider);
-    audit(
-      const TokenEstimator().estimate(instruction) + const TokenEstimator().estimate(payload),
-      model,
-    );
 
     String raw = '';
     try {
-      final GenerationResult result = await adapter.complete(summaryRequest(
-        messages: <ChatMessage>[
+      final GenerationResult result = await completeSummary(
+        <ChatMessage>[
           ChatMessage('system', instruction),
           ChatMessage('user', payload),
         ],
-        temperature: 0.2,
-      ));
+        0.2,
+      );
       raw = result.text.trim();
     } on Object catch (e) {
       throw AppException(FailureKind.invalidOutput, '摘要请求失败：$e', cause: e);
@@ -1032,20 +1000,16 @@ ${arc ? '6. arc 层更侧重主线进展、人物关系变化、承诺与伏笔�
       // One repair/retry attempt, then fall back to plain text. A bad JSON
       // shape must never lose the summary or fail the turn.
       try {
-        audit(
-          const TokenEstimator().estimate(instruction) + const TokenEstimator().estimate(raw),
-          model,
-        );
-        final GenerationResult retry = await adapter.complete(summaryRequest(
-          messages: <ChatMessage>[
+        final GenerationResult retry = await completeSummary(
+          <ChatMessage>[
             ChatMessage('system', instruction),
             ChatMessage(
               'user',
               '上一次输出不是合法 JSON。请只输出符合格式的 JSON，不要解释。\n原始材料：\n${_truncate(payload, 4000)}\n上一次输出：\n${_truncate(raw, 800)}',
             ),
           ],
-          temperature: 0,
-        ));
+          0,
+        );
         parsed = _parseStructured(retry.text.trim());
       } on Object {
         parsed = null;
@@ -1080,20 +1044,6 @@ ${arc ? '6. arc 层更侧重主线进展、人物关系变化、承诺与伏笔�
         'generatedAt': runtime.clock.nowUtc().toIso8601String(),
       },
     );
-  }
-
-  ProviderProfile _summaryProvider(StorySession session) {
-    final ModelRoute? route =
-        runtime.modelRouter.route(session.story.settings, ModelTask.summary);
-    return route?.provider ?? runtime.requireTextProvider(session.story.settings);
-  }
-
-  String _summaryModel(StorySession session, ProviderProfile provider) {
-    final ModelRoute? route =
-        runtime.modelRouter.route(session.story.settings, ModelTask.summary);
-    if (route != null && route.provider.id == provider.id) return route.model;
-    final StorySettings s = session.story.settings;
-    return s.modelId ?? provider.defaultModel;
   }
 
   _ParsedSummary? _parseStructured(String raw) {

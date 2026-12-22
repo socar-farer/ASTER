@@ -261,10 +261,31 @@ class GroupChatRunner {
       return;
     }
 
-    yield GroupPlanEvent(plan, scenePlan: scenePlan);
+    // Optional Director/ScenePlan may narrow or reorder the speakers. Respect
+    // its allowed list/order and maxSpeakers cap; fall back to the scheduler
+    // plan when it yields nothing usable.
+    final List<Character> directed = <Character>[];
+    for (final String id in scenePlan.allowedSpeakerIds) {
+      final Character? match =
+          session.cast.where((Character c) => c.id == id).firstOrNull;
+      if (match != null && !directed.any((Character c) => c.id == match.id)) {
+        directed.add(match);
+      }
+    }
+    List<Character> speakers = directed.isNotEmpty ? directed : plan.speakers;
+    final int cap = scenePlan.maxSpeakers.clamp(1, 4);
+    if (speakers.length > cap) {
+      speakers = speakers.take(cap).toList(growable: false);
+    }
+    final SpeakerPlan effectivePlan = SpeakerPlan(
+      speakers: speakers,
+      scores: plan.scores,
+      notes: plan.notes,
+    );
+    yield GroupPlanEvent(effectivePlan, scenePlan: scenePlan);
 
     int spoken = 0;
-    for (final Character speaker in plan.speakers) {
+    for (final Character speaker in effectivePlan.speakers) {
       final bool first = spoken == 0;
       await for (final TurnEvent e in orchestrator.send(
         first ? input : '',

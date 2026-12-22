@@ -7,10 +7,8 @@ import '../domain/state_patch.dart';
 import '../domain/story.dart';
 import '../domain/world.dart';
 import '../json_x.dart';
-import '../text/token_estimator.dart';
 import '../../data/adapters/text_generation.dart';
 import 'app_runtime.dart';
-import 'authorization.dart' show sanitizeDestination;
 import 'model_router.dart';
 import 'story_session.dart';
 
@@ -246,29 +244,20 @@ class NarrativeCritic {
       '本回合发言者：${speaker?.name ?? '旁白'}',
       '正文：\n${prose.length > 6000 ? prose.substring(0, 6000) : prose}',
     ].join('\n\n');
-    final GenerationRequest request = runtime.modelRouter.buildRequest(
-      route: route,
-      messages: <ChatMessage>[
-        const ChatMessage('system', instruction),
-        ChatMessage('user', payload),
-      ],
-      maxTokens: 700,
-      stream: false,
-      temperature: 0.1,
-    );
     try {
-      runtime.auth.record(
-        id: runtime.newId(),
+      final outcome = await runtime.modelRouter.completeWithFallback(
+        settings: settings,
+        task: ModelTask.critic,
         storyId: session.story.id,
-        providerId: provider.id,
         category: DataCategory.chat,
-        destination: sanitizeDestination(provider.baseUrl),
-        model: route.model,
-        estimatedTokens: const TokenEstimator().estimate(instruction + payload) + 700,
-        at: runtime.clock.nowUtc(),
+        messages: <ChatMessage>[
+          const ChatMessage('system', instruction),
+          ChatMessage('user', payload),
+        ],
+        maxTokens: 700,
+        temperature: 0.1,
       );
-      final GenerationResult result = await runtime.textAdapter(provider).complete(request);
-      final String body = extractFencedBlock(result.text, tag: 'json') ?? result.text;
+      final String body = extractFencedBlock(outcome.result.text, tag: 'json') ?? outcome.result.text;
       final Object? decoded;
       try {
         decoded = jsonDecode(body.trim());

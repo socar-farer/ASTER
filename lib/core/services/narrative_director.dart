@@ -5,10 +5,8 @@ import '../domain/story.dart';
 import '../domain/provider.dart';
 import '../domain/world.dart';
 import '../json_x.dart';
-import '../text/token_estimator.dart';
 import '../../data/adapters/text_generation.dart';
 import 'app_runtime.dart';
-import 'authorization.dart' show sanitizeDestination;
 import 'model_router.dart';
 import 'scene_manager.dart';
 
@@ -63,35 +61,24 @@ class NarrativeDirector {
       '确定性建议：${deterministic.goal} / ${deterministic.beat}',
       '玩家输入：$playerInput',
     ].join('\n');
-    final GenerationRequest request = runtime.modelRouter.buildRequest(
-      route: route,
-      messages: <ChatMessage>[
-        const ChatMessage('system', instruction),
-        ChatMessage('user', payload),
-      ],
-      maxTokens: 500,
-      stream: false,
-      temperature: 0.2,
-    );
     try {
-      runtime.auth.record(
-        id: runtime.newId(),
-        storyId: story.id,
-        providerId: provider.id,
-        category: DataCategory.chat,
-        destination: sanitizeDestination(provider.baseUrl),
-        model: route.model,
-        estimatedTokens: const TokenEstimator().estimate(instruction + payload) + 500,
-        at: runtime.clock.nowUtc(),
-      );
       // Bound the optional director so a slow utility model can never stall the
       // group beat; a timeout falls back to the deterministic plan.
-      final GenerationResult result = await runtime
-          .textAdapter(provider)
-          .complete(request)
-          .timeout(const Duration(seconds: 8));
+      final outcome = await runtime.modelRouter.completeWithFallback(
+        settings: settings,
+        task: ModelTask.director,
+        storyId: story.id,
+        category: DataCategory.chat,
+        messages: <ChatMessage>[
+          const ChatMessage('system', instruction),
+          ChatMessage('user', payload),
+        ],
+        maxTokens: 500,
+        temperature: 0.2,
+        timeout: const Duration(seconds: 8),
+      );
       final ScenePlan? parsed = parsePlan(
-        result.text,
+        outcome.result.text,
         snapshot: snapshot,
         deterministic: deterministic,
         maxSpeakersCap: settings.groupMaxSpeakers.clamp(1, StorySettings.maxGroupSpeakersCap),
