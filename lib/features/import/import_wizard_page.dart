@@ -360,25 +360,59 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
 
     final List<Character> cast = runtime.worlds.characters(worldId, includeArchived: true);
     final String characterId = runtime.newId();
+    final Map<Object?, Object?> aster =
+        card.extra['aster'] is Map ? card.extra['aster']! as Map : const <Object?, Object?>{};
+    String asterString(String key) {
+      final Object? value = aster[key];
+      return value is String ? value.trim() : '';
+    }
+
+    List<String> asterList(String key) {
+      final Object? value = aster[key];
+      if (value is! List) return const <String>[];
+      return value
+          .map((Object? e) => e?.toString().trim() ?? '')
+          .where((String e) => e.isNotEmpty)
+          .toList(growable: false);
+    }
+
+    final String asterSpeech = asterString('speechStyle');
+    final String asterBackground = asterString('background');
+    final String asterRole = asterString('role');
+    final String asterAppearance = asterString('appearance');
+    final String asterIdentity = asterString('identityId');
+    final int? asterTheme = aster['themeColor'] is num ? (aster['themeColor']! as num).toInt() : null;
+    final int importance = aster['importance'] is num
+        ? (aster['importance']! as num).toInt().clamp(1, 5)
+        : cardImportance(card);
+    final List<String> asterExamples = asterList('speechExamples');
+    final List<String> aliases = <String>{
+      ...card.aliases.map((String e) => e.trim()),
+      ...asterList('aliases'),
+    }.where((String a) => a.isNotEmpty && a != name).toList(growable: false);
     runtime.worlds.upsertCharacter(
       Character(
         id: characterId,
         worldId: worldId,
         name: name,
+        role: asterRole,
         persona: card.description.trim(),
-        speechStyle: card.personality.trim().isEmpty
-            ? ''
-            : _excerpt(card.personality, 240),
-        background: _excerpt(card.creatorNotes, 400),
+        speechStyle: asterSpeech.isNotEmpty
+            ? asterSpeech
+            : (card.personality.trim().isEmpty ? '' : _excerpt(card.personality, 240)),
+        appearance: asterAppearance,
+        background: asterBackground.isNotEmpty ? asterBackground : _excerpt(card.creatorNotes, 400),
+        goals: asterList('goals'),
+        forbidden: asterList('forbidden'),
         avatarPath: avatarPath,
         sortOrder: cast.length + 1,
-        importance: cardImportance(card),
-        aliases: card.aliases
-            .where((String a) => a.trim().isNotEmpty && a.trim() != name)
-            .map((String a) => a.trim())
-            .toSet()
-            .toList(growable: false),
-        speechExamples: splitSpeechExamples(card.messageExample),
+        importance: importance,
+        aliases: aliases,
+        themeColor: asterTheme,
+        identityId: asterIdentity.isEmpty ? null : asterIdentity,
+        speechExamples: asterExamples.isNotEmpty
+            ? asterExamples
+            : splitSpeechExamples(card.messageExample),
         extra: <String, Object?>{
           if (card.nickname != null) 'nickname': card.nickname,
           if (card.talkativeness != null) 'talkativeness': card.talkativeness,
@@ -409,9 +443,7 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
           'specVersion': card.specVersion,
           'sourceFile': item.fileName,
           'importedAt': now.toIso8601String(),
-          if (card.extra['aster'] is Map &&
-              (card.extra['aster']! as Map)['aiIntake'] is Map)
-            'aiIntake': (card.extra['aster']! as Map)['aiIntake'],
+          if (aster['aiIntake'] is Map) 'aiIntake': aster['aiIntake'],
           if (card.extra.isNotEmpty) 'tavern': card.extra,
         },
       ),
@@ -522,7 +554,16 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
 
   Future<String?> _writeAvatar(AppRuntime runtime, ImportedCard item, DateTime now) async {
     final Uint8List? bytes = item.pngBytes;
-    if (bytes == null) return null;
+    if (bytes == null) {
+      // JSON cards exported by Aster carry the original avatar path; reuse it
+      // when the file still exists on this device instead of dropping it.
+      final Object? aster = item.card.extra['aster'];
+      final Object? path = aster is Map ? aster['avatarPath'] : null;
+      if (path is String && path.trim().isNotEmpty && File(path).existsSync()) {
+        return path;
+      }
+      return null;
+    }
     try {
       final Directory docs = await getApplicationDocumentsDirectory();
       final Directory dir = Directory(runtime.imageDir(docs.path));

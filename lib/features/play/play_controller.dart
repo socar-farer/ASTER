@@ -22,6 +22,7 @@ import '../../core/services/app_runtime.dart';
 import '../../core/services/auto_image_prompt_service.dart';
 import '../../core/services/group_chat.dart';
 import '../../core/services/story_session.dart';
+import '../../core/services/turn_orchestrator.dart';
 import '../../data/adapters/text_generation.dart';
 import '../../l10n/strings.dart';
 
@@ -342,6 +343,7 @@ class PlayController extends StateNotifier<PlayState> {
       suggestions: const <String>[],
       clearSpeaker: true,
       clearNextSpeaker: true,
+      stage: TurnStage.preparing,
     );
 
     if (state.groupMode) {
@@ -375,6 +377,7 @@ class PlayController extends StateNotifier<PlayState> {
       suggestions: const <String>[],
       clearSpeaker: true,
       clearNextSpeaker: true,
+      stage: TurnStage.preparing,
     );
     _sub = session.retryLastTurn().listen(
           _onEvent,
@@ -392,7 +395,7 @@ class PlayController extends StateNotifier<PlayState> {
     Character? speaker,
     String? directorNote,
   }) {
-    _sub = session
+    _sub = TurnOrchestrator(session)
         .send(
           text,
           imagePaths: imagePaths,

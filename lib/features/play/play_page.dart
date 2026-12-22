@@ -464,7 +464,11 @@ class _PlayPageState extends ConsumerState<PlayPage> {
               state: session.state,
               strings: s,
               onEditValue: controller.setUserStateValue,
-              onManage: () => unawaited(showStatusBarSheet(context, storyId: widget.storyId)),
+              onManage: () => unawaited(showStatusBarSheet(
+                context,
+                storyId: widget.storyId,
+                onEditValue: controller.setUserStateValue,
+              )),
               speakerId: state.streamingSpeaker?.id ??
                   state.messages.reversed
                       .where((Message m) =>
@@ -717,7 +721,11 @@ class _PlayPageState extends ConsumerState<PlayPage> {
       case 'state':
         await showStateBrowser(context, storyId: widget.storyId);
       case 'statusbar':
-        await showStatusBarSheet(context, storyId: widget.storyId);
+        await showStatusBarSheet(
+          context,
+          storyId: widget.storyId,
+          onEditValue: controller.setUserStateValue,
+        );
       case 'diagnostics':
         await showTurnDiagnosticsSheet(
           context,

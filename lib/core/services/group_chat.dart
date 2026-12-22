@@ -4,6 +4,7 @@ import '../domain/message.dart';
 import '../domain/world.dart';
 import 'scene_manager.dart';
 import 'story_session.dart';
+import 'turn_orchestrator.dart';
 
 /// Who speaks in the next beat, and why.
 ///
@@ -241,12 +242,14 @@ class GroupChatRunner {
       speakerCount: plan.speakers.length,
     );
 
+    final TurnOrchestrator orchestrator = TurnOrchestrator(session);
     if (plan.isEmpty) {
       // No speakable cast: fall back to a single narrator turn rather than fail.
-      await for (final TurnEvent e in session.send(
+      await for (final TurnEvent e in orchestrator.send(
         input,
         imagePaths: imagePaths,
         directorNote: directorNote,
+        scenePlan: scenePlan,
       )) {
         yield GroupTurnEvent(e, null);
         if (e is TurnFailed) {
@@ -263,7 +266,7 @@ class GroupChatRunner {
     int spoken = 0;
     for (final Character speaker in plan.speakers) {
       final bool first = spoken == 0;
-      await for (final TurnEvent e in session.send(
+      await for (final TurnEvent e in orchestrator.send(
         first ? input : '',
         speaker: speaker,
         persistInput: first,

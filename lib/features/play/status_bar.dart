@@ -17,6 +17,7 @@ import '../../core/domain/story_state.dart';
 import '../../core/domain/world.dart';
 import '../../core/failures.dart';
 import '../../core/services/app_runtime.dart';
+import '../../core/services/story_session.dart';
 import '../../l10n/strings.dart';
 
 /// One rendered bar chip with its resolved path/value and optional character.
@@ -230,6 +231,7 @@ class _StatusBarViewState extends ConsumerState<StatusBarView> {
                     dimmed: entry.isAway,
                     flash: 0,
                     onTap: () => _editValue(context, entry),
+                    onLongPress: widget.onManage,
                   );
                   if (!_changed.contains(entry.path) || reduceMotion) return chip;
                   // Committed state changed: a short one-shot highlight; no
@@ -246,6 +248,7 @@ class _StatusBarViewState extends ConsumerState<StatusBarView> {
                       dimmed: entry.isAway,
                       flash: t,
                       onTap: () => _editValue(context, entry),
+                      onLongPress: widget.onManage,
                     ),
                   );
                 },
@@ -332,6 +335,8 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
   late double _sliderValue;
   late List<String> _listItems;
   final TextEditingController _newItem = TextEditingController();
+  bool _showPath = false;
+  String? _error;
 
   StatusBarDisplay get _effective {
     final StatusBarDisplay declared = widget.item.display;
@@ -381,17 +386,27 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text(
-              <String>[
-                if (widget.characterName != null && widget.characterName!.trim().isNotEmpty)
-                  widget.characterName!,
-                widget.path,
-              ].join(' · '),
-              style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-            ),
-            const SizedBox(height: 10),
+            if (widget.characterName != null && widget.characterName!.trim().isNotEmpty) ...<Widget>[
+              Text(
+                widget.characterName!,
+                style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+              ),
+              const SizedBox(height: 6),
+            ],
+            if (widget.existing is Map &&
+                (mode == StatusBarDisplay.auto || mode == StatusBarDisplay.text))
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  formatStateValue(widget.existing),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                ),
+              ),
+            const SizedBox(height: 4),
             switch (mode) {
               StatusBarDisplay.boolean => SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -501,12 +516,43 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
                     ),
                   ],
                 ),
-              StatusBarDisplay.auto || StatusBarDisplay.text => TextField(
-                  controller: _controller,
-                  autofocus: true,
-                  decoration: InputDecoration(hintText: s['statusBar.valueHint']),
+              StatusBarDisplay.auto || StatusBarDisplay.text => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    TextField(
+                      controller: _controller,
+                      autofocus: true,
+                      minLines: widget.existing is Map ? 4 : 1,
+                      maxLines: widget.existing is Map ? 10 : 1,
+                      style: widget.existing is Map
+                          ? const TextStyle(fontFamily: 'monospace', fontSize: 12)
+                          : null,
+                      onChanged: (_) {
+                        if (_error != null) setState(() => _error = null);
+                      },
+                      decoration: InputDecoration(
+                        hintText: s['statusBar.valueHint'],
+                        errorText: _error,
+                      ),
+                    ),
+                  ],
                 ),
             },
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => setState(() => _showPath = !_showPath),
+                icon: Icon(_showPath ? Icons.expand_less : Icons.expand_more, size: 16),
+                label: Text(s['statusBar.advanced']),
+              ),
+            ),
+            if (_showPath)
+              SelectableText(
+                widget.path,
+                style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+              ),
           ],
         ),
       ),
@@ -516,7 +562,17 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
           child: Text(s['common.cancel']),
         ),
         FilledButton(
-          onPressed: () => Navigator.of(context).pop(_EditOutcome.value(_valueFor(mode))),
+          onPressed: () {
+            final Object? value = _valueFor(mode);
+            final String raw = _controller.text.trim();
+            if (widget.existing is Map &&
+                raw.isNotEmpty &&
+                value is! Map) {
+              setState(() => _error = s['statusBar.invalidJson']);
+              return;
+            }
+            Navigator.of(context).pop(_EditOutcome.value(value));
+          },
           child: Text(s['common.save']),
         ),
       ],
@@ -584,6 +640,7 @@ class _StatusChip extends StatelessWidget {
     required this.label,
     required this.value,
     required this.onTap,
+    this.onLongPress,
     this.character,
     this.highlighted = false,
     this.dimmed = false,
@@ -593,6 +650,7 @@ class _StatusChip extends StatelessWidget {
   final String label;
   final String value;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final Character? character;
   final bool highlighted;
   final bool dimmed;
@@ -699,6 +757,7 @@ class _StatusChip extends StatelessWidget {
         child: InkWell(
           customBorder: const StadiumBorder(),
           onTap: onTap,
+          onLongPress: onLongPress,
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
             child: Padding(
@@ -763,6 +822,7 @@ Future<void> showStatusBarSheet(
   required String storyId,
   String? initialCharacterId,
   bool openAdd = false,
+  void Function(String path, Object? value)? onEditValue,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -772,6 +832,7 @@ Future<void> showStatusBarSheet(
       storyId: storyId,
       initialCharacterId: initialCharacterId,
       openAdd: openAdd,
+      onEditValue: onEditValue,
     ),
   );
 }
@@ -808,6 +869,7 @@ class _StatusFieldDialog extends StatefulWidget {
     this.cast = const <Character>[],
     this.state,
     this.defaultCharacterId,
+    this.openAdvanced = false,
   });
 
   final StatusBarItem? existing;
@@ -816,12 +878,15 @@ class _StatusFieldDialog extends StatefulWidget {
   final List<Character> cast;
   final StoryState? state;
   final String? defaultCharacterId;
+  final bool openAdvanced;
 
   @override
   State<_StatusFieldDialog> createState() => _StatusFieldDialogState();
 }
 
 class _StatusFieldDialogState extends State<_StatusFieldDialog> {
+  final ExpansibleController _advancedController = ExpansibleController();
+  late bool _advancedOpen = widget.openAdvanced;
   late final TextEditingController _label =
       TextEditingController(text: widget.existing?.label ?? '');
   late final TextEditingController _path =
@@ -844,20 +909,20 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
   @override
   void initState() {
     super.initState();
-    final String? rawCharacter = widget.existing?.characterId ?? widget.defaultCharacterId;
-    String? normalized;
-    if (rawCharacter != null && rawCharacter.trim().isNotEmpty) {
-      final String needle = rawCharacter.trim();
-      for (final Character c in widget.cast) {
-        if (c.id == needle || c.name == needle || c.aliases.contains(needle)) {
-          normalized = c.id;
-          break;
-        }
-      }
-    }
-    _characterId = normalized;
+    _characterId = _resolveCharacterId(widget.existing?.characterId ?? widget.defaultCharacterId);
     _display = widget.existing?.display ?? StatusBarDisplay.auto;
     _pinned = widget.existing?.pinned ?? false;
+  }
+
+  String? _resolveCharacterId(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    final String needle = raw.trim();
+    for (final Character c in widget.cast) {
+      if (c.id == needle || c.name == needle || c.aliases.contains(needle)) {
+        return c.id;
+      }
+    }
+    return null;
   }
 
   @override
@@ -876,6 +941,46 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
       _path.text = path;
       if (_label.text.trim().isEmpty) _label.text = friendly;
     });
+  }
+
+  void _applyItem(StatusBarItem item) {
+    _label.text = item.label;
+    _path.text = item.path;
+    _characterId = _resolveCharacterId(item.characterId);
+    _display = item.display;
+    _min.text = item.min == null ? '' : formatStateValue(item.min);
+    _max.text = item.max == null ? '' : formatStateValue(item.max);
+    _step.text = item.step == null ? '' : formatStateValue(item.step);
+    _options.text = item.options.join(', ');
+    _pinned = item.pinned;
+  }
+
+  StatusBarItem _currentItem() => StatusBarItem(
+        label: _label.text.trim(),
+        path: normalizePath(_path.text),
+        characterId: _characterId,
+        display: _display,
+        min: _numOrNull(_min),
+        max: _numOrNull(_max),
+        step: _numOrNull(_step),
+        options: _options.text
+            .split(RegExp(r'[,，]'))
+            .map((String e) => e.trim())
+            .where((String e) => e.isNotEmpty)
+            .toList(growable: false),
+        pinned: _pinned,
+      );
+
+  Future<void> _editJson() async {
+    final StatusBarItem? edited = await showDialog<StatusBarItem>(
+      context: context,
+      builder: (BuildContext context) => _StatusItemJsonDialog(
+        strings: widget.strings,
+        initial: _currentItem(),
+      ),
+    );
+    if (edited == null || !mounted) return;
+    setState(() => _applyItem(edited));
   }
 
   List<Widget> _pickGroups() {
@@ -958,10 +1063,36 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
             ),
             if (picks.isNotEmpty) ...<Widget>[
               const SizedBox(height: 8),
-              Text(s['statusBar.pickFromState'], style: theme.textTheme.labelMedium),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      s['statusBar.pickFromState'],
+                      style: theme.textTheme.labelMedium,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => _advancedController.expand(),
+                    child: Text(s['statusBar.manualEdit']),
+                  ),
+                ],
+              ),
               ...picks,
+            ] else ...<Widget>[
+              const SizedBox(height: 4),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () => _advancedController.expand(),
+                  icon: const Icon(Icons.edit_outlined, size: 16),
+                  label: Text(s['statusBar.manualEdit']),
+                ),
+              ),
             ],
             ExpansionTile(
+              controller: _advancedController,
+              initiallyExpanded: _advancedOpen,
+              onExpansionChanged: (bool open) => _advancedOpen = open,
               tilePadding: EdgeInsets.zero,
               childrenPadding: const EdgeInsets.only(bottom: 8),
               title: Text(s['statusBar.advanced'], style: theme.textTheme.labelMedium),
@@ -1056,24 +1187,38 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
                   value: _pinned,
                   onChanged: (bool v) => setState(() => _pinned = v),
                 ),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: _editJson,
+                    icon: const Icon(Icons.data_object, size: 16),
+                    label: Text(s['statusBar.jsonEdit']),
+                  ),
+                ),
+                if (widget.paths.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      s['statusBar.paths'],
+                      style: theme.textTheme.labelSmall,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      for (final String p in widget.paths.take(40))
+                        ActionChip(
+                          label: Text(p, style: const TextStyle(fontSize: 11)),
+                          onPressed: () => _pickPath(p, _friendlyLabel(p, s)),
+                        ),
+                    ],
+                  ),
+                ],
               ],
             ),
-            if (widget.paths.isNotEmpty && picks.isEmpty) ...<Widget>[
-              const SizedBox(height: 12),
-              Text(s['statusBar.paths'], style: theme.textTheme.labelMedium),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: <Widget>[
-                  for (final String p in widget.paths.take(30))
-                    ActionChip(
-                      label: Text(p, style: const TextStyle(fontSize: 11)),
-                      onPressed: () => _pickPath(p, _friendlyLabel(p, s)),
-                    ),
-                ],
-              ),
-            ],
           ],
         ),
       ),
@@ -1105,17 +1250,99 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
   }
 }
 
+/// Raw JSON editor for one [StatusBarItem] configuration. Validates through
+/// [StatusBarItem.fromJson] so hand-edited JSON can never corrupt settings.
+class _StatusItemJsonDialog extends StatefulWidget {
+  const _StatusItemJsonDialog({required this.strings, required this.initial});
+
+  final AppStrings strings;
+  final StatusBarItem initial;
+
+  @override
+  State<_StatusItemJsonDialog> createState() => _StatusItemJsonDialogState();
+}
+
+class _StatusItemJsonDialogState extends State<_StatusItemJsonDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: const JsonEncoder.withIndent('  ').convert(widget.initial.toJson()),
+  );
+  String? _error;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final AppStrings s = widget.strings;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(_controller.text);
+    } on FormatException {
+      setState(() => _error = s['statusBar.jsonInvalid']);
+      return;
+    }
+    final StatusBarItem? item = StatusBarItem.fromJson(decoded);
+    if (item == null) {
+      setState(() => _error = s['statusBar.jsonInvalid']);
+      return;
+    }
+    Navigator.of(context).pop(item);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppStrings s = widget.strings;
+    return AlertDialog(
+      title: Text(s['statusBar.jsonEdit']),
+      content: SizedBox(
+        width: 480,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            TextField(
+              controller: _controller,
+              minLines: 8,
+              maxLines: 14,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              decoration: InputDecoration(
+                helperText: s['statusBar.jsonHint'],
+                errorText: _error,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(s['common.cancel']),
+        ),
+        FilledButton(onPressed: _save, child: Text(s['common.save'])),
+      ],
+    );
+  }
+}
+
 class StatusBarSheet extends ConsumerStatefulWidget {
   const StatusBarSheet({
     super.key,
     required this.storyId,
     this.initialCharacterId,
     this.openAdd = false,
+    this.onEditValue,
   });
 
   final String storyId;
   final String? initialCharacterId;
   final bool openAdd;
+
+  /// Optional value-write callback from the play controller. When absent the
+  /// sheet writes through its own session so standalone entry points (e.g. the
+  /// character card) still support direct value editing.
+  final void Function(String path, Object? value)? onEditValue;
 
   @override
   ConsumerState<StatusBarSheet> createState() => _StatusBarSheetState();
@@ -1168,11 +1395,22 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
     final AppRuntime runtime = ref.read(runtimeProvider);
     final Story? story = runtime.stories.byId(widget.storyId);
     if (story == null) return;
+    // Keep the list free of duplicate bindings and respect the item cap.
+    final List<StatusBarItem> cleaned = <StatusBarItem>[];
+    for (final StatusBarItem item in items) {
+      final int existing = cleaned.indexWhere((StatusBarItem e) =>
+          e.path == item.path && e.characterId == item.characterId);
+      if (existing >= 0) {
+        cleaned[existing] = item;
+      } else {
+        cleaned.add(item);
+      }
+    }
     runtime.stories.updateSettings(
       widget.storyId,
       story.settings.copyWith(
         statusBarEnabled: enabled ?? _enabled,
-        statusBarItems: items.take(StorySettings.maxStatusBarItems).toList(growable: false),
+        statusBarItems: cleaned.take(StorySettings.maxStatusBarItems).toList(growable: false),
         statusBarItemsCustomized: true,
       ),
     );
@@ -1180,7 +1418,27 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
     _load();
   }
 
-  Future<void> _editItem(StatusBarItem? existing) async {
+  Character? _characterFor(String? rawId) {
+    if (rawId == null || rawId.trim().isEmpty) return null;
+    final String needle = rawId.trim();
+    for (final Character c in _cast) {
+      if (c.id == needle || c.name == needle || c.aliases.contains(needle)) return c;
+    }
+    return null;
+  }
+
+  String _groupKey(String? rawId) {
+    if (rawId == null || rawId.isEmpty) return '';
+    return _characterFor(rawId)?.id ?? rawId;
+  }
+
+  String _resolvedPath(StatusBarItem item) => CharacterStateResolver.resolveTemplatePath(
+        _state ?? StoryState.empty(),
+        item.path,
+        _characterFor(item.characterId),
+      );
+
+  Future<void> _editItem(StatusBarItem? existing, {bool openAdvanced = false}) async {
     final AppStrings s = ref.read(stringsProvider);
     final _FieldDraft? saved = await showDialog<_FieldDraft>(
       context: context,
@@ -1191,6 +1449,7 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
         cast: _cast,
         state: _state,
         defaultCharacterId: widget.initialCharacterId,
+        openAdvanced: openAdvanced,
       ),
     );
     if (saved == null) return;
@@ -1205,6 +1464,13 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(s.t('statusBar.invalidPath', <String, Object?>{'error': error}))),
+      );
+      return;
+    }
+    if (saved.min != null && saved.max != null && saved.max! <= saved.min!) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s['statusBar.invalidRange'])),
       );
       return;
     }
@@ -1226,22 +1492,75 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
     final List<StatusBarItem> updated = List<StatusBarItem>.of(_items);
     bool sameBinding(StatusBarItem a, StatusBarItem b) =>
         a.path == b.path && a.characterId == b.characterId;
-    if (existing == null) {
-      final int index = updated.indexWhere((StatusBarItem e) => sameBinding(e, next));
-      if (index >= 0) {
-        updated[index] = next;
-      } else {
-        updated.add(next);
-      }
+    if (existing != null) {
+      final int oldIndex = updated.indexWhere((StatusBarItem e) => sameBinding(e, existing));
+      if (oldIndex >= 0) updated.removeAt(oldIndex);
+    }
+    final int duplicate = updated.indexWhere((StatusBarItem e) => sameBinding(e, next));
+    if (duplicate >= 0) {
+      updated[duplicate] = next;
     } else {
-      final int index = updated.indexWhere((StatusBarItem e) => sameBinding(e, existing));
-      if (index >= 0) {
-        updated[index] = next;
-      } else {
-        updated.add(next);
-      }
+      updated.add(next);
     }
     _save(updated);
+  }
+
+  Future<void> _editValue(StatusBarItem item) async {
+    final AppStrings s = ref.read(stringsProvider);
+    final Story? story = _story;
+    if (story == null) return;
+    final Character? character = _characterFor(item.characterId);
+    final String path = _resolvedPath(item);
+    if (validatePath(path) != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s.t('statusBar.invalidPath', <String, Object?>{'error': path}))),
+      );
+      return;
+    }
+    final _EditOutcome? outcome = await showDialog<_EditOutcome>(
+      context: context,
+      builder: (BuildContext context) => _StatusValueDialog(
+        item: item,
+        path: path,
+        existing: _state?.read(path),
+        strings: s,
+        characterName: character?.name,
+      ),
+    );
+    if (outcome == null || outcome.cancelled || !mounted) return;
+    try {
+      if (widget.onEditValue != null) {
+        widget.onEditValue!(path, outcome.value);
+      } else {
+        final StorySession session =
+            StorySession(ref.read(runtimeProvider), story: story)..load();
+        session.setUserStateValue(path, outcome.value);
+      }
+      ref.read(dataRevisionProvider.notifier).state++;
+      _load();
+    } on AppException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+    }
+  }
+
+  void _moveItem(StatusBarItem item, int delta) {
+    final List<StatusBarItem> next = List<StatusBarItem>.of(_items);
+    final int index = next.indexOf(item);
+    if (index < 0) return;
+    final int target = index + delta;
+    if (target < 0 || target >= next.length) return;
+    final StatusBarItem moved = next.removeAt(index);
+    next.insert(target, moved);
+    _save(next);
+  }
+
+  void _togglePin(StatusBarItem item) {
+    final List<StatusBarItem> next = List<StatusBarItem>.of(_items);
+    final int index = next.indexOf(item);
+    if (index < 0) return;
+    next[index] = item.copyWith(pinned: !item.pinned);
+    _save(next);
   }
 
   void _remove(StatusBarItem item) {
@@ -1323,32 +1642,73 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
         _items.where((StatusBarItem e) => !e.isCharacterBound).toList(growable: false);
     final Map<String, List<StatusBarItem>> byCharacter = <String, List<StatusBarItem>>{};
     for (final StatusBarItem item in _items.where((StatusBarItem e) => e.isCharacterBound)) {
-      byCharacter.putIfAbsent(item.characterId ?? '', () => <StatusBarItem>[]).add(item);
+      byCharacter.putIfAbsent(_groupKey(item.characterId), () => <StatusBarItem>[]).add(item);
     }
 
     Widget tile(StatusBarItem item) {
       final String? cid = item.characterId;
       final String name = _characterName(cid);
-      final String subtitle = item.isCharacterBound
-          ? <String>[if (name.isNotEmpty) name, item.path].join(' · ')
-          : item.path;
+      final String path = _resolvedPath(item);
+      final Object? value = _state?.read(path);
+      final String valueText = StatusBarView._displayValue(value, s);
+      final int index = _items.indexOf(item);
+      final String subtitle = <String>[
+        if (item.isCharacterBound && name.isNotEmpty) name,
+        item.path,
+        valueText,
+      ].join(' · ');
       return ListTile(
         dense: true,
         title: Text(item.label),
-        subtitle: Text(subtitle),
+        subtitle: Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis),
         onTap: () => _editItem(item),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             IconButton(
-              tooltip: s['statusBar.editField'],
-              icon: const Icon(Icons.edit_outlined, size: 18),
-              onPressed: () => _editItem(item),
+              tooltip: s['statusBar.editValue'],
+              icon: const Icon(Icons.edit_note, size: 20),
+              onPressed: () => _editValue(item),
             ),
             IconButton(
-              tooltip: s['statusBar.remove'],
-              icon: const Icon(Icons.delete_outline, size: 18),
-              onPressed: () => _remove(item),
+              tooltip: s['statusBar.editField'],
+              icon: const Icon(Icons.tune, size: 18),
+              onPressed: () => _editItem(item),
+            ),
+            PopupMenuButton<String>(
+              tooltip: s['statusBar.moreActions'],
+              onSelected: (String action) {
+                switch (action) {
+                  case 'up':
+                    _moveItem(item, -1);
+                  case 'down':
+                    _moveItem(item, 1);
+                  case 'pin':
+                    _togglePin(item);
+                  case 'delete':
+                    _remove(item);
+                }
+              },
+              itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
+                PopupMenuItem<String>(
+                  value: 'up',
+                  enabled: index > 0,
+                  child: Text(s['statusBar.moveUp']),
+                ),
+                PopupMenuItem<String>(
+                  value: 'down',
+                  enabled: index >= 0 && index < _items.length - 1,
+                  child: Text(s['statusBar.moveDown']),
+                ),
+                PopupMenuItem<String>(
+                  value: 'pin',
+                  child: Text(item.pinned ? s['statusBar.unpin'] : s['statusBar.pin']),
+                ),
+                PopupMenuItem<String>(
+                  value: 'delete',
+                  child: Text(s['statusBar.remove']),
+                ),
+              ],
             ),
           ],
         ),
@@ -1414,6 +1774,13 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
                 ActionChip(
                   label: Text(s['statusBar.preset.survival']),
                   onPressed: () => _addPreset('survival'),
+                ),
+                ActionChip(
+                  avatar: const Icon(Icons.edit_outlined, size: 16),
+                  label: Text(s['statusBar.customField']),
+                  onPressed: _items.length >= StorySettings.maxStatusBarItems
+                      ? null
+                      : () => _editItem(null, openAdvanced: true),
                 ),
               ],
             ),

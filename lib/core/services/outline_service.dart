@@ -250,23 +250,38 @@ class OutlineService {
     );
   }
 
-  OutlineNode addNode(String storyId, {String title = '', String detail = ''}) {
+  OutlineNode addNode(
+    String storyId, {
+    String title = '',
+    String detail = '',
+    String worldRef = '',
+  }) {
     final OutlineNode node = OutlineNode(
       id: runtime.newId(),
       storyId: storyId,
       position: dao.nodes(storyId).length,
       title: title,
       detail: detail,
+      worldRef: worldRef.trim(),
       createdAt: runtime.clock.nowUtc(),
     );
     dao.upsertNode(node);
     return node;
   }
 
-  void updateNode(String id, {String? title, String? detail}) {
+  void updateNode(
+    String id, {
+    String? title,
+    String? detail,
+    String? worldRef,
+  }) {
     final OutlineNode? node = dao.nodeById(id);
     if (node == null) return;
-    dao.upsertNode(node.copyWith(title: title, detail: detail));
+    dao.upsertNode(node.copyWith(
+      title: title,
+      detail: detail,
+      worldRef: worldRef?.trim(),
+    ));
   }
 
   void deleteNode(String id) => dao.deleteNode(id);

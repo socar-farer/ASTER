@@ -531,6 +531,55 @@ void main() {
           reason: '预设不得改写已有状态');
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('状态栏管理器允许直接编辑值并调整字段顺序', (WidgetTester tester) async {
+      _bigView(tester);
+      final _H h = _build();
+      addTearDown(() {
+        h.rt.close();
+        h.db.close();
+      });
+      final Story story = h.rt.stories.byId(h.storyId)!;
+      h.rt.stories.updateSettings(
+        h.storyId,
+        story.settings.copyWith(
+          statusBarItemsCustomized: true,
+          statusBarItems: const <StatusBarItem>[
+            StatusBarItem(label: '地点', path: 'scene.location'),
+            StatusBarItem(label: '金币', path: 'scene.gold', display: StatusBarDisplay.number),
+          ],
+        ),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[runtimeProvider.overrideWithValue(h.rt)],
+          child: MaterialApp(
+            home: Scaffold(body: StatusBarSheet(storyId: h.storyId)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 直接编辑字段值：写回故事状态快照。
+      await tester.tap(find.byIcon(Icons.edit_note).first);
+      await tester.pumpAndSettle();
+      expect(find.text('编辑「地点」'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '栈桥');
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(h.rt.states.latest(h.branchId)!.readString('scene.location'), '栈桥');
+
+      // 通过更多菜单调整顺序。
+      await tester.tap(find.byIcon(Icons.more_vert).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('下移'));
+      await tester.pumpAndSettle();
+      final List<StatusBarItem> ordered =
+          h.rt.stories.byId(h.storyId)!.settings.statusBarItems;
+      expect(ordered.map((StatusBarItem e) => e.path).toList(),
+          <String>['scene.gold', 'scene.location']);
+      expect(tester.takeException(), isNull);
+    });
   });
 
   group('待确认卡片', () {

@@ -15,7 +15,8 @@ import '../../core/failures.dart';
 import '../../core/services/app_runtime.dart';
 import '../../core/services/outline_service.dart';
 import '../../l10n/strings.dart';
-import 'outline_sheet.dart' show WorldOutlinePreviewDialog, WorldPlanOutcome;
+import 'outline_sheet.dart'
+    show WorldOutlinePreviewDialog, WorldPlanOutcome, showWorldOutlinePreview;
 import 'widgets/outline_metrics_panel.dart';
 
 class OutlineEditorPage extends ConsumerStatefulWidget {
@@ -210,26 +211,37 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
     final AppStrings s = ref.read(stringsProvider);
     final TextEditingController title = TextEditingController(text: node?.title ?? '');
     final TextEditingController detail = TextEditingController(text: node?.detail ?? '');
+    final TextEditingController worldRef = TextEditingController(text: node?.worldRef ?? '');
     final bool? ok = await showDialog<bool>(
       context: context,
       builder: (BuildContext context) => AlertDialog(
         title: Text(node == null ? s['outline.nodeAdd'] : s['outline.nodeEdit']),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            TextField(
-              controller: title,
-              autofocus: true,
-              decoration: InputDecoration(labelText: s['outline.nodeTitle']),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: detail,
-              minLines: 2,
-              maxLines: 6,
-              decoration: InputDecoration(labelText: s['outline.nodeDetail']),
-            ),
-          ],
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              TextField(
+                controller: title,
+                autofocus: true,
+                decoration: InputDecoration(labelText: s['outline.nodeTitle']),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: detail,
+                minLines: 2,
+                maxLines: 6,
+                decoration: InputDecoration(labelText: s['outline.nodeDetail']),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: worldRef,
+                decoration: InputDecoration(
+                  labelText: s['play.outlineWorldCard'],
+                  helperText: s['play.outlineWorldHint'],
+                ),
+              ),
+            ],
+          ),
         ),
         actions: <Widget>[
           TextButton(
@@ -246,16 +258,29 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
     if (ok != true || !mounted) {
       title.dispose();
       detail.dispose();
+      worldRef.dispose();
       return;
     }
     final String titleText = title.text.trim();
     final String detailText = detail.text.trim();
+    final String worldRefText = worldRef.text.trim();
     title.dispose();
     detail.dispose();
+    worldRef.dispose();
     if (node == null) {
-      _service.addNode(widget.storyId, title: titleText, detail: detailText);
+      _service.addNode(
+        widget.storyId,
+        title: titleText,
+        detail: detailText,
+        worldRef: worldRefText,
+      );
     } else {
-      _service.updateNode(node.id, title: titleText, detail: detailText);
+      _service.updateNode(
+        node.id,
+        title: titleText,
+        detail: detailText,
+        worldRef: worldRefText,
+      );
     }
     _reload();
   }
@@ -372,10 +397,25 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
                           ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                     ),
                     const SizedBox(height: 6),
-                    FilledButton.tonalIcon(
-                      onPressed: _busy ? null : () => unawaited(_generateFromWorld()),
-                      icon: const Icon(Icons.auto_awesome, size: 18),
-                      label: Text(s['play.outlineGenerateFromWorld']),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: <Widget>[
+                        FilledButton.tonalIcon(
+                          onPressed: _busy ? null : () => unawaited(_generateFromWorld()),
+                          icon: const Icon(Icons.auto_awesome, size: 18),
+                          label: Text(s['play.outlineGenerateFromWorld']),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => showWorldOutlinePreview(
+                            context,
+                            strings: s,
+                            outline: _worldOutline,
+                          ),
+                          icon: const Icon(Icons.visibility_outlined, size: 18),
+                          label: Text(s['play.outlineViewWorld']),
+                        ),
+                      ],
                     ),
                   ],
                 ),

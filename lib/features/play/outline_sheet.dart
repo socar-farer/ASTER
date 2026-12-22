@@ -26,6 +26,32 @@ Future<void> showOutlineSheet(BuildContext context, {required String storyId}) a
   );
 }
 
+/// Read-only full view of the world outline used to steer this story.
+Future<void> showWorldOutlinePreview(
+  BuildContext context, {
+  required AppStrings strings,
+  required String outline,
+}) {
+  return showDialog<void>(
+    context: context,
+    builder: (BuildContext context) => AlertDialog(
+      title: Text(strings['play.outlineWorldCard']),
+      content: SizedBox(
+        width: 480,
+        child: SingleChildScrollView(
+          child: SelectableText(outline.trim()),
+        ),
+      ),
+      actions: <Widget>[
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(strings['common.close']),
+        ),
+      ],
+    ),
+  );
+}
+
 class _OutlineSheet extends ConsumerStatefulWidget {
   const _OutlineSheet({required this.storyId});
 
@@ -288,16 +314,28 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
                   style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
                 ),
                 const SizedBox(height: 6),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: FilledButton.tonalIcon(
-                    onPressed: _busy ? null : () => unawaited(_generateFromWorld()),
-                    icon: _busy
-                        ? const SizedBox(
-                            width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                        : const Icon(Icons.auto_awesome, size: 18),
-                    label: Text(s['play.outlineGenerateFromWorld']),
-                  ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: <Widget>[
+                    FilledButton.tonalIcon(
+                      onPressed: _busy ? null : () => unawaited(_generateFromWorld()),
+                      icon: _busy
+                          ? const SizedBox(
+                              width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.auto_awesome, size: 18),
+                      label: Text(s['play.outlineGenerateFromWorld']),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => showWorldOutlinePreview(
+                        context,
+                        strings: s,
+                        outline: worldOutline,
+                      ),
+                      icon: const Icon(Icons.visibility_outlined, size: 18),
+                      label: Text(s['play.outlineViewWorld']),
+                    ),
+                  ],
                 ),
               ],
             ),
