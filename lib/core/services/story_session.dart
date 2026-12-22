@@ -37,6 +37,7 @@ import 'authorization.dart' show sanitizeDestination;
 import 'outline_service.dart';
 import 'memory_service.dart';
 import 'model_router.dart';
+import 'narrative_critic.dart';
 import 'plugin_manager.dart';
 import 'scene_manager.dart';
 
@@ -820,11 +821,22 @@ class StorySession {
       Map<String, Object?> fullActions = actionTrace;
       if (outlineAction != null) {
         fullActions = <String, Object?>{...actionTrace, 'outline': outlineAction};
-        _patchStoredTurnTrace(turn.id, <String, Object?>{'actions': fullActions});
       }
+      // Deterministic post-commit critic (zero model calls): stored in the
+      // turn trace so diagnostics show what was flagged at commit time.
+      final Map<String, Object?> criticTrace = _deterministicCriticTrace(
+        prose: result.reply.content,
+        speaker: speaker,
+        messageId: result.reply.id,
+      );
+      _patchStoredTurnTrace(turn.id, <String, Object?>{
+        if (fullActions.isNotEmpty) 'actions': fullActions,
+        'critic': criticTrace,
+      });
       final Map<String, Object?> finalTraceExtra = <String, Object?>{
         ...?traceExtra,
         if (fullActions.isNotEmpty) 'actions': fullActions,
+        'critic': criticTrace,
       };
       yield TurnCommitted(
         turn: turn.copyWith(
@@ -842,14 +854,22 @@ class StorySession {
       final Map<String, Object?>? outlineAction =
           _applyOutlineReport(outlineBlock, c.reply.seq);
       Map<String, Object?> fullActions = actionTrace;
-      Map<String, Object?> finalTraceExtra = traceExtra ?? <String, Object?>{};
       if (outlineAction != null) {
         fullActions = <String, Object?>{...actionTrace, 'outline': outlineAction};
-        _patchStoredTurnTrace(c.turn.id, <String, Object?>{'actions': fullActions});
       }
-      finalTraceExtra = <String, Object?>{
-        ...finalTraceExtra,
+      final Map<String, Object?> criticTrace = _deterministicCriticTrace(
+        prose: c.reply.content,
+        speaker: speaker,
+        messageId: c.reply.id,
+      );
+      _patchStoredTurnTrace(c.turn.id, <String, Object?>{
         if (fullActions.isNotEmpty) 'actions': fullActions,
+        'critic': criticTrace,
+      });
+      final Map<String, Object?> finalTraceExtra = <String, Object?>{
+        ...?traceExtra,
+        if (fullActions.isNotEmpty) 'actions': fullActions,
+        'critic': criticTrace,
       };
       yield TurnAwaitingConfirmation(
         turn: c.turn.copyWith(traceJson: _mergeTraceJson(c.turn.traceJson, finalTraceExtra)),
@@ -995,6 +1015,27 @@ class StorySession {
     final Turn? stored = runtime.turns.byId(turnId);
     if (stored == null) return;
     runtime.turns.upsert(stored.copyWith(traceJson: _mergeTraceJson(stored.traceJson, extra)));
+  }
+
+  Map<String, Object?> _deterministicCriticTrace({
+    required String prose,
+    Character? speaker,
+    String? messageId,
+  }) {
+    try {
+      final List<CriticIssue> issues = runtime.critic.deterministicIssues(
+        session: this,
+        prose: prose,
+        speaker: speaker,
+        messageId: messageId,
+      );
+      return <String, Object?>{
+        'issues': issues.map((CriticIssue i) => i.toJson()).toList(growable: false),
+      };
+    } on Object catch (e) {
+      log.warn('critic', 'post-commit deterministic critic skipped: $e');
+      return const <String, Object?>{'issues': <Object?>[]};
+    }
   }
 
   /// Pending cast proposals for the active branch, oldest first.

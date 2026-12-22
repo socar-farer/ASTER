@@ -81,15 +81,20 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
     final List<PatchIssue> storedIssues = _storedPatchIssues(runtime, turn.id);
     final Map<String, Object?>? fallbackInfo = _fallbackInfo(turn.traceJson);
     final Map<String, Object?> actionsInfo = _actionsInfo(turn.traceJson);
+    final List<CriticIssue>? storedCritic = _storedCritic(turn.traceJson);
     final StorySession? session = story == null ? null : (StorySession(runtime, story: story)..load());
     if (_criticFuture == null && session != null) {
-      _criticFuture = runtime.critic.review(
+      final Future<List<CriticIssue>> fresh = runtime.critic.review(
         session: session,
         prose: reply?.content ?? '',
         speaker: speaker,
         messageId: reply?.id,
         patchValidation: storedIssues.isEmpty ? null : PatchValidation(storedIssues),
+        includeDeterministic: storedCritic == null,
       );
+      _criticFuture = storedCritic == null
+          ? fresh
+          : fresh.then((List<CriticIssue> extra) => <CriticIssue>[...storedCritic, ...extra]);
     }
 
     final List<TraceEntry> memoryEntries = trace?.entries
@@ -329,6 +334,28 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
       subtitle: details.join(' · '),
       color: ok ? null : Theme.of(context).colorScheme.error,
     );
+  }
+
+  /// Deterministic critic issues stored at commit time. Returns null when the
+  /// trace predates post-commit critic storage (caller recomputes locally).
+  List<CriticIssue>? _storedCritic(String rawTraceJson) {
+    if (rawTraceJson.trim().isEmpty) return null;
+    try {
+      final Object? decoded = jsonDecode(rawTraceJson);
+      if (decoded is! Map) return null;
+      final Object? critic = decoded['critic'];
+      if (critic is! Map) return null;
+      final Object? issues = critic['issues'];
+      if (issues is! List) return null;
+      final List<CriticIssue> out = <CriticIssue>[];
+      for (final Object? raw in issues) {
+        final CriticIssue? issue = CriticIssue.fromJson(raw, source: 'deterministic');
+        if (issue != null) out.add(issue);
+      }
+      return out;
+    } on FormatException {
+      return null;
+    }
   }
 
   Map<String, Object?> _actionsInfo(String rawTraceJson) {

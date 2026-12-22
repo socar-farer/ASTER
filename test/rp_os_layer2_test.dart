@@ -454,6 +454,9 @@ void main() {
       expect(audits.length, 1);
 
       h.adapter.completeText = '不是 JSON';
+      h.rt.worlds.upsert(
+        h.rt.worlds.byId(h.worldId)!.copyWith(outline: '另一版世界大纲：新的主线。'),
+      );
       await expectLater(
         h.rt.outlineService.generateFromWorld(story),
         throwsA(isA<AppException>().having((AppException e) => e.kind, 'kind', FailureKind.invalidOutput)),

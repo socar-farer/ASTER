@@ -207,14 +207,17 @@ class NarrativeCritic {
     Character? speaker,
     String? messageId,
     PatchValidation? patchValidation,
+    bool includeDeterministic = true,
   }) async {
-    final List<CriticIssue> deterministic = deterministicIssues(
-      session: session,
-      prose: prose,
-      speaker: speaker,
-      messageId: messageId,
-      patchValidation: patchValidation,
-    );
+    final List<CriticIssue> deterministic = includeDeterministic
+        ? deterministicIssues(
+            session: session,
+            prose: prose,
+            speaker: speaker,
+            messageId: messageId,
+            patchValidation: patchValidation,
+          )
+        : const <CriticIssue>[];
     final StorySettings settings = session.story.settings;
     if (!settings.enableCritic) return deterministic;
     final ModelRoute? route = runtime.modelRouter.route(

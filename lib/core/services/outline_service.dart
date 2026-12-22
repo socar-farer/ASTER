@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:crypto/crypto.dart';
+
 import '../context/cast_dossier.dart';
 import '../domain/message.dart';
 import '../domain/outline.dart';
@@ -580,7 +582,7 @@ class OutlineService {
     final String prompt = '请为这个故事写一份剧情大纲：6~12 个按时间顺序排列的剧情节点，'
         '每个节点一段（用 "1. 标题：剧情描述" 的形式），从开局钩子写到结局方向，'
         '节点之间要有因果推进。只输出大纲文本本身，不要解释。\n\n$guidance${_storyContext(story)}';
-    return _complete(story, prompt, maxTokens: 1500);
+    return _cachedComplete(story, prompt, maxTokens: 1500);
   }
 
   /// Sequel outline after every node is done: continues from the current plot.
@@ -600,7 +602,7 @@ class OutlineService {
         '原大纲：\n$previous\n\n'
         '${doneNodes.isEmpty ? '' : '已完成节点：$doneNodes\n\n'}'
         '${_storyContext(story)}';
-    return _complete(story, prompt, maxTokens: 1200);
+    return _cachedComplete(story, prompt, maxTokens: 1200);
   }
 
   /// Generates story nodes explicitly steered by the world outline. Returns
@@ -638,11 +640,12 @@ class OutlineService {
       }
     }
     prompt.writeln('\n${_storyContext(story)}');
-    final String raw = await _complete(
+    final String raw = await _cachedComplete(
       story,
       prompt.toString(),
       maxTokens: 1800,
       temperature: 0.5,
+      requireJsonArray: true,
     );
     final String body = extractFencedBlock(raw, tag: 'json') ?? raw;
     final Object? decoded;
@@ -686,11 +689,12 @@ class OutlineService {
     const String instruction = '你是剧情编辑。把用户给出的故事大纲拆成有序的剧情节点，'
         '保持原有顺序与内容，不要新增剧情。只输出一个 ```json 代码块，内容为数组：'
         '[{"title":"节点标题（短句）","detail":"该节点的剧情描述","worldRef":"可选：关联的世界大纲阶段"}]';
-    final String raw = await _complete(
+    final String raw = await _cachedComplete(
       story,
       '$instruction\n\n大纲原文：\n$text',
       maxTokens: 2000,
       temperature: 0.2,
+      requireJsonArray: true,
     );
     final String body = extractFencedBlock(raw, tag: 'json') ?? raw;
     final Object? decoded;
@@ -763,12 +767,14 @@ class OutlineService {
     return b.toString().trimRight();
   }
 
-  Future<String> _complete(
-    Story story,
-    String prompt, {
+  /// Resolves the provider/model used for outline calls. Shared by the cache
+  /// key and [_complete] so a cached draft can never be served for a different
+  /// provider/model.
+  ({ProviderProfile provider, String model}) _resolveRoute(
+    Story story, {
     required int maxTokens,
-    double temperature = 0.7,
-  }) async {
+    required double temperature,
+  }) {
     final ModelRoute? route = runtime.modelRouter.route(
       story.settings,
       ModelTask.outline,
@@ -776,16 +782,73 @@ class OutlineService {
       temperature: temperature,
     );
     final ProviderProfile provider = route?.provider ?? _resolveProvider(story);
-    runtime.auth.assertAllowed(
-      storyId: story.id,
-      providerId: provider.id,
-      category: DataCategory.chat,
-    );
     final bool utility = route?.isUtility ?? _isUtility(story, provider);
     final String model = route?.model ??
         (utility
             ? (story.settings.utilityModelId ?? provider.defaultModel)
             : (story.settings.modelId ?? provider.defaultModel));
+    return (provider: provider, model: model);
+  }
+
+  /// Exact-input cache for user-triggered outline drafts. Only successful
+  /// outputs are stored; malformed JSON is never cached.
+  Future<String> _cachedComplete(
+    Story story,
+    String prompt, {
+    required int maxTokens,
+    double temperature = 0.7,
+    bool requireJsonArray = false,
+  }) async {
+    final ({ProviderProfile provider, String model}) route =
+        _resolveRoute(story, maxTokens: maxTokens, temperature: temperature);
+    final String key = 'cache.outline.${sha256.convert(utf8.encode(<String>[
+          'v1',
+          route.provider.id,
+          route.model,
+          '$temperature',
+          '$maxTokens',
+          prompt,
+        ].join('\u0001')))}';
+    final String? cached = runtime.settings.get(key);
+    if (cached != null && cached.trim().isNotEmpty) {
+      if (!requireJsonArray || _isJsonArrayText(cached)) return cached;
+      runtime.settings.remove(key);
+    }
+    final String text = await _complete(story, prompt, maxTokens: maxTokens, temperature: temperature);
+    if (!requireJsonArray || _isJsonArrayText(text)) {
+      try {
+        runtime.settings.set(key, text);
+      } on Object {
+        // Cache is best-effort; the draft still returns.
+      }
+    }
+    return text;
+  }
+
+  static bool _isJsonArrayText(String raw) {
+    final String body = (extractFencedBlock(raw, tag: 'json') ?? raw).trim();
+    try {
+      return jsonDecode(body) is List;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  Future<String> _complete(
+    Story story,
+    String prompt, {
+    required int maxTokens,
+    double temperature = 0.7,
+  }) async {
+    final ({ProviderProfile provider, String model}) route =
+        _resolveRoute(story, maxTokens: maxTokens, temperature: temperature);
+    final ProviderProfile provider = route.provider;
+    runtime.auth.assertAllowed(
+      storyId: story.id,
+      providerId: provider.id,
+      category: DataCategory.chat,
+    );
+    final String model = route.model;
     final GenerationRequest request = GenerationRequest(
       model: model,
       messages: <ChatMessage>[ChatMessage('user', prompt)],

@@ -1,4 +1,6 @@
 // RP-OS 第三层：群聊调度增强、确定性/可选 Critic、叙事推进闭环。
+import 'dart:convert';
+
 import 'package:aster_rp/core/clock.dart';
 import 'package:aster_rp/core/domain/memory.dart';
 import 'package:aster_rp/core/domain/message.dart';
@@ -6,6 +8,7 @@ import 'package:aster_rp/core/domain/outline.dart';
 import 'package:aster_rp/core/domain/provider.dart';
 import 'package:aster_rp/core/domain/story.dart';
 import 'package:aster_rp/core/domain/story_state.dart';
+import 'package:aster_rp/core/domain/turn.dart';
 import 'package:aster_rp/core/domain/world.dart';
 import 'package:aster_rp/core/failures.dart';
 import 'package:aster_rp/core/persistence/database.dart';
@@ -287,6 +290,34 @@ void main() {
       expect(codes, contains('alias_conflict'));
       expect(codes, contains('knowledge_leak'));
       expect(h.adapter.completeCalls, 0);
+    });
+
+    test('提交后确定性 Critic 零调用并写入 trace；可按需只跑可选 LLM 审稿', () async {
+      final _H h = _build(AppDatabase.inMemory(), adapter: _Adapter(streamText: '雨夜的码头很安静。'));
+      addTearDown(h.db.close);
+      final StorySession session = h.session();
+      session.setUserStateValue('characters.ghost.mood', '警惕');
+      final List<TurnEvent> events = await session.send('我推开门。').toList();
+      expect(events.last, isA<TurnCommitted>());
+      final Turn stored = h.rt.turns.recent(h.branchId, limit: 1).single;
+      final Map<String, Object?> trace =
+          (jsonDecode(stored.traceJson) as Map).cast<String, Object?>();
+      final Map<String, Object?> critic =
+          (trace['critic']! as Map).cast<String, Object?>();
+      final List<Object?> issues = critic['issues']! as List<Object?>;
+      expect(
+        issues.any((Object? e) =>
+            e is Map && e['code'] == 'unknown_character_path'),
+        isTrue,
+        reason: '提交后确定性 Critic 应把问题写入 trace',
+      );
+      expect(h.adapter.completeCalls, 0, reason: '默认 Critic 零模型调用');
+      final List<CriticIssue> onlyLlm = await h.rt.critic.review(
+        session: session,
+        prose: '正文。',
+        includeDeterministic: false,
+      );
+      expect(onlyLlm, isEmpty);
     });
 
     test('默认关闭 Critic 不调用模型；开启后结构化问题、不阻塞提交、有审计、无授权跳过', () async {

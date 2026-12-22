@@ -11,6 +11,7 @@ import 'package:aster_rp/core/failures.dart';
 import 'package:aster_rp/core/persistence/database.dart';
 import 'package:aster_rp/core/services/app_runtime.dart';
 import 'package:aster_rp/core/services/auto_image_prompt_service.dart';
+import 'package:aster_rp/core/services/outline_service.dart';
 import 'package:aster_rp/core/services/story_session.dart';
 import 'package:aster_rp/core/services/style_extractor.dart';
 import 'package:aster_rp/data/adapters/text_generation.dart';
@@ -236,6 +237,32 @@ void main() {
       sampleText: '另一段完全不同的范文。',
       name: '冷雨',
     );
+    expect(h.adapter.completeCalls, 2);
+  });
+
+  test('大纲草稿派生缓存：相同固定输入命中缓存，零额外外发/审计；输入变化重新请求', () async {
+    final _H h = _build();
+    addTearDown(() {
+      h.rt.close();
+      h.db.close();
+    });
+    final Story story = h.rt.stories.byId(h.storyId)!;
+    h.adapter.completeText = '[{"title":"雨夜命案","detail":"码头尸体","worldRef":"第一阶段"}]';
+    final List<OutlinePlanNode> first = await h.rt.outlineService.generateFromWorld(story);
+    final List<OutlinePlanNode> second = await h.rt.outlineService.generateFromWorld(story);
+    expect(h.adapter.completeCalls, 1, reason: '相同固定输入应命中本地缓存');
+    expect(second.single.title, first.single.title);
+    final int audits = h.db.scalarInt(
+      'SELECT count(*) FROM outbound_audit WHERE story_id = ?',
+      <Object?>[h.storyId],
+    );
+    expect(audits, 1);
+
+    // 世界大纲变化 -> prompt 变化 -> 重新请求。
+    h.rt.worlds.upsert(
+      h.rt.worlds.byId(h.worldId)!.copyWith(outline: '第一阶段：新的世界主线'),
+    );
+    await h.rt.outlineService.generateFromWorld(h.rt.stories.byId(h.storyId)!);
     expect(h.adapter.completeCalls, 2);
   });
 

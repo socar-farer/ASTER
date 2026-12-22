@@ -543,7 +543,7 @@ void main() {
       expect(drafts.first.title, '开端');
       adapter.completeText = '不是 JSON';
       await expectLater(
-        rt.outlineService.aiSplit(story, '一段大纲'),
+        rt.outlineService.aiSplit(story, '另一段大纲'),
         throwsA(isA<AppException>()
             .having((AppException e) => e.kind, 'kind', FailureKind.invalidOutput)),
       );
