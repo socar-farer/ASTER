@@ -363,11 +363,33 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
                     ),
                   ],
                 ),
-              StatusBarDisplay.number => TextField(
-                  controller: _controller,
-                  autofocus: true,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
-                  decoration: InputDecoration(hintText: s['statusBar.valueHint']),
+              StatusBarDisplay.number => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    TextField(
+                      controller: _controller,
+                      autofocus: true,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true, signed: true),
+                      decoration: InputDecoration(hintText: s['statusBar.valueHint']),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: <Widget>[
+                        IconButton(
+                          tooltip: '-${_stepLabel()}',
+                          icon: const Icon(Icons.remove_circle_outline),
+                          onPressed: () => _bumpNumber(-1),
+                        ),
+                        Text(_stepLabel()),
+                        IconButton(
+                          tooltip: '+${_stepLabel()}',
+                          icon: const Icon(Icons.add_circle_outline),
+                          onPressed: () => _bumpNumber(1),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               StatusBarDisplay.auto || StatusBarDisplay.text => TextField(
                   controller: _controller,
@@ -389,6 +411,25 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
         ),
       ],
     );
+  }
+
+  String _stepLabel() {
+    final double step = widget.item.step ?? 1;
+    return step == step.roundToDouble() ? step.toInt().toString() : step.toString();
+  }
+
+  void _bumpNumber(int direction) {
+    final double step = widget.item.step ?? 1;
+    final double current = num.tryParse(_controller.text.trim())?.toDouble() ?? 0;
+    double next = current + direction * step;
+    if (widget.item.min != null && next < widget.item.min!) next = widget.item.min!;
+    if (widget.item.max != null && next > widget.item.max!) next = widget.item.max!;
+    final bool integral = step == step.roundToDouble() &&
+        next == next.roundToDouble() &&
+        (widget.item.min == null || widget.item.min == widget.item.min!.roundToDouble());
+    setState(() {
+      _controller.text = integral ? next.round().toString() : next.toString();
+    });
   }
 
   Object? _valueFor(StatusBarDisplay mode) {
@@ -710,15 +751,18 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
         runSpacing: 6,
         children: <Widget>[
           for (final StateLeaf leaf in group.leaves.take(12))
-            ActionChip(
-              label: Text(
-                '${_friendlyLabel(leaf.path, s)}  ${formatStateValue(leaf.value)}',
-                style: const TextStyle(fontSize: 11),
+            Tooltip(
+              message: leaf.path,
+              child: ActionChip(
+                label: Text(
+                  '${_friendlyLabel(leaf.path, s)} · ${formatStateValue(leaf.value)}',
+                  style: const TextStyle(fontSize: 11),
+                ),
+                onPressed: () {
+                  final String picked = _templatePathFor(leaf.path);
+                  _pickPath(picked, _friendlyLabel(leaf.path, s));
+                },
               ),
-              onPressed: () {
-                final String picked = _templatePathFor(leaf.path);
-                _pickPath(picked, _friendlyLabel(leaf.path, s));
-              },
             ),
         ],
       ));

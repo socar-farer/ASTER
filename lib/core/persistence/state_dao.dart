@@ -184,6 +184,13 @@ class StateDao {
         <Object?>[branchId, limit],
       );
 
+  /// Patch rows written for one turn (including validation issues) — used by
+  /// the read-only turn diagnostics panel.
+  List<Map<String, Object?>> patchesForTurn(String turnId) => db.query(
+        'SELECT * FROM state_patches WHERE turn_id = ? ORDER BY created_at ASC',
+        <Object?>[turnId],
+      );
+
   // ------------------------------------------------------------ locked facts
 
   LockedFacts lockedFacts(String storyId) {

@@ -271,6 +271,22 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ),
+                  Builder(builder: (BuildContext context) {
+                    final String sourceStoryId = (aiIntake['sourceStoryId'] ?? '').toString();
+                    final Story? source = sourceStoryId.isEmpty
+                        ? null
+                        : _runtime.stories.byId(sourceStoryId);
+                    if (source == null) return const SizedBox.shrink();
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        '${s['card.aiIntake']} · ${source.title}',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: Theme.of(context).colorScheme.onSurfaceVariant,
+                            ),
+                      ),
+                    );
+                  }),
                 ],
               ),
             ),

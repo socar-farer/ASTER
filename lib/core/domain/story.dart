@@ -228,6 +228,7 @@ class StorySettings {
     this.lorebookScanState = true,
     this.characterIntakeMode = CharacterIntakeMode.ask,
     this.enableCritic = false,
+    this.enableDirector = false,
     this.contextLayoutMode = ContextLayoutMode.defaultLayout,
     this.fallbackProviderId,
     this.fallbackModelId,
@@ -363,6 +364,10 @@ class StorySettings {
   /// turning this on only adds an expert-mode utility-model review.
   final bool enableCritic;
 
+  /// Optional LLM scene director for group chat. Default off; only uses the
+  /// utility model and always falls back to the deterministic SceneManager.
+  final bool enableDirector;
+
   /// Context layout mode. [defaultLayout] preserves the historical prefix
   /// byte-for-byte; [cacheFriendly] only changes bookkeeping today.
   final ContextLayoutMode contextLayoutMode;
@@ -433,6 +438,7 @@ class StorySettings {
     bool? lorebookScanState,
     CharacterIntakeMode? characterIntakeMode,
     bool? enableCritic,
+    bool? enableDirector,
     ContextLayoutMode? contextLayoutMode,
     String? fallbackProviderId,
     String? fallbackModelId,
@@ -494,6 +500,7 @@ class StorySettings {
       lorebookScanState: lorebookScanState ?? this.lorebookScanState,
       characterIntakeMode: characterIntakeMode ?? this.characterIntakeMode,
       enableCritic: enableCritic ?? this.enableCritic,
+      enableDirector: enableDirector ?? this.enableDirector,
       contextLayoutMode: contextLayoutMode ?? this.contextLayoutMode,
       fallbackProviderId: clearFallbackProvider ? null : (fallbackProviderId ?? this.fallbackProviderId),
       fallbackModelId: clearFallbackModel ? null : (fallbackModelId ?? this.fallbackModelId),
@@ -551,6 +558,7 @@ class StorySettings {
         'lorebookScanState': lorebookScanState,
         'characterIntakeMode': characterIntakeMode.name,
         'enableCritic': enableCritic,
+        'enableDirector': enableDirector,
         'contextLayoutMode': contextLayoutMode.name,
         'fallbackProviderId': fallbackProviderId,
         'fallbackModelId': fallbackModelId,
@@ -651,6 +659,7 @@ class StorySettings {
         orElse: () => d.characterIntakeMode,
       ),
       enableCritic: j['enableCritic'] is bool ? j['enableCritic']! as bool : d.enableCritic,
+      enableDirector: j['enableDirector'] is bool ? j['enableDirector']! as bool : d.enableDirector,
       contextLayoutMode: ContextLayoutMode.values.firstWhere(
         (ContextLayoutMode m) => m.name == j['contextLayoutMode'],
         orElse: () => d.contextLayoutMode,

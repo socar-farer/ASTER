@@ -405,7 +405,8 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
                     style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant))
               else if (node.detail.isNotEmpty)
                 Text(node.detail, maxLines: 2, overflow: TextOverflow.ellipsis),
-              if (node.worldRef.isNotEmpty || (node.source == kOutlineSourceAi && hasWorldOutline && node.worldRef.isEmpty))
+              if (node.worldRef.isNotEmpty ||
+                  (node.source != kOutlineSourceManual && hasWorldOutline && node.worldRef.isEmpty))
                 Padding(
                   padding: const EdgeInsets.only(top: 2),
                   child: Text(

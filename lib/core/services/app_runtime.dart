@@ -46,6 +46,7 @@ import 'auto_image_prompt_service.dart';
 import 'image_task_service.dart';
 import 'model_router.dart';
 import 'narrative_critic.dart';
+import 'narrative_director.dart';
 import 'outline_service.dart';
 import 'plugin_manager.dart';
 
@@ -138,6 +139,7 @@ class AppRuntime {
   late final OutlineService outlineService = OutlineService(this);
   late final ModelRouter modelRouter = ModelRouter(this);
   late final NarrativeCritic critic = NarrativeCritic(this);
+  late final NarrativeDirector director = NarrativeDirector(this);
 
   /// Id source, injectable so tests get deterministic ids.
   final String Function() newId;

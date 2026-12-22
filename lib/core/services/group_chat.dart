@@ -235,9 +235,7 @@ class GroupChatRunner {
       preferredSpeakerId: preferredSpeakerId,
       sceneKeywords: sceneKeywords,
     );
-    final SceneSnapshot snapshot = session.sceneSnapshot();
-    final ScenePlan scenePlan = SceneManager.planScene(
-      snapshot,
+    final ScenePlan scenePlan = await session.planScene(
       playerInput: input,
       speakerIds: plan.speakers.map((Character c) => c.id).toList(growable: false),
       speakerCount: plan.speakers.length,

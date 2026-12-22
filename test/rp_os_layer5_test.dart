@@ -622,6 +622,36 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('诊断面板展示补丁校验问题（缺证据等警告）', (WidgetTester tester) async {
+      _bigView(tester);
+      final _H h = _build(
+        adapter: _Adapter(
+          text: '雨夜。\n```state\n{"ops":[{"kind":"set","path":"scene.weather","value":"雨","reason":"下雨"}]}\n```',
+        ),
+      );
+      addTearDown(() {
+        h.rt.close();
+        h.db.close();
+      });
+      final StorySession session = StorySession(h.rt, story: h.rt.stories.byId(h.storyId)!)..load();
+      await session.send('我推开门。').drain<void>();
+      final Turn turn = h.rt.turns.recent(h.branchId, limit: 1).single;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[runtimeProvider.overrideWithValue(h.rt)],
+          child: MaterialApp(
+            home: Scaffold(
+              body: TurnDiagnosticsSheet(storyId: h.storyId, turn: turn),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('补丁校验问题'), findsOneWidget);
+      expect(find.textContaining('missing_evidence'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('大纲面板显示世界大纲指导卡与生成入口', (WidgetTester tester) async {
       _bigView(tester);
       final _H h = _build(worldOutline: '第一阶段：雨夜命案；第二阶段：真相浮现。');

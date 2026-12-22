@@ -13,6 +13,7 @@ import 'package:aster_rp/core/services/app_runtime.dart';
 import 'package:aster_rp/core/services/group_chat.dart';
 import 'package:aster_rp/core/services/narrative_critic.dart';
 import 'package:aster_rp/core/services/outline_service.dart';
+import 'package:aster_rp/core/services/scene_manager.dart';
 import 'package:aster_rp/core/services/story_session.dart';
 import 'package:aster_rp/data/adapters/text_generation.dart';
 import 'package:aster_rp/data/secrets.dart';
@@ -364,6 +365,108 @@ void main() {
       );
       await h.rt.critic.review(session: session, prose: '林若笑了。', speaker: core);
       expect(h.adapter.completeCalls, 1);
+    });
+  });
+
+  group('可选 LLM 场景导演（默认关闭）', () {
+    test('默认零调用；开启后结构化计划、ID 过滤与上限 clamp、有审计、坏 JSON 回退', () async {
+      final AppDatabase db = AppDatabase.inMemory();
+      final _H h = _build(db, adapter: _Adapter());
+      addTearDown(db.close);
+      final StorySession session = h.session();
+
+      // 默认关闭：零模型调用
+      final ScenePlan offPlan = await session.planScene(
+        playerInput: '你怎么看？',
+        speakerIds: const <String>['c-core', 'c-new'],
+        speakerCount: 2,
+      );
+      expect(offPlan.deterministic, isTrue);
+      expect(h.adapter.completeCalls, 0);
+
+      final String utilityId = h.rt.newId();
+      h.rt.providers.upsert(
+        ProviderProfile(
+          id: utilityId,
+          name: 'director-utility',
+          kind: ProviderKind.openAiCompatible,
+          baseUrl: 'https://example.invalid/v1',
+          defaultModel: 'util-1',
+          contextWindow: 16000,
+          enabled: true,
+          createdAt: _t0,
+          updatedAt: _t0,
+        ),
+        at: _t0,
+      );
+      Story story = h.rt.stories.byId(h.storyId)!;
+      h.rt.stories.updateSettings(
+        h.storyId,
+        story.settings.copyWith(
+          useUtilityModel: true,
+          utilityProviderId: utilityId,
+          utilityModelId: 'util-model',
+          enableDirector: true,
+          groupMaxSpeakers: 2,
+        ),
+      );
+      h.rt.auth.setGrant(
+        storyId: h.storyId,
+        providerId: utilityId,
+        category: DataCategory.chat,
+        allowed: true,
+        at: _t0,
+      );
+      session.load();
+      h.adapter.completeText = '{"goal":"让林合试探玩家","beat":"对峙","allowedSpeakerIds":["c-core","ghost"],'
+          '"maxSpeakers":9,"advanceOutline":true,"sceneSwitchSuggested":false,"notes":["保持紧张"]}';
+      final ScenePlan plan = await session.planScene(
+        playerInput: '你怎么看？',
+        speakerIds: const <String>['c-core', 'c-new'],
+        speakerCount: 2,
+      );
+      expect(plan.deterministic, isFalse);
+      expect(plan.goal, '让林合试探玩家');
+      expect(plan.beat, '对峙');
+      expect(plan.allowedSpeakerIds, <String>['c-core'], reason: '未知角色 ID 被过滤');
+      expect(plan.maxSpeakers, 2, reason: 'clamp 到 groupMaxSpeakers');
+      expect(plan.notes, <String>['保持紧张']);
+      expect(h.adapter.completeCalls, 1);
+      final List<Map<String, Object?>> audits = db.query(
+        'SELECT * FROM outbound_audit WHERE story_id = ? AND model = ?',
+        <Object?>[h.storyId, 'util-model'],
+      );
+      expect(audits.length, 1);
+
+      // 坏 JSON 回退确定性，不阻塞
+      h.adapter.completeText = 'not-json';
+      final ScenePlan fallback = await session.planScene(playerInput: '继续。');
+      expect(fallback.deterministic, isTrue);
+      expect(fallback.goal, isNotEmpty);
+      expect(h.adapter.completeCalls, 2);
+
+      // 无授权：静默跳过
+      h.rt.auth.setGrant(
+        storyId: h.storyId,
+        providerId: utilityId,
+        category: DataCategory.chat,
+        allowed: false,
+        at: _t0,
+      );
+      final ScenePlan denied = await session.planScene(playerInput: '继续。');
+      expect(denied.deterministic, isTrue);
+      expect(h.adapter.completeCalls, 2, reason: '未授权不得外发');
+
+      // 再次关闭开关：零调用
+      story = h.rt.stories.byId(h.storyId)!;
+      h.rt.stories.updateSettings(
+        h.storyId,
+        story.settings.copyWith(enableDirector: false),
+      );
+      session.load();
+      final ScenePlan disabled = await session.planScene(playerInput: '继续。');
+      expect(disabled.deterministic, isTrue);
+      expect(h.adapter.completeCalls, 2);
     });
   });
 

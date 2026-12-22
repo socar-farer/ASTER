@@ -10,6 +10,7 @@ import '../../app/providers.dart';
 import '../../core/context/context_compiler.dart';
 import '../../core/domain/cast_proposal.dart';
 import '../../core/domain/message.dart';
+import '../../core/domain/state_patch.dart';
 import '../../core/domain/story.dart';
 import '../../core/domain/turn.dart';
 import '../../core/domain/world.dart';
@@ -77,6 +78,7 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
         ? null
         : runtime.worlds.characterById(reply!.characterId!);
     final List<CastProposal> proposals = runtime.castProposals.forTurn(turn.id);
+    final List<PatchIssue> storedIssues = _storedPatchIssues(runtime, turn.id);
     final StorySession? session = story == null ? null : (StorySession(runtime, story: story)..load());
     if (_criticFuture == null && session != null) {
       _criticFuture = runtime.critic.review(
@@ -84,6 +86,7 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
         prose: reply?.content ?? '',
         speaker: speaker,
         messageId: reply?.id,
+        patchValidation: storedIssues.isEmpty ? null : PatchValidation(storedIssues),
       );
     }
 
@@ -96,6 +99,10 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
         const <TraceEntry>[];
     final List<TraceEntry> loreEntries = trace?.entries
             .where((TraceEntry e) => e.section == ContextSection.lorebook)
+            .toList(growable: false) ??
+        const <TraceEntry>[];
+    final List<TraceEntry> trimmedEntries = trace?.entries
+            .where((TraceEntry e) => e.decision != BlockDecision.kept)
             .toList(growable: false) ??
         const <TraceEntry>[];
     final String model = story?.settings.modelId ?? '—';
@@ -127,6 +134,14 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
                 'ttft': turn.ttftMs,
                 'total': turn.totalMs,
                 'model': model,
+              }),
+              style: theme.textTheme.bodySmall,
+            ),
+            Text(
+              s.t('play.diagUsage', <String, Object?>{
+                'prompt': turn.promptTokens,
+                'completion': turn.completionTokens,
+                'estimated': turn.estimated ? s['play.diagEstimated'] : s['play.diagActual'],
               }),
               style: theme.textTheme.bodySmall,
             ),
@@ -169,6 +184,20 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
                   if (e.tokens > 0) '${e.tokens}t',
                 ].join(' · '),
               ),
+          if (trimmedEntries.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 12),
+            _sectionTitle(context, s['play.diagTrim']),
+            for (final TraceEntry e in trimmedEntries.take(15))
+              _row(
+                context,
+                title: '${e.source}  [${e.decision.name}]',
+                subtitle: <String>[
+                  if (e.reason != null) e.reason!,
+                  if (e.note != null) e.note!,
+                  if (e.originalTokens != null) '${e.originalTokens}t → ${e.tokens}t',
+                ].join(' · '),
+              ),
+          ],
           const SizedBox(height: 12),
           _sectionTitle(context, s['play.diagPatch']),
           if (turn.patch.ops.isEmpty)
@@ -184,6 +213,20 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
                   if (op.evidence.isNotEmpty) '“${op.evidence}”',
                 ].join(' · '),
               ),
+          if (storedIssues.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            _sectionTitle(context, s['play.diagValidation']),
+            for (final PatchIssue issue in storedIssues)
+              _row(
+                context,
+                title: '${issue.severity.name} · ${issue.code}',
+                subtitle: <String>[
+                  issue.message,
+                  if (issue.path != null) issue.path!,
+                ].join(' · '),
+                color: issue.isError ? scheme.error : null,
+              ),
+          ],
           const SizedBox(height: 12),
           _sectionTitle(context, s['play.diagCast']),
           if (proposals.isEmpty)
@@ -231,6 +274,33 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
         ],
       ),
     );
+  }
+
+  List<PatchIssue> _storedPatchIssues(AppRuntime runtime, String turnId) {
+    final List<PatchIssue> out = <PatchIssue>[];
+    for (final Map<String, Object?> row in runtime.states.patchesForTurn(turnId)) {
+      final Object? raw = row['validation'];
+      if (raw is! String || raw.trim().isEmpty) continue;
+      try {
+        final Object? decoded = jsonDecode(raw);
+        if (decoded is! Map) continue;
+        final Object? issues = decoded['issues'];
+        if (issues is! List) continue;
+        for (final Object? entry in issues) {
+          if (entry is! Map) continue;
+          final String severity = (entry['severity'] ?? 'warning').toString();
+          out.add(PatchIssue(
+            severity: severity == 'error' ? PatchSeverity.error : PatchSeverity.warning,
+            code: (entry['code'] ?? 'validation').toString(),
+            message: (entry['message'] ?? '').toString(),
+            path: entry['path']?.toString(),
+          ));
+        }
+      } on FormatException {
+        // Ignore malformed stored validation JSON; diagnostics stay read-only.
+      }
+    }
+    return out;
   }
 
   GenerationTrace? _decodeTrace(String raw) {

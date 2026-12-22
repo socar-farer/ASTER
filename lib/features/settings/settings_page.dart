@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -1664,6 +1665,12 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               onChanged: (bool value) => _commit(settings.copyWith(enableCritic: value)),
             ),
             SwitchListTile(
+              title: Text(strings['settings.enableDirector']),
+              subtitle: Text(strings['settings.enableDirectorHint']),
+              value: settings.enableDirector,
+              onChanged: (bool value) => _commit(settings.copyWith(enableDirector: value)),
+            ),
+            SwitchListTile(
               title: Text(strings['settings.utilityModel']),
               subtitle: Text(strings['settings.utilityModelHint']),
               value: settings.useUtilityModel,
@@ -1757,6 +1764,71 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
                   ),
                 ),
               ],
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: DropdownButtonFormField<String?>(
+                initialValue: textProviders.any((ProviderProfile p) => p.id == settings.fallbackProviderId)
+                    ? settings.fallbackProviderId
+                    : null,
+                decoration: InputDecoration(
+                  labelText: strings['settings.fallbackProvider'],
+                  helperText: strings['settings.fallbackProviderHint'],
+                ),
+                items: <DropdownMenuItem<String?>>[
+                  DropdownMenuItem<String?>(
+                    value: null,
+                    child: Text(strings['settings.fallbackNone']),
+                  ),
+                  ...textProviders.map((ProviderProfile p) => DropdownMenuItem<String?>(
+                        value: p.id,
+                        child: Text(
+                          p.defaultModel.isEmpty ? p.name : '${p.name} · ${p.defaultModel}',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      )),
+                ],
+                onChanged: (String? value) => _commit(settings.copyWith(
+                  fallbackProviderId: value,
+                  clearFallbackProvider: value == null,
+                  clearFallbackModel: value == null,
+                )),
+              ),
+            ),
+            if (settings.fallbackProviderId != null)
+              ListTile(
+                dense: true,
+                title: Text(strings['settings.fallbackModelOverride']),
+                subtitle: Text(
+                  settings.fallbackModelId?.trim().isNotEmpty == true
+                      ? settings.fallbackModelId!
+                      : strings.t('settings.modelDefault', <String, Object?>{
+                          'model': textProviders
+                                  .where((ProviderProfile p) => p.id == settings.fallbackProviderId)
+                                  .map((ProviderProfile p) => p.defaultModel)
+                                  .firstOrNull ??
+                              '—',
+                        }),
+                ),
+                trailing: settings.fallbackModelId != null
+                    ? IconButton(
+                        tooltip: strings['settings.clearModelOverride'],
+                        icon: const Icon(Icons.clear, size: 18),
+                        onPressed: () => _commit(settings.copyWith(clearFallbackModel: true)),
+                      )
+                    : const Icon(Icons.edit_outlined, size: 18),
+                onTap: () => _editModelOverride(
+                  title: strings['settings.fallbackModelOverride'],
+                  current: settings.fallbackModelId,
+                  strings: strings,
+                  hint: strings['settings.modelOverrideHint'],
+                  apply: (String? value) => _commit(
+                    settings.copyWith(
+                      fallbackModelId: value,
+                      clearFallbackModel: value == null,
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ],

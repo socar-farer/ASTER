@@ -251,7 +251,10 @@ class _WorldDetailPageState extends ConsumerState<WorldDetailPage> with SingleTi
         if (world.tone.isNotEmpty)
           _Section(title: s['world.tone'], body: world.tone),
         if (world.outline.isNotEmpty)
-          _Section(title: s['world.outline'], body: world.outline),
+          _Section(
+            title: s['world.outline'],
+            body: '${world.outline}\n\n${s['play.outlineWorldHint']}',
+          ),
         if (runtime.worlds.worldview(world.id) case final worldview?)
           InkWell(
             borderRadius: BorderRadius.circular(8),

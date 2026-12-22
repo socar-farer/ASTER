@@ -158,6 +158,31 @@ class StorySession {
   /// is active without duplicating provider checks.
   ProviderProfile? resolveUtilityProvider() => _resolveUtilityProvider(_story.settings);
 
+  /// Builds the deterministic scene plan, optionally refined by the expert
+  /// LLM director (default off, utility model only, always falls back).
+  Future<ScenePlan> planScene({
+    required String playerInput,
+    List<String>? speakerIds,
+    int? speakerCount,
+  }) {
+    final SceneSnapshot snapshot = sceneSnapshot();
+    final ScenePlan deterministic = SceneManager.planScene(
+      snapshot,
+      playerInput: playerInput,
+      speakerIds: speakerIds,
+      speakerCount: speakerCount,
+    );
+    return runtime.director.plan(
+      story: _story,
+      snapshot: snapshot,
+      deterministic: deterministic,
+      playerInput: playerInput,
+      worldOutline: world.outline,
+      speakerIds: speakerIds,
+      speakerCount: speakerCount,
+    );
+  }
+
   /// Deterministic snapshot of the current scene for planning and diagnostics.
   SceneSnapshot sceneSnapshot({Character? activeSpeaker}) {
     if (_branch == null) load();

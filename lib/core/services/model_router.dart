@@ -6,7 +6,7 @@ import 'app_runtime.dart';
 /// Logical task a model call serves. Routing is deterministic and never adds
 /// an extra call: a task maps to exactly one primary route (plus an optional
 /// explicitly configured fallback).
-enum ModelTask { prose, utilityExtract, summary, outline, critic, imagePrompt }
+enum ModelTask { prose, utilityExtract, summary, outline, critic, director, imagePrompt }
 
 /// Resolved provider/model pair for one task.
 class ModelRoute {
@@ -94,6 +94,7 @@ class ModelRouter {
           isUtility = true;
         }
       case ModelTask.critic:
+      case ModelTask.director:
         if (utility == null) return null;
         primary = utility;
         model = settings.utilityModelId ?? utility.defaultModel;
