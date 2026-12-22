@@ -2,7 +2,7 @@
 
 > 以「世界、角色、故事状态、记忆」为中心的 AI 角色扮演 / 互动叙事应用。  
 > Flutter + Dart，本地优先，Android 7.0（API 24）及以上。  
-> 当前版本：**0.7.1**（`pubspec.yaml`：`version: 0.7.1+9`，SQLite schema **v10**）
+> 当前版本：**0.7.2**（`pubspec.yaml`：`version: 0.7.2+10`，SQLite schema **v10**）
 
 Aster 把世界设定、角色卡、故事状态与分层记忆当作一等公民保存在本机 SQLite 里。模型只负责写正文和提交**结构化提议**（`state` / `cast` / `outline`），所有提议都先经过本地解析与确定性校验，再由事务提交到权威数据源；外发数据按**故事 × 接口 × 类别**授权，API Key 只进系统钥匙串，不写入数据库。
 
@@ -19,9 +19,9 @@ Aster 把世界设定、角色卡、故事状态与分层记忆当作一等公�
 | --- | --- | --- |
 | ![首页](docs/images/home.png) | ![开篇卡](docs/images/play.png) | ![外发授权](docs/images/privacy.png) |
 
-## 0.7.1 RP-OS 五层升级
+## 0.7.2 RP-OS 五层升级
 
-本次版本在 0.7.1 基线上完成 RP-OS 五层改造，核心判断是：**LLM 不是世界状态的修改者，而是 ActionIntent / StateDelta 的提议者；权威世界状态由确定性服务校验、提交、回滚。**
+0.7.2 在 0.7.1 基线上完成 RP-OS 五层改造，核心判断是：**LLM 不是世界状态的修改者，而是 ActionIntent / StateDelta 的提议者；权威世界状态由确定性服务校验、提交、回滚。**
 
 ### 第一层：记忆与身份一致性
 

@@ -1,12 +1,12 @@
-# Aster 0.7.1 交接文档（RP-OS 五层升级版）
+# Aster 0.7.2 交接文档（RP-OS 五层升级版）
 
 > 面向下一位维护者：先读本文件，再按需查阅 [README.md](README.md) 与 `docs/architecture.md`。
-> 版本：`0.7.1+9`（`pubspec.yaml`），`kPluginAppVersion = '0.7.1'`，SQLite schema **v10**。
+> 版本：`0.7.2+10`（`pubspec.yaml`），`kPluginAppVersion = '0.7.2'`，SQLite schema **v10**。
 > 验证环境：Flutter 3.50.4 / Dart 3.14.4（Linux，无 Android SDK / JDK 真机环境）。
 
 ## 1. 交付范围与五层改动
 
-本轮在 0.7.1 源码上完成 RP-OS 五层改造，原则是：**模型只提议，确定性服务校验、提交、回滚；不引入平行影子状态或重型框架。**
+0.7.2 在 0.7.1 源码基础上完成 RP-OS 五层改造，原则是：**模型只提议，确定性服务校验、提交、回滚；不引入平行影子状态或重型框架。**
 
 | 层 | 完成内容 | 关键文件 |
 | --- | --- | --- |

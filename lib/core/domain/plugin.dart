@@ -5,7 +5,7 @@ import 'common.dart';
 const int kPluginApiVersion = 1;
 
 /// Minimum app version that can run this build of Aster.
-const String kPluginAppVersion = '0.7.1';
+const String kPluginAppVersion = '0.7.2';
 
 /// What a plugin may do. Deny-by-default; a manifest must list every capability
 /// it uses and the installer shows the list before enabling anything.
