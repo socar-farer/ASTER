@@ -327,6 +327,8 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
   late bool _boolValue;
   late String _choiceValue;
   late double _sliderValue;
+  late List<String> _listItems;
+  final TextEditingController _newItem = TextEditingController();
 
   StatusBarDisplay get _effective {
     final StatusBarDisplay declared = widget.item.display;
@@ -338,6 +340,7 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
       return StatusBarDisplay.progress;
     }
     if (existing is num) return StatusBarDisplay.number;
+    if (existing is List) return StatusBarDisplay.list;
     return StatusBarDisplay.text;
   }
 
@@ -351,11 +354,15 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
     final double min = widget.item.min ?? 0;
     final double max = widget.item.max ?? 100;
     _sliderValue = raw.clamp(min, max <= min ? min + 1 : max).toDouble();
+    _listItems = existing is List
+        ? existing.map((Object? e) => e?.toString() ?? '').where((String e) => e.isNotEmpty).toList()
+        : <String>[];
   }
 
   @override
   void dispose() {
     _controller.dispose();
+    _newItem.dispose();
     super.dispose();
   }
 
@@ -455,6 +462,42 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
                     ),
                   ],
                 ),
+              StatusBarDisplay.list => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    if (_listItems.isEmpty)
+                      Text(s['statusBar.empty'], style: theme.textTheme.bodySmall)
+                    else
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: <Widget>[
+                          for (int i = 0; i < _listItems.length; i += 1)
+                            InputChip(
+                              label: Text(_listItems[i]),
+                              onDeleted: () => setState(() => _listItems.removeAt(i)),
+                            ),
+                        ],
+                      ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: TextField(
+                            controller: _newItem,
+                            decoration: InputDecoration(hintText: s['statusBar.valueHint']),
+                            onSubmitted: (String value) => _addListItem(value),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: s['statusBar.add'],
+                          icon: const Icon(Icons.add_circle_outline),
+                          onPressed: () => _addListItem(_newItem.text),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               StatusBarDisplay.auto || StatusBarDisplay.text => TextField(
                   controller: _controller,
                   autofocus: true,
@@ -496,12 +539,23 @@ class _StatusValueDialogState extends State<_StatusValueDialog> {
     });
   }
 
+  void _addListItem(String raw) {
+    final String text = raw.trim();
+    if (text.isEmpty) return;
+    setState(() {
+      if (!_listItems.contains(text)) _listItems.add(text);
+      _newItem.clear();
+    });
+  }
+
   Object? _valueFor(StatusBarDisplay mode) {
     switch (mode) {
       case StatusBarDisplay.boolean:
         return _boolValue;
       case StatusBarDisplay.choice:
         return _choiceValue;
+      case StatusBarDisplay.list:
+        return List<String>.of(_listItems);
       case StatusBarDisplay.progress:
         final double min = widget.item.min ?? 0;
         final bool integral = (widget.item.step ?? 1) >= 1 &&

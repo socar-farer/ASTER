@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
+
 import '../domain/message.dart';
 import '../domain/provider.dart';
 import '../domain/story.dart';
@@ -70,6 +72,20 @@ class AutoImagePromptService {
       world: runtime.worlds.byId(story.worldId),
       focus: focus,
     );
+    // Exact-input cache for this deterministic derived artifact: the same
+    // transcript/world/focus/model always yields the same draft, so a repeat
+    // request is served locally with zero outbound call and zero audit.
+    final String cacheKey = 'cache.imagePrompt.${_cacheHash(<String>[
+      'v1',
+      provider.id,
+      model,
+      _instruction,
+      userContent,
+      frame?.name ?? '',
+      focus?.id ?? '',
+    ])}';
+    final AutoImageDraft? cached = _readCachedDraft(cacheKey);
+    if (cached != null) return cached;
 
     // The transcript is about to leave the device, so it is audited before the
     // call — a failed request must still leave a trace of what was shared.
@@ -114,7 +130,7 @@ class AutoImagePromptService {
     final ArtFrame chosen = frame ??
         (focus != null || characterName != null ? ArtFrame.portrait : ArtFrame.banner);
 
-    return AutoImageDraft(
+    final AutoImageDraft draft = AutoImageDraft(
       prompt: buildIllustrationPrompt(
         scene: scene,
         frame: chosen,
@@ -128,6 +144,28 @@ class AutoImagePromptService {
       frame: chosen,
       characterName: characterName,
     );
+    try {
+      runtime.settings.set(cacheKey, jsonEncode(draft.toJson()));
+    } on Object {
+      // Cache is best-effort; a failed write must never lose the draft.
+    }
+    return draft;
+  }
+
+  static String _cacheHash(List<String> parts) =>
+      sha256.convert(utf8.encode(parts.join('\u0001'))).toString();
+
+  AutoImageDraft? _readCachedDraft(String key) {
+    final String? raw = runtime.settings.get(key);
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final Object? decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      return AutoImageDraft.fromJson(decoded.map((Object? k, Object? v) => MapEntry(k.toString(), v)));
+    } on Object {
+      runtime.settings.remove(key);
+      return null;
+    }
   }
 
   String _speakerLabel(StorySession session, Message m) {
@@ -237,4 +275,27 @@ class AutoImageDraft {
   final String mood;
   final ArtFrame frame;
   final String? characterName;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'prompt': prompt,
+        'negativePrompt': negativePrompt,
+        'scene': scene,
+        'subject': subject,
+        'mood': mood,
+        'frame': frame.name,
+        'characterName': characterName,
+      };
+
+  static AutoImageDraft fromJson(Map<String, Object?> j) => AutoImageDraft(
+        prompt: (j['prompt'] ?? '').toString(),
+        negativePrompt: (j['negativePrompt'] ?? '').toString(),
+        scene: (j['scene'] ?? '').toString(),
+        subject: (j['subject'] ?? '').toString(),
+        mood: (j['mood'] ?? '').toString(),
+        frame: ArtFrame.values.firstWhere(
+          (ArtFrame f) => f.name == j['frame'],
+          orElse: () => ArtFrame.banner,
+        ),
+        characterName: j['characterName']?.toString(),
+      );
 }

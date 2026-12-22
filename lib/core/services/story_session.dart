@@ -2158,6 +2158,7 @@ class StorySession {
       providerId: provider.id,
       category: DataCategory.chat,
     );
+    if (audit) _assertDailyBudget(_story.settings);
 
     // Retry reuses the stored player line, which already went through the input
     // rules once; filtering it twice would double-apply substitution rules.
@@ -2336,6 +2337,27 @@ class StorySession {
       baseVersion: branch.headVersion,
       requestId: requestId ?? runtime.newId(),
     );
+  }
+
+  /// Story-level daily token guard (0 = unlimited). Fails loudly with
+  /// [BudgetExceededException] instead of silently stopping mid-story.
+  void _assertDailyBudget(StorySettings settings) {
+    final int budget = settings.dailyTokenBudget;
+    if (budget <= 0) return;
+    final DateTime now = runtime.clock.nowUtc();
+    final DateTime dayStart = DateTime.utc(now.year, now.month, now.day);
+    final int used = runtime.db.scalarInt(
+      'SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM turns '
+      'WHERE story_id = ? AND created_at >= ?',
+      <Object?>[_story.id, dayStart.millisecondsSinceEpoch],
+    );
+    if (used >= budget) {
+      throw BudgetExceededException(
+        '今日 token 预算已用尽：$used / $budget；可在设置 → 高级中调整每日预算',
+        estimated: used,
+        limit: budget,
+      );
+    }
   }
 
   /// Hard budget gate: the provider window bounds input *and* the requested

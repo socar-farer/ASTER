@@ -7,7 +7,7 @@ import 'story_state.dart' show normalizePath, validatePath;
 ///
 /// Stored as an optional string in `stories.settings` JSON; unknown values fall
 /// back to [auto] so old JSON and hand-edited settings never break the bar.
-enum StatusBarDisplay { auto, number, progress, boolean, choice, text }
+enum StatusBarDisplay { auto, number, progress, boolean, choice, list, text }
 
 StatusBarDisplay _statusDisplayFrom(Object? raw) => StatusBarDisplay.values
     .firstWhere((StatusBarDisplay d) => d.name == raw, orElse: () => StatusBarDisplay.auto);
@@ -232,6 +232,7 @@ class StorySettings {
     this.contextLayoutMode = ContextLayoutMode.defaultLayout,
     this.fallbackProviderId,
     this.fallbackModelId,
+    this.dailyTokenBudget = 0,
   });
 
   final int maxContextTokens;
@@ -377,6 +378,10 @@ class StorySettings {
   final String? fallbackProviderId;
   final String? fallbackModelId;
 
+  /// Optional story-level daily token budget (prompt + completion), 0 = off.
+  /// Exceeding it fails the turn loudly instead of silently stopping.
+  final int dailyTokenBudget;
+
   double get effectiveTranscriptReserveRatio => transcriptReserveRatio.clamp(0.0, 0.8).toDouble();
 
   static const StorySettings defaults = StorySettings();
@@ -444,6 +449,7 @@ class StorySettings {
     String? fallbackModelId,
     bool clearFallbackProvider = false,
     bool clearFallbackModel = false,
+    int? dailyTokenBudget,
   }) {
     return StorySettings(
       maxContextTokens: maxContextTokens ?? this.maxContextTokens,
@@ -504,6 +510,7 @@ class StorySettings {
       contextLayoutMode: contextLayoutMode ?? this.contextLayoutMode,
       fallbackProviderId: clearFallbackProvider ? null : (fallbackProviderId ?? this.fallbackProviderId),
       fallbackModelId: clearFallbackModel ? null : (fallbackModelId ?? this.fallbackModelId),
+      dailyTokenBudget: (dailyTokenBudget ?? this.dailyTokenBudget).clamp(0, 100000000),
     );
   }
 
@@ -562,6 +569,7 @@ class StorySettings {
         'contextLayoutMode': contextLayoutMode.name,
         'fallbackProviderId': fallbackProviderId,
         'fallbackModelId': fallbackModelId,
+        'dailyTokenBudget': dailyTokenBudget,
       };
 
   static StorySettings fromJson(Json j) {
@@ -666,6 +674,7 @@ class StorySettings {
       ),
       fallbackProviderId: strOrNull(j['fallbackProviderId']),
       fallbackModelId: strOrNull(j['fallbackModelId']),
+      dailyTokenBudget: intOr(j['dailyTokenBudget'], 0).clamp(0, 100000000),
     );
   }
 

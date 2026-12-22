@@ -1670,6 +1670,27 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               value: settings.enableDirector,
               onChanged: (bool value) => _commit(settings.copyWith(enableDirector: value)),
             ),
+            ListTile(
+              dense: true,
+              title: Text(strings['settings.dailyTokenBudget']),
+              subtitle: Text(
+                settings.dailyTokenBudget <= 0
+                    ? strings['settings.dailyTokenBudgetOff']
+                    : strings.t('settings.dailyTokenBudgetValue', <String, Object?>{
+                        'n': settings.dailyTokenBudget,
+                      }),
+              ),
+              trailing: const Icon(Icons.edit_outlined, size: 18),
+              onTap: () => _editModelOverride(
+                title: strings['settings.dailyTokenBudget'],
+                current: settings.dailyTokenBudget > 0 ? '${settings.dailyTokenBudget}' : null,
+                strings: strings,
+                hint: strings['settings.dailyTokenBudgetHint'],
+                apply: (String? value) => _commit(settings.copyWith(
+                  dailyTokenBudget: int.tryParse((value ?? '').trim()) ?? 0,
+                )),
+              ),
+            ),
             SwitchListTile(
               title: Text(strings['settings.utilityModel']),
               subtitle: Text(strings['settings.utilityModelHint']),

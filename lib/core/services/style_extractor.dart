@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
+
 import '../../data/adapters/text_generation.dart';
 import '../domain/provider.dart';
 import '../domain/story.dart';
@@ -52,6 +54,25 @@ class StyleExtractor {
 
     final String userContent = '以下是范文：\n\n${_clipSample(sample)}';
     final String model = story.settings.modelId ?? provider.defaultModel;
+    // Exact-input cache for this deterministic extraction: identical sample +
+    // provider/model returns the previously parsed model JSON locally without
+    // another outbound call or audit entry.
+    final String cacheKey = 'cache.styleExtract.${sha256.convert(utf8.encode(<String>[
+          'v1',
+          provider.id,
+          model,
+          _instruction,
+          userContent,
+          name?.trim() ?? '',
+        ].join('\u0001')))}';
+    final String? cachedRaw = runtime.settings.get(cacheKey);
+    if (cachedRaw != null && cachedRaw.trim().isNotEmpty) {
+      try {
+        return _profileFrom(_decodeObject(cachedRaw), storyId: storyId, explicitName: name);
+      } on Object {
+        runtime.settings.remove(cacheKey);
+      }
+    }
 
     // Audit before sending: the sample is already about to leave the device, so
     // even a failed call must leave a trace of what was shared.
@@ -83,7 +104,13 @@ class StyleExtractor {
     if (raw.isEmpty) {
       throw AppException(FailureKind.invalidOutput, '模型没有返回文风内容');
     }
-    return _profileFrom(_decodeObject(raw), storyId: storyId, explicitName: name);
+    final StyleProfile profile = _profileFrom(_decodeObject(raw), storyId: storyId, explicitName: name);
+    try {
+      runtime.settings.set(cacheKey, raw);
+    } on Object {
+      // Cache is best-effort; extraction still succeeds without it.
+    }
+    return profile;
   }
 
   /// Keeps the end of an over-long sample: the most recent paragraphs are the
