@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import '../clock.dart';
 import '../context/context_compiler.dart';
+import '../domain/action.dart';
 import '../domain/provider.dart';
 import '../domain/state_patch.dart';
 import '../domain/story.dart';
@@ -140,6 +141,7 @@ class AppRuntime {
   late final ModelRouter modelRouter = ModelRouter(this);
   late final NarrativeCritic critic = NarrativeCritic(this);
   late final NarrativeDirector director = NarrativeDirector(this);
+  late final ActionRegistry actionRegistry = ActionRegistry();
 
   /// Id source, injectable so tests get deterministic ids.
   final String Function() newId;

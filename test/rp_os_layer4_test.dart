@@ -424,6 +424,60 @@ void main() {
         reason: '状态变化会改变前缀哈希');
   });
 
+  test('cacheFriendly 布局：状态移出静态前缀，状态修订变化时 prefixHash 保持稳定', () {
+    final _H h = _build(AppDatabase.inMemory());
+    addTearDown(h.db.close);
+    final Story story = h.rt.stories.byId(h.storyId)!;
+    final World world = h.rt.worlds.byId(h.worldId)!;
+    CompiledPrompt compile(StoryState state, StorySettings settings) =>
+        const ContextCompiler().compile(CompileRequest(
+          story: story.copyWith(settings: settings),
+          world: world,
+          characters: h.rt.worlds.characters(h.worldId),
+          persona: h.rt.worlds.personas(h.worldId).first,
+          state: state,
+          transcript: const <Message>[],
+          playerInput: '我推开门。',
+        ));
+    final StorySettings cacheSettings =
+        story.settings.copyWith(contextLayoutMode: ContextLayoutMode.cacheFriendly);
+    final CompiledPrompt a = compile(
+      StoryState(<String, Object?>{
+        'scene': <String, Object?>{'location': '码头'},
+      }, revision: 1),
+      cacheSettings,
+    );
+    final CompiledPrompt b = compile(
+      StoryState(<String, Object?>{
+        'scene': <String, Object?>{'location': '仓库'},
+      }, revision: 2),
+      cacheSettings,
+    );
+    expect(a.trace.prefixHash, b.trace.prefixHash,
+        reason: 'cacheFriendly 下状态变化不应使静态前缀失效');
+    expect(a.messages.first.content, isNot(contains('当前世界状态（v1）')),
+        reason: '易变状态快照应移到转录之后而非静态前缀');
+    expect(b.messages.map((PromptMessage m) => m.content).join('\n'),
+        contains('当前世界状态（v2）'));
+    expect(b.messages.last.role, 'user');
+    expect(b.messages.last.content, contains('我推开门。'));
+
+    final CompiledPrompt defA = compile(
+      StoryState(<String, Object?>{
+        'scene': <String, Object?>{'location': '码头'},
+      }, revision: 1),
+      story.settings,
+    );
+    final CompiledPrompt defB = compile(
+      StoryState(<String, Object?>{
+        'scene': <String, Object?>{'location': '仓库'},
+      }, revision: 2),
+      story.settings,
+    );
+    expect(defA.trace.prefixHash, isNot(defB.trace.prefixHash),
+        reason: '默认布局保持旧行为，状态仍在静态前缀');
+  });
+
   test('contextLayoutMode 默认保持旧行为，可序列化；cacheFriendly 不破坏前缀', () {
     final StorySettings defaults = StorySettings.defaults;
     expect(defaults.contextLayoutMode, ContextLayoutMode.defaultLayout);

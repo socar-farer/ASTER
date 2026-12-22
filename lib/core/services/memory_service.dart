@@ -562,6 +562,33 @@ class MemoryService {
             meta: sceneMeta,
           );
         }
+        // Agentic-memory reflection: deterministically turn structured
+        // relationship/status changes into one concise long-term record.
+        // Never invents facts and never calls a model; deduped by content.
+        final String? reflection = _reflectionText(scene.meta);
+        if (reflection != null &&
+            runtime.memory.byStoryHash(storyId, memoryContentHash(reflection)) == null) {
+          remember(
+            storyId: storyId,
+            branchId: branchId,
+            layer: MemoryLayer.arc,
+            cognition: CognitionLayer.objective,
+            content: reflection,
+            importance: 4,
+            fromSeq: fromSeq,
+            toSeq: toSeq,
+            tags: const <String>['auto', 'reflection'],
+            meta: <String, Object?>{
+              'memoryType': 'relationship',
+              'reflection': true,
+              'confidence': 0.7,
+              'entities': sceneMeta['entities'] ?? const <String>[],
+              if (sceneMeta['relations'] != null) 'relations': sceneMeta['relations'],
+              'consolidatedFrom': chunk.map((MemoryRecord m) => m.id).toList(growable: false),
+              'validFromSeq': fromSeq,
+            },
+          );
+        }
         for (final MemoryRecord m in chunk) {
           runtime.memory.setStale(m.id, true);
         }
@@ -760,6 +787,40 @@ class MemoryService {
             if (m.sourceMessageId != null) m.sourceMessageId!,
         ],
     };
+  }
+
+  /// Concise deterministic reflection derived only from the summary's own
+  /// structured fields. Returns null when nothing changed.
+  static String? _reflectionText(Map<String, Object?> meta) {
+    final List<String> parts = <String>[];
+    final Object? relationships = meta['relationships'];
+    if (relationships is List) {
+      for (final Object? item in relationships) {
+        if (item is! Map) continue;
+        final String a = (item['a'] ?? '').toString().trim();
+        final String b = (item['b'] ?? '').toString().trim();
+        final String change = (item['change'] ?? '').toString().trim();
+        if (change.isEmpty) continue;
+        parts.add(a.isEmpty && b.isEmpty ? change : '$a ↔ $b：$change');
+        if (parts.length >= 4) break;
+      }
+    }
+    if (parts.length < 4) {
+      final Object? promises = meta['promises'];
+      if (promises is List) {
+        for (final Object? item in promises) {
+          if (item is! Map) continue;
+          final String what = (item['what'] ?? '').toString().trim();
+          if (what.isEmpty) continue;
+          final String status = (item['status'] ?? 'open').toString().trim();
+          if (status == 'open') continue;
+          parts.add('承诺「$what」：$status');
+          if (parts.length >= 4) break;
+        }
+      }
+    }
+    if (parts.isEmpty) return null;
+    return '【关系/状态变化】${parts.join('；')}';
   }
 
   /// Records a structured semantic fact with idempotency and conflict

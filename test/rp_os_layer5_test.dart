@@ -665,6 +665,8 @@ void main() {
       expect(find.text('记忆召回'), findsOneWidget);
       expect(find.text('世界书'), findsOneWidget);
       expect(find.text('状态补丁'), findsOneWidget);
+      expect(find.text('Action 契约结果'), findsOneWidget);
+      expect(find.textContaining('state.patch'), findsOneWidget);
       expect(find.text('角色提议'), findsOneWidget);
       expect(find.text('连续性检查'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -696,7 +698,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('补丁校验问题'), findsOneWidget);
-      expect(find.textContaining('missing_evidence'), findsOneWidget);
+      expect(find.textContaining('missing_evidence'), findsWidgets);
       expect(tester.takeException(), isNull);
     });
 

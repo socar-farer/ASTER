@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import '../context/cast_dossier.dart';
 import '../context/character_state.dart';
 import '../context/context_compiler.dart';
+import '../domain/action.dart';
 import '../domain/cast_proposal.dart';
 import '../domain/memory.dart';
 import '../domain/message.dart';
@@ -733,15 +734,34 @@ class StorySession {
         ? 0
         : math.max(0, firstVisibleAt.difference(turnStartedAt).inMilliseconds);
     final int totalMs = math.max(0, runtime.clock.nowUtc().difference(turnStartedAt).inMilliseconds);
+    final Map<String, Object?> actionTrace = <String, Object?>{};
     // Parsing lives inside the try below: a malformed block must fail the turn
     // instead of escaping as a raw error.
     try {
       yield const TurnStageEvent(TurnStage.validating);
+      final ActionContext actionCtx = ActionContext(
+        state: _state,
+        prose: cleanProse,
+        baseRevision: _state.revision,
+        turnId: turn.id,
+        cast: _cast,
+        personaName: _persona?.name ?? '',
+        narratorName: runtime.worlds.narrator(_story.worldId)?.name ?? '',
+      );
       // Expert mode hands state/cast extraction to the utility model: the main
       // model only writes prose, so its output never has to carry JSON blocks.
       final StatePatch patch;
       final String? castForProposals;
       if (prepped.utilityProvider == null) {
+        final ActionProposal? stateAction = runtime.actionRegistry.parseBlock(
+          tag: 'state',
+          block: stateBlock,
+          ctx: actionCtx,
+          turnId: turn.id,
+        );
+        if (stateBlock != null && stateBlock.trim().isNotEmpty) {
+          actionTrace['state'] = _actionSummary(stateAction, fallbackName: 'state.patch');
+        }
         patch = StatePatch.parseModelBlock(
           stateBlock,
           baseRevision: _state.revision,
@@ -753,8 +773,33 @@ class StorySession {
             await _utilityExtract(prepped, cleanProse, turn);
         patch = extracted.patch;
         castForProposals = extracted.castBlock;
+        actionTrace['state'] = <String, Object?>{
+          'name': 'state.patch',
+          'source': 'utility',
+          'ok': patch.ops.isNotEmpty,
+          'reason': patch.ops.isEmpty ? 'no_ops' : 'accepted',
+          'ops': patch.ops.length,
+        };
       }
-      final List<CastProposalDraft> castDrafts = _parseCastDrafts(castForProposals, cleanProse);
+      final ({List<CastProposalDraft> accepted, List<Map<String, Object?>> rejected}) castParsed =
+          _parseCastDrafts(castForProposals, cleanProse, turnId: turn.id);
+      if (castForProposals != null && castForProposals.trim().isNotEmpty) {
+        actionTrace['cast'] = <String, Object?>{
+          'name': 'cast.propose',
+          'ok': castParsed.accepted.isNotEmpty,
+          'accepted': castParsed.accepted.map((CastProposalDraft d) => d.name).toList(growable: false),
+          'rejected': castParsed.rejected,
+          'reason': castParsed.accepted.isNotEmpty
+              ? 'accepted'
+              : (castParsed.rejected.isNotEmpty
+                  ? (castParsed.rejected.first['code'] ?? 'rejected')
+                  : 'empty'),
+        };
+      }
+      final Map<String, Object?> traceExtraForCommit = <String, Object?>{
+        ...?traceExtra,
+        if (actionTrace.isNotEmpty) 'actions': actionTrace,
+      };
       yield const TurnStageEvent(TurnStage.committing);
       final _CommitResult result = _commitReply(
         turn: turn,
@@ -765,27 +810,51 @@ class StorySession {
         estimated: usage == null,
         speaker: speaker,
         reasoning: reasoning.toString(),
-        castDrafts: castDrafts,
+        castDrafts: castParsed.accepted,
         ttftMs: ttftMs,
         totalMs: totalMs,
-        traceExtra: traceExtra,
+        traceExtra: traceExtraForCommit,
       );
-      _applyOutlineReport(outlineBlock, result.reply.seq);
+      final Map<String, Object?>? outlineAction =
+          _applyOutlineReport(outlineBlock, result.reply.seq);
+      Map<String, Object?> fullActions = actionTrace;
+      if (outlineAction != null) {
+        fullActions = <String, Object?>{...actionTrace, 'outline': outlineAction};
+        _patchStoredTurnTrace(turn.id, <String, Object?>{'actions': fullActions});
+      }
+      final Map<String, Object?> finalTraceExtra = <String, Object?>{
+        ...?traceExtra,
+        if (fullActions.isNotEmpty) 'actions': fullActions,
+      };
       yield TurnCommitted(
         turn: turn.copyWith(
           status: TurnStatus.committed,
           appliedPatch: result.outcome.appliedPatch,
           ttftMs: ttftMs,
           totalMs: totalMs,
-          traceJson: _mergeTraceJson(turn.traceJson, traceExtra),
+          traceJson: _mergeTraceJson(turn.traceJson, finalTraceExtra),
         ),
         outcome: result.outcome,
         reply: result.reply,
       );
     } on _NeedsConfirmation catch (c) {
       // The prose already landed, so the outline report lands with it.
-      _applyOutlineReport(outlineBlock, c.reply.seq);
-      yield TurnAwaitingConfirmation(turn: c.turn, reply: c.reply);
+      final Map<String, Object?>? outlineAction =
+          _applyOutlineReport(outlineBlock, c.reply.seq);
+      Map<String, Object?> fullActions = actionTrace;
+      Map<String, Object?> finalTraceExtra = traceExtra ?? <String, Object?>{};
+      if (outlineAction != null) {
+        fullActions = <String, Object?>{...actionTrace, 'outline': outlineAction};
+        _patchStoredTurnTrace(c.turn.id, <String, Object?>{'actions': fullActions});
+      }
+      finalTraceExtra = <String, Object?>{
+        ...finalTraceExtra,
+        if (fullActions.isNotEmpty) 'actions': fullActions,
+      };
+      yield TurnAwaitingConfirmation(
+        turn: c.turn.copyWith(traceJson: _mergeTraceJson(c.turn.traceJson, finalTraceExtra)),
+        reply: c.reply,
+      );
     } on AppException catch (e) {
       _fail(turn, e);
       yield TurnFailed(e, turn: turn);
@@ -853,23 +922,79 @@ class StorySession {
 
   // ----------------------------------------------------------- cast intake
 
-  List<CastProposalDraft> _parseCastDrafts(String? block, String prose) {
+  ({List<CastProposalDraft> accepted, List<Map<String, Object?>> rejected}) _parseCastDrafts(
+    String? block,
+    String prose, {
+    String? turnId,
+  }) {
+    if (block == null || block.trim().isEmpty) {
+      return (accepted: const <CastProposalDraft>[], rejected: const <Map<String, Object?>>[]);
+    }
     if (_story.settings.characterIntakeMode == CharacterIntakeMode.off) {
-      return const <CastProposalDraft>[];
+      return (
+        accepted: const <CastProposalDraft>[],
+        rejected: <Map<String, Object?>>[
+          <String, Object?>{'code': 'intake_off', 'message': 'character intake is off'},
+        ],
+      );
     }
-    final List<CastProposalDraft> drafts = CastProposalParser.parse(block);
-    if (drafts.isEmpty) return const <CastProposalDraft>[];
-    final CastValidationResult check = CastProposalValidator.validate(
-      drafts,
-      cast: _cast,
-      prose: prose,
-      personaName: _persona?.name ?? '',
-      narratorName: runtime.worlds.narrator(_story.worldId)?.name ?? '',
+    final ActionProposal? proposal = runtime.actionRegistry.parseBlock(
+      tag: 'cast',
+      block: block,
+      ctx: ActionContext(
+        state: _state,
+        prose: prose,
+        baseRevision: _state.revision,
+        turnId: turnId,
+        cast: _cast,
+        personaName: _persona?.name ?? '',
+        narratorName: runtime.worlds.narrator(_story.worldId)?.name ?? '',
+      ),
+      turnId: turnId,
     );
-    for (final CastProposalRejection r in check.rejected) {
-      log.info('cast', 'proposal rejected (${r.code}): ${r.name} ${r.message}');
+    if (proposal == null) {
+      return (accepted: const <CastProposalDraft>[], rejected: const <Map<String, Object?>>[]);
     }
-    return check.accepted;
+    final List<Map<String, Object?>> rejected = <Map<String, Object?>>[];
+    for (final ActionIssue issue in proposal.validation.issues) {
+      if (!issue.isError) continue;
+      rejected.add(<String, Object?>{'code': issue.code, 'message': issue.message});
+      log.info('cast', 'proposal rejected (${issue.code}): ${issue.message}');
+    }
+    final Object? payload = proposal.validation.payload;
+    final List<CastProposalDraft> accepted = payload is List<CastProposalDraft>
+        ? payload
+        : const <CastProposalDraft>[];
+    return (accepted: accepted, rejected: rejected);
+  }
+
+  static Map<String, Object?> _actionSummary(
+    ActionProposal? proposal, {
+    required String fallbackName,
+  }) {
+    if (proposal == null) {
+      return <String, Object?>{'name': fallbackName, 'ok': false, 'reason': 'unregistered'};
+    }
+    return <String, Object?>{
+      'name': proposal.spec.name,
+      'ok': proposal.accepted,
+      'reason': proposal.traceReason,
+      if (proposal.validation.issues.isNotEmpty)
+        'issues': <Map<String, Object?>>[
+          for (final ActionIssue i in proposal.validation.issues)
+            <String, Object?>{
+              'severity': i.severity,
+              'code': i.code,
+              'message': i.message,
+            },
+        ],
+    };
+  }
+
+  void _patchStoredTurnTrace(String turnId, Map<String, Object?> extra) {
+    final Turn? stored = runtime.turns.byId(turnId);
+    if (stored == null) return;
+    runtime.turns.upsert(stored.copyWith(traceJson: _mergeTraceJson(stored.traceJson, extra)));
   }
 
   /// Pending cast proposals for the active branch, oldest first.
@@ -1034,8 +1159,8 @@ class StorySession {
 
   /// Outline progress is soft: a malformed report must never fail a turn whose
   /// prose already committed.
-  void _applyOutlineReport(String? block, int seq) {
-    if (block == null || block.trim().isEmpty) return;
+  Map<String, Object?>? _applyOutlineReport(String? block, int seq) {
+    if (block == null || block.trim().isEmpty) return null;
     try {
       final OutlineReportResult result = runtime.outlineService.applyReport(
         _story.id,
@@ -1046,8 +1171,26 @@ class StorySession {
       if (result.deferred.isNotEmpty) {
         log.info('outline', 'completion deferred by min-turns gate: ${result.deferred}');
       }
+      final String reason = result.appliedAny
+          ? 'applied'
+          : (result.deferred.isNotEmpty
+              ? 'deferred'
+              : (result.ignored.isNotEmpty ? 'ignored' : 'empty'));
+      return <String, Object?>{
+        'name': 'outline.report',
+        'ok': result.appliedAny,
+        'applied': result.applied,
+        'deferred': result.deferred,
+        'ignored': result.ignored,
+        'reason': reason,
+      };
     } on Object catch (e) {
       log.warn('session', 'outline report ignored: $e');
+      return <String, Object?>{
+        'name': 'outline.report',
+        'ok': false,
+        'reason': 'invalid_output',
+      };
     }
   }
 

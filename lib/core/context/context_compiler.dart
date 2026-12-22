@@ -1132,11 +1132,16 @@ class ContextCompiler {
     }
 
     final String stateText = _stateSnapshot(req);
+    final bool cacheFriendly = s.contextLayoutMode == ContextLayoutMode.cacheFriendly;
     if (stateText.isNotEmpty) {
       out.add(ContextBlock(
         section: ContextSection.stateSnapshot,
         source: 'state',
         slot: _Slot.stateSnapshot,
+        // Cache-friendly layout keeps volatile state out of the static system
+        // prefix (after the transcript) so the prefix stays byte-stable while
+        // the transcript grows append-only.
+        afterTranscript: cacheFriendly,
         text: applyMacros(stateText, ctx),
       ));
     }
@@ -1148,6 +1153,7 @@ class ContextCompiler {
         source: 'state.dynamic',
         slot: _Slot.stateSnapshot,
         order: 5,
+        afterTranscript: cacheFriendly,
         text: applyMacros(dynamicState, ctx),
         traceNote: 'active speaker state variables',
       ));
@@ -1490,6 +1496,9 @@ class ContextCompiler {
     final String examplePath = req.characters.isEmpty
         ? 'scene.weather'
         : 'characters.${req.characters.first.id}.mood';
+    final String revisionLine = req.settings.contextLayoutMode == ContextLayoutMode.cacheFriendly
+        ? '当前状态版本见下方状态快照（请以其中的 v 版本为 baseRevision）。'
+        : '当前状态版本：${req.state.revision}（请以此为 baseRevision）。';
     return '''
 如果本回合改变了世界事实（位置、伤势、物品、关系、时间、秘密揭露等），在正文之后追加一个状态块：
 
@@ -1500,7 +1509,7 @@ class ContextCompiler {
 允许的 kind：set / merge / remove / increment / append / appendUnique。
 path 只能使用字母、数字、下划线与短横线组成的层级路径。
 角色状态请使用规范前缀 `characters.<角色ID>`（例如 `characters.<id>.mood`），旧的名字路径仍可读取但不要新写。
-当前状态版本：${req.state.revision}（请以此为 baseRevision）。
+$revisionLine
 若没有事实变化，不要输出代码块。${cast.isEmpty ? '' : '\n\n$cast'}''';
   }
 

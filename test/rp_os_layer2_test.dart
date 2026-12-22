@@ -1,4 +1,6 @@
 // RP-OS 第二层：Action 契约、Scene/TurnPlan 纯逻辑、世界大纲指导故事大纲。
+import 'dart:convert';
+
 import 'package:aster_rp/core/clock.dart';
 import 'package:aster_rp/core/context/context_compiler.dart';
 import 'package:aster_rp/core/domain/action.dart';
@@ -8,6 +10,7 @@ import 'package:aster_rp/core/domain/provider.dart';
 import 'package:aster_rp/core/domain/state_patch.dart';
 import 'package:aster_rp/core/domain/story.dart';
 import 'package:aster_rp/core/domain/story_state.dart';
+import 'package:aster_rp/core/domain/turn.dart';
 import 'package:aster_rp/core/domain/world.dart';
 import 'package:aster_rp/core/failures.dart';
 import 'package:aster_rp/core/persistence/database.dart';
@@ -66,6 +69,35 @@ class _H {
   final String worldId;
   final String storyId;
   final String branchId;
+}
+
+class _ScriptedStreamAdapter implements TextAdapter {
+  _ScriptedStreamAdapter(this.text);
+  final String text;
+
+  @override
+  Stream<GenerationChunk> stream(GenerationRequest request) async* {
+    yield GenerationChunk(delta: text);
+    yield const GenerationChunk(
+      done: true,
+      finishReason: 'stop',
+      usage: TokenUsage(promptTokens: 50, completionTokens: 20),
+    );
+  }
+
+  @override
+  Future<GenerationResult> complete(GenerationRequest request) async => GenerationResult(
+        text: text,
+        finishReason: 'stop',
+        model: request.model,
+        usage: const TokenUsage(promptTokens: 50, completionTokens: 20),
+      );
+
+  @override
+  Future<bool> ping() async => true;
+
+  @override
+  void cancelCurrent() {}
 }
 
 const String _worldOutline = '第一阶段：雨夜命案；第二阶段：码头工会的秘密；第三阶段：真凶浮现。';
@@ -290,6 +322,113 @@ void main() {
       final TurnPlan plan = orchestrator.planTurn(snapshot: snap);
       expect(plan.contextCategories, contains('outputContract'));
       expect(plan.contextCategories, contains('stateContract'));
+    });
+  });
+
+  group('Action 契约写入 trace', () {
+    test('state/cast/outline 接受与拒绝原因进入 Turn.traceJson', () async {
+      // 用流式脚本：正文 + state + outline + cast
+      final _ScriptedStreamAdapter scripted = _ScriptedStreamAdapter(
+        '正文。\n'
+        '```state\n{"ops":[{"kind":"set","path":"scene.weather","value":"雨","reason":"下雨","evidence":"正文"}]}\n```\n'
+        '```outline\n{"done":[1]}\n```\n'
+        '```cast\n{"create":[{"name":"阿海","evidence":"正文"}]}\n```',
+      );
+      final AppRuntime rt = AppRuntime.fromDatabase(
+        AppDatabase.inMemory(),
+        clock: FixedClock(_t0),
+        secrets: MemorySecretStore(),
+        newId: _Ids().call,
+        textAdapterOverride: (ProviderProfile _) => scripted,
+      );
+      addTearDown(rt.close);
+      final String worldId = rt.newId();
+      rt.worlds.upsert(World(
+        id: worldId,
+        title: '雾港',
+        premise: '雨夜',
+        setting: '1927',
+        rules: '',
+        tone: '',
+        createdAt: _t0,
+        updatedAt: _t0,
+      ));
+      final String personaId = rt.newId();
+      rt.worlds.upsertPersona(Persona(id: personaId, worldId: worldId, name: '沈默'));
+      final String storyId = rt.newId();
+      final String branchId = rt.newId();
+      rt.stories.create(
+        Story(
+          id: storyId,
+          worldId: worldId,
+          title: '第三个雨夜',
+          personaId: personaId,
+          activeBranchId: branchId,
+          createdAt: _t0,
+          updatedAt: _t0,
+          settings: const StorySettings(summarizeEveryTurns: 0),
+        ),
+        Branch(id: branchId, storyId: storyId, name: '主线', isMain: true, createdAt: _t0),
+      );
+      rt.states.insertSnapshot(
+        id: rt.newId(),
+        storyId: storyId,
+        branchId: branchId,
+        version: 0,
+        seq: 0,
+        state: StoryState(<String, Object?>{'scene': <String, Object?>{'location': '码头'}}),
+        createdAt: _t0,
+      );
+      final String providerId = rt.newId();
+      rt.providers.upsert(
+        ProviderProfile(
+          id: providerId,
+          name: 'fake',
+          kind: ProviderKind.openAiCompatible,
+          baseUrl: 'https://example.invalid/v1',
+          defaultModel: 'fake-1',
+          contextWindow: 16000,
+          enabled: true,
+          createdAt: _t0,
+          updatedAt: _t0,
+        ),
+        at: _t0,
+      );
+      rt.stories.updateSettings(
+        storyId,
+        rt.stories.byId(storyId)!.settings.copyWith(providerId: providerId, modelId: 'fake-1'),
+      );
+      rt.auth.setGrant(
+        storyId: storyId,
+        providerId: providerId,
+        category: DataCategory.chat,
+        allowed: true,
+        at: _t0,
+      );
+      rt.outlineService.replaceNodes(storyId, const <OutlineNodeDraft>[
+        (title: '开端', detail: ''),
+      ]);
+      final StorySession session = StorySession(rt, story: rt.stories.byId(storyId)!)..load();
+      final List<TurnEvent> events = await session.send('我推开门。').toList();
+      expect(events.last, isA<TurnCommitted>());
+      final Turn turn = rt.turns.recent(branchId, limit: 1).single;
+      final Map<String, Object?> trace =
+          (jsonDecode(turn.traceJson) as Map).cast<String, Object?>();
+      final Map<String, Object?> actions =
+          (trace['actions']! as Map).cast<String, Object?>();
+      final Map<String, Object?> stateAction =
+          (actions['state']! as Map).cast<String, Object?>();
+      expect(stateAction['ok'], isTrue);
+      expect(stateAction['name'], 'state.patch');
+      final Map<String, Object?> castAction =
+          (actions['cast']! as Map).cast<String, Object?>();
+      expect(castAction['ok'], isTrue);
+      expect(castAction['accepted'], <String>['阿海']);
+      final Map<String, Object?> outlineAction =
+          (actions['outline']! as Map).cast<String, Object?>();
+      expect(outlineAction['ok'], isTrue);
+      expect(outlineAction['applied'], <int>[1]);
+      expect(rt.outlineService.nodes(storyId).single.status, OutlineNodeStatus.done);
     });
   });
 

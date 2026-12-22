@@ -80,6 +80,7 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
     final List<CastProposal> proposals = runtime.castProposals.forTurn(turn.id);
     final List<PatchIssue> storedIssues = _storedPatchIssues(runtime, turn.id);
     final Map<String, Object?>? fallbackInfo = _fallbackInfo(turn.traceJson);
+    final Map<String, Object?> actionsInfo = _actionsInfo(turn.traceJson);
     final StorySession? session = story == null ? null : (StorySession(runtime, story: story)..load());
     if (_criticFuture == null && session != null) {
       _criticFuture = runtime.critic.review(
@@ -237,6 +238,12 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
                 color: issue.isError ? scheme.error : null,
               ),
           ],
+          if (actionsInfo.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 12),
+            _sectionTitle(context, s['play.diagActions']),
+            for (final MapEntry<String, Object?> entry in actionsInfo.entries)
+              _actionRow(context, entry.key, entry.value),
+          ],
           const SizedBox(height: 12),
           _sectionTitle(context, s['play.diagCast']),
           if (proposals.isEmpty)
@@ -284,6 +291,57 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
         ],
       ),
     );
+  }
+
+  Widget _actionRow(BuildContext context, String key, Object? raw) {
+    final Map<String, Object?> data = raw is Map
+        ? raw.map((Object? k, Object? v) => MapEntry(k.toString(), v))
+        : <String, Object?>{};
+    final String name = (data['name'] ?? key).toString();
+    final bool ok = data['ok'] == true;
+    final String reason = (data['reason'] ?? '').toString();
+    final List<String> details = <String>[
+      if (reason.isNotEmpty) reason,
+      if (data['accepted'] is List && (data['accepted']! as List).isNotEmpty)
+        'accepted: ${(data['accepted']! as List).join(', ')}',
+      if (data['applied'] is List && (data['applied']! as List).isNotEmpty)
+        'applied: ${(data['applied']! as List).join(', ')}',
+      if (data['deferred'] is List && (data['deferred']! as List).isNotEmpty)
+        'deferred: ${(data['deferred']! as List).join(', ')}',
+    ];
+    if (data['issues'] is List) {
+      for (final Object? issue in data['issues']! as List) {
+        if (issue is Map) {
+          details.add('${issue['severity'] ?? ''}:${issue['code'] ?? ''} ${issue['message'] ?? ''}'.trim());
+        }
+      }
+    }
+    if (data['rejected'] is List) {
+      for (final Object? rej in data['rejected']! as List) {
+        if (rej is Map) {
+          details.add('${rej['code'] ?? ''}: ${rej['message'] ?? ''}'.trim());
+        }
+      }
+    }
+    return _row(
+      context,
+      title: '$key · $name  [${ok ? 'ok' : 'not_applied'}]',
+      subtitle: details.join(' · '),
+      color: ok ? null : Theme.of(context).colorScheme.error,
+    );
+  }
+
+  Map<String, Object?> _actionsInfo(String rawTraceJson) {
+    if (rawTraceJson.trim().isEmpty) return const <String, Object?>{};
+    try {
+      final Object? decoded = jsonDecode(rawTraceJson);
+      if (decoded is! Map) return const <String, Object?>{};
+      final Object? actions = decoded['actions'];
+      if (actions is! Map) return const <String, Object?>{};
+      return actions.map((Object? k, Object? v) => MapEntry(k.toString(), v));
+    } on FormatException {
+      return const <String, Object?>{};
+    }
   }
 
   Map<String, Object?>? _fallbackInfo(String rawTraceJson) {

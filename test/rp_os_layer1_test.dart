@@ -398,6 +398,61 @@ void main() {
       expect(forOther.map((MemoryRecord m) => m.id), isNot(contains(own.id)));
     });
 
+    test('滚动摘要生成确定性反思记录（关系/状态变化），重复滚动不重复写入', () async {
+      final _H h = _build(AppDatabase.inMemory());
+      addTearDown(h.db.close);
+      h.adapter.completeText = '''
+```memory
+{
+  "summary": "林合把钥匙交给玩家，并约定明晚一起去仓库。",
+  "events": [],
+  "facts": [],
+  "promises": [{"who": "林合", "to": "玩家", "what": "明晚一起去仓库", "status": "fulfilled"}],
+  "foreshadowing": [],
+  "relationships": [{"a": "林合", "b": "玩家", "change": "开始合作", "evidence": "交出钥匙"}],
+  "knowledge": [],
+  "openQuestions": [],
+  "quotes": []
+}
+```''';
+      final MemoryService service = MemoryService(h.rt);
+      for (int i = 1; i <= 4; i += 1) {
+        service.remember(
+          storyId: h.storyId,
+          branchId: h.branchId,
+          layer: MemoryLayer.immediate,
+          cognition: CognitionLayer.objective,
+          content: '沈默：第 $i 句\n林合：第 $i 句回复',
+          importance: 2,
+          fromSeq: i * 2 - 1,
+          toSeq: i * 2,
+          sourceTurnId: 't$i',
+        );
+      }
+      final StorySession session = h.session();
+      await service.maybeRoll(session: session, uptoSeq: 8, forceEveryTurns: 4);
+      List<MemoryRecord> reflections = h.rt.memory
+          .all(h.storyId, layer: MemoryLayer.arc, includeStale: false)
+          .where((MemoryRecord m) => m.tags.contains('reflection'))
+          .toList();
+      expect(reflections.length, 1);
+      final MemoryRecord reflection = reflections.single;
+      expect(reflection.content, contains('关系/状态变化'));
+      expect(reflection.content, contains('林合'));
+      expect(reflection.content, contains('开始合作'));
+      expect(reflection.meta['memoryType'], 'relationship');
+      expect(reflection.meta['reflection'], isTrue);
+      expect(reflection.metaEntities, contains('林合'));
+      expect(reflection.metaRelations, isNotEmpty);
+
+      await service.maybeRoll(session: session, uptoSeq: 8, forceEveryTurns: 4);
+      reflections = h.rt.memory
+          .all(h.storyId, layer: MemoryLayer.arc, includeStale: false)
+          .where((MemoryRecord m) => m.tags.contains('reflection'))
+          .toList();
+      expect(reflections.length, 1, reason: '重复滚动不得重复生成同一条反思记录');
+    });
+
     test('冲突 supersede 与幂等：同 conflictKey 新事实替代旧事实，重复写入不产生重复行', () {
       final _H h = _build(AppDatabase.inMemory());
       addTearDown(h.db.close);
