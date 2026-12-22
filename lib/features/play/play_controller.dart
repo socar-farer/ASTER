@@ -166,6 +166,7 @@ class PlayController extends StateNotifier<PlayState> {
   StreamSubscription<Object?>? _sub;
   bool _disposed = false;
   bool _rolling = false;
+  final Set<String> _criticInFlight = <String>{};
 
   // Streaming deltas are coalesced into ~30fps state updates. Rebuilding the
   // message list per token (and re-concatenating the whole prose each time)
@@ -427,9 +428,11 @@ class PlayController extends StateNotifier<PlayState> {
         switch (event) {
           case final GroupPlanEvent event:
             final SpeakerPlan plan = event.plan;
+            final String speakers = plan.speakers.map((Character c) => c.name).join(' → ');
+            final String goal = event.scenePlan?.goal.trim() ?? '';
             state = state.copyWith(
               speakers: plan.speakers.map((Character c) => c.name).toList(growable: false),
-              info: plan.speakers.map((Character c) => c.name).join(' → '),
+              info: goal.isEmpty ? speakers : '$speakers · $goal',
             );
           case final GroupTurnEvent turn:
             _onEvent(turn.event, speaker: turn.speaker);
@@ -579,6 +582,47 @@ class PlayController extends StateNotifier<PlayState> {
     _refreshCastProposals();
   }
 
+  Future<void> acceptAllCastProposals() async {
+    final StorySession? session = state.session;
+    if (session == null) return;
+    final List<CastProposal> pending = List<CastProposal>.of(state.castProposals);
+    if (pending.isEmpty) return;
+    final List<String> accepted = <String>[];
+    final List<String> failed = <String>[];
+    for (final CastProposal proposal in pending) {
+      try {
+        final Character created = session.acceptCastProposal(proposal.id);
+        accepted.add(created.name);
+      } on AppException catch (e) {
+        failed.add('${proposal.draft.name}: ${e.message}');
+      }
+    }
+    _refreshCastProposals();
+    if (accepted.isNotEmpty) {
+      ref.read(dataRevisionProvider.notifier).state++;
+      state = state.copyWith(
+        info: ref.read(stringsProvider).t(
+          'play.castAccepted',
+          <String, Object?>{'name': accepted.join('、')},
+        ),
+      );
+    }
+    if (failed.isNotEmpty) {
+      state = state.copyWith(
+        error: AppException(FailureKind.badRequest, failed.join('; ')),
+      );
+    }
+  }
+
+  void dismissAllCastProposals() {
+    final StorySession? session = state.session;
+    if (session == null) return;
+    for (final CastProposal proposal in List<CastProposal>.of(state.castProposals)) {
+      session.dismissCastProposal(proposal.id);
+    }
+    _refreshCastProposals();
+  }
+
   Future<void> _afterCommit() async {
     final StorySession? session = state.session;
     if (session == null) return;
@@ -600,6 +644,12 @@ class PlayController extends StateNotifier<PlayState> {
       }
     }
 
+    // Optional LLM critic: only when the reader explicitly enabled it, only
+    // after the turn already committed, and never blocking the transcript or
+    // suggestions. The result is appended to the stored turn trace so the
+    // read-only diagnostics panel never needs to call a model.
+    unawaited(_runOptionalCritic(session));
+
     try {
       await Future.wait<void>(<Future<void>>[
         roll(),
@@ -610,6 +660,27 @@ class PlayController extends StateNotifier<PlayState> {
       // Optional post-commit work must never break play.
     } finally {
       if (!_disposed) state = state.copyWith(busy: false);
+    }
+  }
+
+  Future<void> _runOptionalCritic(StorySession session) async {
+    final Turn? turn = state.lastTurn;
+    if (turn == null || !session.story.settings.enableCritic) return;
+    if (!_criticInFlight.add(turn.id)) return;
+    try {
+      final AppRuntime runtime = ref.read(runtimeProvider);
+      final Message? reply = turn.messageIds.isEmpty
+          ? null
+          : runtime.messages.byId(turn.messageIds.last);
+      if (reply == null) return;
+      final Character? speaker = reply.characterId == null
+          ? null
+          : runtime.worlds.characterById(reply.characterId!);
+      await session.reviewOptionalCritic(turn: turn, reply: reply, speaker: speaker);
+    } on Object catch (e) {
+      ref.read(runtimeProvider).log.warn('critic', 'post-commit critic skipped: $e');
+    } finally {
+      _criticInFlight.remove(turn.id);
     }
   }
 
@@ -735,6 +806,7 @@ class PlayController extends StateNotifier<PlayState> {
           clearAnchor: true,
           clearSpeaker: true,
         );
+        _refreshCastProposals();
         return;
       }
     }
@@ -780,6 +852,7 @@ class PlayController extends StateNotifier<PlayState> {
       busy: false,
       streaming: '',
       streamingReasoning: '',
+      clearStage: true,
       clearSpeaker: true,
     );
   }
@@ -791,10 +864,12 @@ class PlayController extends StateNotifier<PlayState> {
     state = state.copyWith(busy: true, clearError: true);
     try {
       await session.confirmPatch(pending);
+      final Turn? applied = ref.read(runtimeProvider).turns.byId(pending.id);
       state = state.copyWith(
         messages: session.recent(limit: 120),
         clearPending: true,
         clearProposal: true,
+        lastTurn: applied ?? state.lastTurn,
         busy: false,
         info: ref.read(stringsProvider)['play.stateUpdated'],
       );
@@ -830,6 +905,7 @@ class PlayController extends StateNotifier<PlayState> {
         clearAnchor: true,
         suggestions: const <String>[],
       );
+      _refreshCastProposals();
     } on AppException catch (e) {
       state = state.copyWith(error: e);
     } finally {
@@ -845,6 +921,7 @@ class PlayController extends StateNotifier<PlayState> {
     try {
       session.editMessage(id, text);
       state = state.copyWith(messages: _windowFor(session));
+      _refreshCastProposals();
     } on AppException catch (e) {
       state = state.copyWith(error: e);
     } finally {
@@ -889,6 +966,7 @@ class PlayController extends StateNotifier<PlayState> {
     try {
       session.deleteMessage(id);
       state = state.copyWith(messages: _windowFor(session));
+      _refreshCastProposals();
     } on AppException catch (e) {
       state = state.copyWith(error: e);
     } finally {
@@ -903,6 +981,7 @@ class PlayController extends StateNotifier<PlayState> {
     try {
       session.restoreMessage(id);
       state = state.copyWith(messages: _windowFor(session));
+      _refreshCastProposals();
     } on AppException catch (e) {
       state = state.copyWith(error: e);
     } finally {
@@ -988,6 +1067,7 @@ class PlayController extends StateNotifier<PlayState> {
         awayCharacterIds: const <String>{},
         info: s.t('branch.switched', <String, Object?>{'name': branch.name}),
       );
+      _refreshCastProposals();
       ref.read(dataRevisionProvider.notifier).state++;
     } on AppException catch (e) {
       state = state.copyWith(error: e);
@@ -1003,6 +1083,7 @@ class PlayController extends StateNotifier<PlayState> {
     if (session == null) return;
     session.load();
     state = state.copyWith(messages: _windowFor(session));
+    _refreshCastProposals();
   }
 
   /// Switches one assistant message to candidate [index]. The session moves the
@@ -1015,6 +1096,7 @@ class PlayController extends StateNotifier<PlayState> {
     try {
       await session.swipeTo(messageId, index);
       state = state.copyWith(messages: session.recent(limit: 120));
+      _refreshCastProposals();
       return session.headVersion;
     } on AppException catch (e) {
       state = state.copyWith(error: e);
@@ -1078,6 +1160,7 @@ class PlayController extends StateNotifier<PlayState> {
         segments: segments,
       );
       state = state.copyWith(messages: session.recent(limit: 120));
+      _refreshCastProposals();
     } on AppException catch (e) {
       state = state.copyWith(error: e);
     } finally {
@@ -1110,6 +1193,7 @@ class PlayController extends StateNotifier<PlayState> {
     if (session == null) return;
     session.load();
     state = state.copyWith(messages: session.recent(limit: 120));
+    _refreshCastProposals();
   }
 
   /// Shows a window around [seq] instead of the live tail, for search hits.
@@ -1140,6 +1224,7 @@ class PlayController extends StateNotifier<PlayState> {
       hasOlder: tail.length >= 120,
       clearAnchor: true,
     );
+    _refreshCastProposals();
   }
 
   Future<Branch?> fork(int seq, String name) async {
@@ -1154,6 +1239,7 @@ class PlayController extends StateNotifier<PlayState> {
           <String, Object?>{'seq': seq, 'name': branch.name},
         ),
       );
+      _refreshCastProposals();
       return branch;
     } on AppException catch (e) {
       state = state.copyWith(error: e);

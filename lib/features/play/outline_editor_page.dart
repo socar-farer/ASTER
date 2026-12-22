@@ -124,18 +124,26 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
     final Story? story = _story;
     if (story == null) return;
     try {
-      final List<OutlineNodeDraft> drafts;
       if (ai) {
         setState(() => _busy = true);
-        drafts = await _service.aiSplit(story, text);
+        final List<OutlinePlanNode> plan = await _service.aiSplitPlan(story, text);
+        if (!mounted) return;
+        _service.setText(widget.storyId, text);
+        _service.replaceNodesFromPlan(
+          widget.storyId,
+          plan,
+          source: kOutlineSourceAi,
+        );
+        _reload();
+        _toast(s.t('outline.splitDone', <String, Object?>{'n': plan.length}));
       } else {
-        drafts = OutlineService.splitText(text);
+        final List<OutlineNodeDraft> drafts = OutlineService.splitText(text);
+        if (!mounted) return;
+        _service.setText(widget.storyId, text);
+        _service.replaceNodes(widget.storyId, drafts);
+        _reload();
+        _toast(s.t('outline.splitDone', <String, Object?>{'n': drafts.length}));
       }
-      if (!mounted) return;
-      _service.setText(widget.storyId, text);
-      _service.replaceNodes(widget.storyId, drafts);
-      _reload();
-      _toast(s.t('outline.splitDone', <String, Object?>{'n': drafts.length}));
     } on AppException catch (e) {
       _toast(e.message);
     } finally {
@@ -510,13 +518,20 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
                         children: <Widget>[
                           if (node.detail.isNotEmpty)
                             Text(node.detail, maxLines: 3, overflow: TextOverflow.ellipsis),
-                          if (node.worldRef.isNotEmpty)
+                          if (node.worldRef.isNotEmpty ||
+                              (node.source != kOutlineSourceManual &&
+                                  _worldOutline.isNotEmpty &&
+                                  node.worldRef.isEmpty))
                             Padding(
                               padding: const EdgeInsets.only(top: 2),
                               child: Text(
-                                '${s['play.outlineWorldCard']}: ${node.worldRef}',
+                                node.worldRef.isEmpty
+                                    ? s['play.outlineNoWorldRef']
+                                    : '${s['play.outlineWorldCard']}: ${node.worldRef}',
                                 style: theme.textTheme.labelSmall?.copyWith(
-                                  color: theme.colorScheme.primary,
+                                  color: node.worldRef.isEmpty
+                                      ? theme.colorScheme.error
+                                      : theme.colorScheme.primary,
                                 ),
                               ),
                             ),

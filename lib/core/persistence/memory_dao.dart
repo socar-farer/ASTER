@@ -297,12 +297,21 @@ class MemoryDao {
     return rows.map(MemoryRecord.fromRow).toList(growable: false);
   }
 
-  /// Story-scoped record with the same normalised content, if any. Used to
-  /// keep fact/summary writes idempotent under retries.
-  MemoryRecord? byStoryHash(String storyId, String contentHash) {
+  /// Active story-scoped record with the same normalised content, if any. Used
+  /// to keep fact/summary/reflection writes idempotent under retries without
+  /// matching stale or superseded history.
+  MemoryRecord? byStoryHash(String storyId, String contentHash, {String? branchId}) {
     final Map<String, Object?>? row = db.queryOne(
-      'SELECT * FROM memory_records WHERE story_id = ? AND scope = ? AND content_hash = ? LIMIT 1',
-      <Object?>[storyId, MemoryScope.story.name, contentHash],
+      'SELECT * FROM memory_records WHERE story_id = ? AND scope = ? AND content_hash = ? '
+      "AND stale = 0 AND status != 'superseded' "
+      '${branchId == null ? '' : 'AND (branch_id = ? OR branch_id IS NULL) '}'
+      'LIMIT 1',
+      <Object?>[
+        storyId,
+        MemoryScope.story.name,
+        contentHash,
+        if (branchId != null) branchId,
+      ],
     );
     return row == null ? null : MemoryRecord.fromRow(row);
   }

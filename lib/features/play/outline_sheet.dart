@@ -204,7 +204,11 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
     final StoryOutline? outline = _service.outline(widget.storyId);
     final String merged = '${outline?.text.trim() ?? ''}\n\n$text'.trim();
     _service.setText(widget.storyId, merged);
-    _service.appendNodes(widget.storyId, OutlineService.splitText(text));
+    _service.appendNodes(
+      widget.storyId,
+      OutlineService.splitText(text),
+      source: kOutlineSourceAi,
+    );
     _reload();
     _toast(s['outline.sequelAdded']);
   }
@@ -610,7 +614,7 @@ class _WorldOutlinePreviewDialogState extends State<WorldOutlinePreviewDialog> {
           ),
         FilledButton(
           onPressed: () => Navigator.of(context).pop(WorldPlanOutcome(nodes: _nodes(), replace: true)),
-          child: Text(s['play.outlineReplace']),
+          child: Text(widget.hasExisting ? s['play.outlineReplace'] : s['common.confirm']),
         ),
       ],
     );

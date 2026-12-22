@@ -244,45 +244,62 @@ class _WorldEditorPageState extends ConsumerState<WorldEditorPage> {
                   )
                 else
                   for (final Character c in _characters)
-                    Card(
-                      margin: const EdgeInsets.only(bottom: 8),
-                      child: ListTile(
-                        leading: ClipOval(
-                          child: SizedBox(
-                            width: 32,
-                            height: 32,
-                            child: ArtBox(
-                              path: c.avatarPath,
-                              seed: c.id,
-                              label: c.name,
+                    Builder(builder: (BuildContext context) {
+                      final Map<String, Object?>? intake = c.extra['aiIntake'] is Map
+                          ? (c.extra['aiIntake']! as Map)
+                              .map((Object? k, Object? v) => MapEntry(k.toString(), v))
+                          : null;
+                      final String sourceId = (intake?['sourceStoryId'] ?? '').toString();
+                      final String sourceTitle = sourceId.isEmpty
+                          ? ''
+                          : (ref.read(runtimeProvider).stories.byId(sourceId)?.title ?? '');
+                      final String evidence = (intake?['evidence'] ?? '').toString().trim();
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        child: ListTile(
+                          leading: ClipOval(
+                            child: SizedBox(
+                              width: 32,
+                              height: 32,
+                              child: ArtBox(
+                                path: c.avatarPath,
+                                seed: c.id,
+                                label: c.name,
+                              ),
                             ),
                           ),
+                          title: Text(c.name),
+                          subtitle: Text(<String>[
+                            if (c.role.isNotEmpty) c.role,
+                            s.t('world.importanceShort', <String, Object?>{'n': c.importance}),
+                            if (c.aliases.isNotEmpty) c.aliases.take(2).join(' / '),
+                            if (intake != null)
+                              <String>[
+                                s['card.aiIntake'],
+                                if (sourceTitle.isNotEmpty) sourceTitle,
+                                if (evidence.isNotEmpty)
+                                  '“${evidence.length > 24 ? '${evidence.substring(0, 24)}…' : evidence}”',
+                              ].join(' · '),
+                          ].join(' · ')),
+                          onTap: () => _editCharacter(c),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              IconButton(
+                                tooltip: s['char.speech.open'],
+                                icon: const Icon(Icons.record_voice_over_outlined, size: 20),
+                                onPressed: () => _editSpeechExamples(c),
+                              ),
+                              IconButton(
+                                tooltip: s['world.deleteCharacter'],
+                                icon: const Icon(Icons.delete_outline, size: 20),
+                                onPressed: () => _deleteCharacter(c),
+                              ),
+                            ],
+                          ),
                         ),
-                        title: Text(c.name),
-                        subtitle: Text(<String>[
-                          if (c.role.isNotEmpty) c.role,
-                          s.t('world.importanceShort', <String, Object?>{'n': c.importance}),
-                          if (c.aliases.isNotEmpty) c.aliases.take(2).join(' / '),
-                          if (c.extra['aiIntake'] is Map) s['card.aiIntake'],
-                        ].join(' · ')),
-                        onTap: () => _editCharacter(c),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            IconButton(
-                              tooltip: s['char.speech.open'],
-                              icon: const Icon(Icons.record_voice_over_outlined, size: 20),
-                              onPressed: () => _editSpeechExamples(c),
-                            ),
-                            IconButton(
-                              tooltip: s['world.deleteCharacter'],
-                              icon: const Icon(Icons.delete_outline, size: 20),
-                              onPressed: () => _deleteCharacter(c),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
+                      );
+                    }),
               ],
             ),
     );
@@ -485,6 +502,8 @@ class _WorldEditorPageState extends ConsumerState<WorldEditorPage> {
         status: existing?.status ?? EntityStatus.active,
         avatarPath: avatarPath,
         speechExamples: existing?.speechExamples ?? const <String>[],
+        themeColor: existing?.themeColor,
+        identityId: existing?.identityId,
         importance: importance,
         aliases: _lines(aliases.text.replaceAll(RegExp(r'[,，、;；]'), '\n')),
         extra: existing?.extra ?? const <String, Object?>{},

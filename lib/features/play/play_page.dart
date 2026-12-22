@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:collection/collection.dart';
@@ -628,7 +629,27 @@ class _PlayPageState extends ConsumerState<PlayPage> {
               onApply: controller.applyPending,
               onDiscard: controller.discardPending,
             ),
-          if (state.castProposals.isNotEmpty)
+          if (state.castProposals.isNotEmpty) ...<Widget>[
+            if (state.castProposals.length > 1)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 12, 0),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: <Widget>[
+                    TextButton(
+                      style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+                      onPressed: controller.dismissAllCastProposals,
+                      child: Text(s['play.castDismissAll']),
+                    ),
+                    const SizedBox(width: 4),
+                    FilledButton.tonal(
+                      style: FilledButton.styleFrom(minimumSize: const Size(44, 44)),
+                      onPressed: () => unawaited(controller.acceptAllCastProposals()),
+                      child: Text(s['play.castAcceptAll']),
+                    ),
+                  ],
+                ),
+              ),
             for (final CastProposal proposal in state.castProposals)
               PendingCastCard(
                 key: ValueKey<String>(proposal.id),
@@ -639,6 +660,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
                 ),
                 onDismiss: () => controller.dismissCastProposal(proposal.id),
               ),
+          ],
           // Suggestions come from a live turn, so on a fresh story with no
           // provider they would be buttons that cannot do anything.
           if (state.suggestions.isNotEmpty &&
@@ -1816,6 +1838,9 @@ class PendingPatchCard extends StatelessWidget {
     final ColorScheme scheme = Theme.of(context).colorScheme;
     final ThemeData theme = Theme.of(context);
     final List<PatchOp> ops = turn?.patch.ops ?? const <PatchOp>[];
+    final List<Map<String, Object?>> issues = _patchIssues(turn);
+    final bool hasBlockingIssue =
+        issues.any((Map<String, Object?> issue) => issue['severity'] == 'error');
     final Map<String, List<PatchOp>> grouped = <String, List<PatchOp>>{};
     for (final PatchOp op in ops) {
       final List<String> parts = splitPath(op.path);
@@ -1895,6 +1920,22 @@ class PendingPatchCard extends StatelessWidget {
                   ),
             ),
           ],
+          if (issues.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 6),
+            for (final Map<String, Object?> issue in issues)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text(
+                  '${issue['severity'] ?? 'warning'} · ${issue['code'] ?? 'validation'}: '
+                  '${issue['message'] ?? ''}',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: issue['severity'] == 'error'
+                        ? scheme.error
+                        : scheme.onTertiaryContainer.withValues(alpha: 0.85),
+                  ),
+                ),
+              ),
+          ],
           const SizedBox(height: 10),
           Row(
             mainAxisAlignment: MainAxisAlignment.end,
@@ -1902,7 +1943,7 @@ class PendingPatchCard extends StatelessWidget {
               TextButton(onPressed: onDiscard, child: Text(strings['play.discardPatch'])),
               const SizedBox(width: 8),
               FilledButton.tonal(
-                onPressed: onApply,
+                onPressed: hasBlockingIssue ? null : onApply,
                 child: Text(strings['play.applyPatch']),
               ),
             ],
@@ -1910,6 +1951,25 @@ class PendingPatchCard extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  List<Map<String, Object?>> _patchIssues(Turn? turn) {
+    if (turn == null || turn.traceJson.trim().isEmpty) return const <Map<String, Object?>>[];
+    try {
+      final Object? decoded = jsonDecode(turn.traceJson);
+      if (decoded is! Map) return const <Map<String, Object?>>[];
+      final Object? validation = decoded['patchValidation'];
+      if (validation is! Map) return const <Map<String, Object?>>[];
+      final Object? issues = validation['issues'];
+      if (issues is! List) return const <Map<String, Object?>>[];
+      return <Map<String, Object?>>[
+        for (final Object? entry in issues)
+          if (entry is Map)
+            entry.map((Object? k, Object? v) => MapEntry(k.toString(), v)),
+      ];
+    } on FormatException {
+      return const <Map<String, Object?>>[];
+    }
   }
 
   Widget _opRow(BuildContext context, PatchOp op) {
@@ -2009,7 +2069,8 @@ class PendingCastCard extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            '${d.name}${d.role.isEmpty ? '' : ' · ${d.role}'} · ${d.importance}/5',
+            '${d.name}${d.role.isEmpty ? '' : ' · ${d.role}'} · '
+            '${strings.t('world.importanceShort', <String, Object?>{'n': '${d.importance}'})}',
             style: theme.textTheme.bodyMedium?.copyWith(
               color: scheme.onSecondaryContainer,
               fontWeight: FontWeight.w600,
@@ -2025,16 +2086,56 @@ class PendingCastCard extends StatelessWidget {
                 style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSecondaryContainer),
               ),
             ),
-          if (d.evidence.isNotEmpty)
+          if (d.appearance.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 4),
               child: Text(
-                '“${d.evidence}”',
+                '${strings['card.appearance']}: ${d.appearance}',
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSecondaryContainer.withValues(alpha: 0.8),
-                  fontStyle: FontStyle.italic,
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSecondaryContainer),
+              ),
+            ),
+          if (d.speechStyle.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                '${strings['play.castSpeech']}: ${d.speechStyle}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSecondaryContainer),
+              ),
+            ),
+          if (d.evidence.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Material(
+                type: MaterialType.transparency,
+                child: ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  childrenPadding: EdgeInsets.zero,
+                  initiallyExpanded: true,
+                  title: Text(
+                    strings['play.castEvidence'],
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: scheme.onSecondaryContainer.withValues(alpha: 0.8),
+                    ),
+                  ),
+                  children: <Widget>[
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Text(
+                          '“${d.evidence}”',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSecondaryContainer,
+                            fontStyle: FontStyle.italic,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

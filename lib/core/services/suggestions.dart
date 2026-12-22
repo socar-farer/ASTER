@@ -85,6 +85,7 @@ class SuggestionService {
       ],
       temperature: 0.85,
       maxTokens: 220,
+      stream: false,
     ));
 
     final List<String>? parsed = _parse(result.text, count);

@@ -164,7 +164,10 @@ class _StatusBarViewState extends ConsumerState<StatusBarView> {
       final List<StatusBarItem> bound = allItems
           .where((StatusBarItem item) =>
               item.isCharacterBound &&
-              (item.characterId == c.id || item.characterId == c.name || item.characterId == null))
+              (item.characterId == c.id ||
+                  item.characterId == c.name ||
+                  c.aliases.contains(item.characterId) ||
+                  item.characterId == null))
           .toList(growable: false);
       for (final StatusBarItem item in bound) {
         final String path = CharacterStateResolver.resolveTemplatePath(state, item.path, c);
@@ -841,7 +844,18 @@ class _StatusFieldDialogState extends State<_StatusFieldDialog> {
   @override
   void initState() {
     super.initState();
-    _characterId = widget.existing?.characterId ?? widget.defaultCharacterId;
+    final String? rawCharacter = widget.existing?.characterId ?? widget.defaultCharacterId;
+    String? normalized;
+    if (rawCharacter != null && rawCharacter.trim().isNotEmpty) {
+      final String needle = rawCharacter.trim();
+      for (final Character c in widget.cast) {
+        if (c.id == needle || c.name == needle || c.aliases.contains(needle)) {
+          normalized = c.id;
+          break;
+        }
+      }
+    }
+    _characterId = normalized;
     _display = widget.existing?.display ?? StatusBarDisplay.auto;
     _pinned = widget.existing?.pinned ?? false;
   }
@@ -1259,7 +1273,9 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
         add('statusBar.field.time', 'scene.time');
         add('statusBar.field.weather', 'scene.weather');
       case 'relationship':
-        final Character? c = _cast.where((Character e) => !e.isNarrator).firstOrNull;
+        final Character? c =
+            _cast.where((Character e) => e.id == widget.initialCharacterId).firstOrNull ??
+                _cast.where((Character e) => !e.isNarrator).firstOrNull;
         if (c == null) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(content: Text(s['statusBar.preset.noCharacter'])),
@@ -1293,7 +1309,7 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
   String _characterName(String? id) {
     if (id == null || id.isEmpty) return '';
     for (final Character c in _cast) {
-      if (c.id == id) return c.name;
+      if (c.id == id || c.name == id || c.aliases.contains(id)) return c.name;
     }
     return id;
   }

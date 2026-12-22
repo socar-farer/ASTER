@@ -38,6 +38,7 @@ class TurnOrchestrator {
     String? directorNote,
     String? excludeMessageId,
     bool inputAlreadyFiltered = false,
+    ScenePlan? scenePlan,
   }) =>
       session.send(
         input,
@@ -48,6 +49,7 @@ class TurnOrchestrator {
         directorNote: directorNote,
         excludeMessageId: excludeMessageId,
         inputAlreadyFiltered: inputAlreadyFiltered,
+        scenePlan: scenePlan,
       );
 
   Future<CommitOutcome> confirmPatch(Turn turn) => session.confirmPatch(turn);

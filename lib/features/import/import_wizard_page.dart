@@ -409,6 +409,9 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
           'specVersion': card.specVersion,
           'sourceFile': item.fileName,
           'importedAt': now.toIso8601String(),
+          if (card.extra['aster'] is Map &&
+              (card.extra['aster']! as Map)['aiIntake'] is Map)
+            'aiIntake': (card.extra['aster']! as Map)['aiIntake'],
           if (card.extra.isNotEmpty) 'tavern': card.extra,
         },
       ),

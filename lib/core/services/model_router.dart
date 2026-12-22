@@ -77,13 +77,13 @@ class ModelRouter {
     double? temperature,
   }) {
     final ProviderProfile? utility = utilityProvider(settings);
-    final ProviderProfile main = runtime.requireTextProvider(settings);
-    ProviderProfile primary = main;
-    String model = settings.modelId ?? main.defaultModel;
+    ProviderProfile primary;
+    String model;
     bool isUtility = false;
     switch (task) {
       case ModelTask.prose:
-        break;
+        primary = runtime.requireTextProvider(settings);
+        model = settings.modelId ?? primary.defaultModel;
       case ModelTask.utilityExtract:
       case ModelTask.summary:
       case ModelTask.outline:
@@ -92,6 +92,9 @@ class ModelRouter {
           primary = utility;
           model = settings.utilityModelId ?? utility.defaultModel;
           isUtility = true;
+        } else {
+          primary = runtime.requireTextProvider(settings);
+          model = settings.modelId ?? primary.defaultModel;
         }
       case ModelTask.critic:
       case ModelTask.director:

@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../domain/asset.dart';
 import '../domain/cast_proposal.dart';
+import '../domain/common.dart';
 import '../domain/image_task.dart';
 import '../domain/memory.dart';
 import '../domain/message.dart';
@@ -70,10 +71,17 @@ class BackupRestoreService {
       setting: _str(worldJson['setting']),
       rules: _str(worldJson['rules']),
       tone: _str(worldJson['tone']),
+      status: _enumByName(
+        EntityStatus.values,
+        _str(worldJson['status'], 'active'),
+        EntityStatus.active,
+      ),
+      coverPath: _strOrNull(worldJson['coverPath']),
       extra: _obj(worldJson['extra']),
       createdAt: now,
       updatedAt: now,
     ));
+    final String? oldWorldCover = _strOrNull(worldJson['coverPath']);
 
     final Map<String, Object?> personaJson = _obj(worldJson['persona']);
     runtime.worlds.upsertPersona(Persona(
@@ -84,6 +92,8 @@ class BackupRestoreService {
     ));
 
     final Map<String, String> castByName = <String, String>{};
+    final List<({String id, String? avatarPath})> restoredAvatars =
+        <({String id, String? avatarPath})>[];
     final Object? castRaw = worldJson['characters'];
     if (castRaw is List) {
       for (final Object? entry in castRaw) {
@@ -92,6 +102,8 @@ class BackupRestoreService {
         if (name.isEmpty) continue;
         final String id = runtime.newId();
         castByName[name] = id;
+        final String? avatarPath = _strOrNull(c['avatarPath']);
+        if (avatarPath != null) restoredAvatars.add((id: id, avatarPath: avatarPath));
         runtime.worlds.upsertCharacter(Character(
           id: id,
           worldId: worldId,
@@ -106,6 +118,16 @@ class BackupRestoreService {
           speechExamples: _list(c['speechExamples']),
           importance: _int(c['importance'], 3).clamp(1, 5),
           aliases: _list(c['aliases']),
+          sortOrder: _int(c['sortOrder']),
+          isNarrator: c['isNarrator'] == true,
+          status: _enumByName(
+            EntityStatus.values,
+            _str(c['status'], 'active'),
+            EntityStatus.active,
+          ),
+          avatarPath: avatarPath,
+          themeColor: c['themeColor'] is num ? (c['themeColor']! as num).toInt() : null,
+          identityId: _strOrNull(c['identityId']),
           extra: _obj(c['extra']),
         ));
       }
@@ -210,6 +232,22 @@ class BackupRestoreService {
         ));
         assetCount += 1;
         if (oldPath.isNotEmpty && newPath.isNotEmpty) pathMap[oldPath] = newPath;
+      }
+    }
+    // Asset paths are remapped after the cast/world rows exist; update the
+    // restored references now that the new paths are known.
+    for (final ({String id, String? avatarPath}) entry in restoredAvatars) {
+      final String mapped = pathMap[entry.avatarPath] ?? '';
+      if (mapped.isEmpty || mapped == entry.avatarPath) continue;
+      final Character? existing = runtime.worlds.characterById(entry.id);
+      if (existing != null) {
+        runtime.worlds.upsertCharacter(existing.copyWith(avatarPath: mapped));
+      }
+    }
+    if (oldWorldCover != null && pathMap.containsKey(oldWorldCover)) {
+      final World? existing = runtime.worlds.byId(worldId);
+      if (existing != null) {
+        runtime.worlds.upsert(existing.copyWith(coverPath: pathMap[oldWorldCover]));
       }
     }
 

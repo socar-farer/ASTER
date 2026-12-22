@@ -46,8 +46,6 @@ class TurnDiagnosticsSheet extends ConsumerStatefulWidget {
 }
 
 class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
-  Future<List<CriticIssue>>? _criticFuture;
-
   @override
   Widget build(BuildContext context) {
     final AppStrings s = ref.watch(stringsProvider);
@@ -78,24 +76,27 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
         ? null
         : runtime.worlds.characterById(reply!.characterId!);
     final List<CastProposal> proposals = runtime.castProposals.forTurn(turn.id);
-    final List<PatchIssue> storedIssues = _storedPatchIssues(runtime, turn.id);
+    final List<PatchIssue> storedIssues = _mergeIssues(
+      _storedPatchIssues(runtime, turn.id),
+      _tracePatchIssues(turn.traceJson),
+    );
     final Map<String, Object?>? fallbackInfo = _fallbackInfo(turn.traceJson);
     final Map<String, Object?> actionsInfo = _actionsInfo(turn.traceJson);
     final List<CriticIssue>? storedCritic = _storedCritic(turn.traceJson);
     final StorySession? session = story == null ? null : (StorySession(runtime, story: story)..load());
-    if (_criticFuture == null && session != null) {
-      final Future<List<CriticIssue>> fresh = runtime.critic.review(
-        session: session,
-        prose: reply?.content ?? '',
-        speaker: speaker,
-        messageId: reply?.id,
-        patchValidation: storedIssues.isEmpty ? null : PatchValidation(storedIssues),
-        includeDeterministic: storedCritic == null,
-      );
-      _criticFuture = storedCritic == null
-          ? fresh
-          : fresh.then((List<CriticIssue> extra) => <CriticIssue>[...storedCritic, ...extra]);
-    }
+    // Strictly read-only: use the issues stored at commit time, or recompute
+    // the zero-cost deterministic checks locally for older traces. Never call
+    // a model from the diagnostics sheet.
+    final List<CriticIssue> criticIssues = storedCritic ??
+        (session == null
+            ? const <CriticIssue>[]
+            : runtime.critic.deterministicIssues(
+                session: session,
+                prose: reply?.content ?? '',
+                speaker: speaker,
+                messageId: reply?.id,
+                patchValidation: storedIssues.isEmpty ? null : PatchValidation(storedIssues),
+              ));
 
     final List<TraceEntry> memoryEntries = trace?.entries
             .where((TraceEntry e) =>
@@ -266,33 +267,21 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
               ),
           const SizedBox(height: 12),
           _sectionTitle(context, s['play.diagCritic']),
-          FutureBuilder<List<CriticIssue>>(
-            future: _criticFuture,
-            builder: (BuildContext context, AsyncSnapshot<List<CriticIssue>> snap) {
-              if (!snap.hasData) {
-                return Text(s['play.diagNone'], style: theme.textTheme.bodySmall);
-              }
-              final List<CriticIssue> issues = snap.data!;
-              if (issues.isEmpty) {
-                return Text(s['play.diagNone'], style: theme.textTheme.bodySmall);
-              }
-              return Column(
-                children: <Widget>[
-                  for (final CriticIssue issue in issues)
-                    _row(
-                      context,
-                      title: '${issue.severity} · ${issue.code}',
-                      subtitle: <String>[
-                        issue.message,
-                        if (issue.evidence.isNotEmpty) '“${issue.evidence}”',
-                        if (issue.suggestion.isNotEmpty) issue.suggestion,
-                      ].join(' · '),
-                      color: issue.isError ? scheme.error : null,
-                    ),
-                ],
-              );
-            },
-          ),
+          if (criticIssues.isEmpty)
+            Text(s['play.diagNone'], style: theme.textTheme.bodySmall)
+          else
+            for (final CriticIssue issue in criticIssues)
+              _row(
+                context,
+                title: '${issue.severity} · ${issue.code}'
+                    '${issue.source == 'llm' ? ' · ${s['play.diagCriticLlm']}' : ''}',
+                subtitle: <String>[
+                  issue.message,
+                  if (issue.evidence.isNotEmpty) '“${issue.evidence}”',
+                  if (issue.suggestion.isNotEmpty) issue.suggestion,
+                ].join(' · '),
+                color: issue.isError ? scheme.error : null,
+              ),
         ],
       ),
     );
@@ -328,16 +317,17 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
         }
       }
     }
+    final AppStrings s = ref.read(stringsProvider);
     return _row(
       context,
-      title: '$key · $name  [${ok ? 'ok' : 'not_applied'}]',
+      title: '$key · $name  [${ok ? s['play.diagOk'] : s['play.diagNotApplied']}]',
       subtitle: details.join(' · '),
       color: ok ? null : Theme.of(context).colorScheme.error,
     );
   }
 
-  /// Deterministic critic issues stored at commit time. Returns null when the
-  /// trace predates post-commit critic storage (caller recomputes locally).
+  /// Stored critic issues (deterministic + optional utility review) from the
+  /// turn trace. Returns null when the trace predates critic storage.
   List<CriticIssue>? _storedCritic(String rawTraceJson) {
     if (rawTraceJson.trim().isEmpty) return null;
     try {
@@ -381,6 +371,45 @@ class _TurnDiagnosticsSheetState extends ConsumerState<TurnDiagnosticsSheet> {
       return fb.map((Object? k, Object? v) => MapEntry(k.toString(), v));
     } on FormatException {
       return null;
+    }
+  }
+
+  List<PatchIssue> _mergeIssues(List<PatchIssue> a, List<PatchIssue> b) {
+    final List<PatchIssue> out = List<PatchIssue>.of(a);
+    for (final PatchIssue issue in b) {
+      final bool exists = out.any((PatchIssue e) =>
+          e.code == issue.code &&
+          e.message == issue.message &&
+          e.path == issue.path &&
+          e.severity == issue.severity);
+      if (!exists) out.add(issue);
+    }
+    return out;
+  }
+
+  List<PatchIssue> _tracePatchIssues(String rawTraceJson) {
+    if (rawTraceJson.trim().isEmpty) return const <PatchIssue>[];
+    try {
+      final Object? decoded = jsonDecode(rawTraceJson);
+      if (decoded is! Map) return const <PatchIssue>[];
+      final Object? validation = decoded['patchValidation'];
+      if (validation is! Map) return const <PatchIssue>[];
+      final Object? issues = validation['issues'];
+      if (issues is! List) return const <PatchIssue>[];
+      final List<PatchIssue> out = <PatchIssue>[];
+      for (final Object? entry in issues) {
+        if (entry is! Map) continue;
+        out.add(PatchIssue(
+          severity: entry['severity'] == 'error' ? PatchSeverity.error : PatchSeverity.warning,
+          code: (entry['code'] ?? 'validation').toString(),
+          message: (entry['message'] ?? '').toString(),
+          path: entry['path']?.toString(),
+          opIndex: entry['opIndex'] is num ? (entry['opIndex']! as num).toInt() : null,
+        ));
+      }
+      return out;
+    } on FormatException {
+      return const <PatchIssue>[];
     }
   }
 

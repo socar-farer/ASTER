@@ -226,6 +226,8 @@ class StoryExport {
           'setting': world.setting,
           'rules': world.rules,
           'tone': world.tone,
+          'status': world.status.name,
+          'coverPath': world.coverPath,
           'extra': world.extra,
           'characters': cast.map((Character c) => <String, Object?>{
                 'name': c.name,
@@ -239,6 +241,12 @@ class StoryExport {
                 'speechExamples': c.speechExamples,
                 'importance': c.importance,
                 'aliases': c.aliases,
+                'sortOrder': c.sortOrder,
+                'isNarrator': c.isNarrator,
+                'status': c.status.name,
+                'avatarPath': c.avatarPath,
+                'themeColor': c.themeColor,
+                'identityId': c.identityId,
                 'extra': c.extra,
               }).toList(growable: false),
           'lore': worldLore

@@ -67,7 +67,9 @@ class CriticIssue {
       messageId: raw['messageId']?.toString(),
       evidence: ((raw['evidence'] ?? '') as Object).toString().trim(),
       suggestion: ((raw['suggestion'] ?? '') as Object).toString().trim(),
-      source: source,
+      source: ((raw['source'] ?? '') as Object).toString().trim().isEmpty
+          ? source
+          : ((raw['source']) as Object).toString().trim(),
     );
   }
 }

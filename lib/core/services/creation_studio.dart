@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../domain/common.dart';
 import '../domain/memory.dart';
 import '../domain/message.dart';
 import '../domain/provider.dart';
@@ -513,6 +514,7 @@ class CreationStudio {
       tone: draft.tone.trim(),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
+      status: existing?.status ?? EntityStatus.active,
       coverPath: existing?.coverPath,
       extra: <String, Object?>{
         ...?existing?.extra,
@@ -570,6 +572,14 @@ class CreationStudio {
       forbidden: draft.forbidden,
       speechExamples: draft.speechExamples,
       sortOrder: existing?.sortOrder ?? runtime.worlds.characters(worldId).length,
+      isNarrator: existing?.isNarrator ?? false,
+      status: existing?.status ?? EntityStatus.active,
+      avatarPath: existing?.avatarPath,
+      themeColor: existing?.themeColor,
+      identityId: existing?.identityId,
+      importance: existing?.importance ?? 3,
+      aliases: existing?.aliases ?? const <String>[],
+      extra: existing?.extra ?? const <String, Object?>{},
     ));
     return s.copyWith(
       savedCharacterId: id,

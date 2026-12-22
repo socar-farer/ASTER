@@ -567,7 +567,12 @@ class MemoryService {
         // Never invents facts and never calls a model; deduped by content.
         final String? reflection = _reflectionText(scene.meta);
         if (reflection != null &&
-            runtime.memory.byStoryHash(storyId, memoryContentHash(reflection)) == null) {
+            runtime.memory.byStoryHash(
+                  storyId,
+                  memoryContentHash(reflection),
+                  branchId: branchId,
+                ) ==
+                null) {
           remember(
             storyId: storyId,
             branchId: branchId,
@@ -849,7 +854,7 @@ class MemoryService {
       throw AppException(FailureKind.badRequest, '事实内容不能为空');
     }
     final String hash = memoryContentHash(text);
-    final MemoryRecord? duplicate = runtime.memory.byStoryHash(storyId, hash);
+    final MemoryRecord? duplicate = runtime.memory.byStoryHash(storyId, hash, branchId: branchId);
     if (duplicate != null) return duplicate;
 
     final String? key = conflictKey?.trim().isEmpty == true ? null : conflictKey?.trim();
@@ -948,10 +953,11 @@ ${arc ? '6. arc 层更侧重主线进展、人物关系变化、承诺与伏笔�
     required int toSeq,
     String previous = '',
   }) async {
+    final int maxTokens = layer == MemoryLayer.arc ? 1000 : 900;
     final ModelRoute? route = runtime.modelRouter.route(
       session.story.settings,
       ModelTask.summary,
-      maxTokens: layer == MemoryLayer.arc ? 1000 : 900,
+      maxTokens: maxTokens,
       temperature: 0.2,
     );
     final ProviderProfile provider = route?.provider ?? _summaryProvider(session);
@@ -962,7 +968,20 @@ ${arc ? '6. arc 层更侧重主线进展、人物关系变化、承诺与伏笔�
     );
     final TextAdapter adapter = runtime.textAdapter(provider);
     final String instruction = _instructionFor(layer);
-    final int maxTokens = layer == MemoryLayer.arc ? 1000 : 900;
+    GenerationRequest summaryRequest({
+      required List<ChatMessage> messages,
+      required double temperature,
+    }) {
+      final ModelRoute effective =
+          route ?? ModelRoute(task: ModelTask.summary, provider: provider, model: _summaryModel(session, provider));
+      return runtime.modelRouter.buildRequest(
+        route: effective,
+        messages: messages,
+        maxTokens: maxTokens,
+        stream: false,
+        temperature: temperature,
+      );
+    }
     final String payload = _truncateForBudget(
       <String>[
         '片段范围：seq $fromSeq-$toSeq',
@@ -993,14 +1012,12 @@ ${arc ? '6. arc 层更侧重主线进展、人物关系变化、承诺与伏笔�
 
     String raw = '';
     try {
-      final GenerationResult result = await adapter.complete(GenerationRequest(
-        model: model,
+      final GenerationResult result = await adapter.complete(summaryRequest(
         messages: <ChatMessage>[
           ChatMessage('system', instruction),
           ChatMessage('user', payload),
         ],
         temperature: 0.2,
-        maxTokens: maxTokens,
       ));
       raw = result.text.trim();
     } on Object catch (e) {
@@ -1019,8 +1036,7 @@ ${arc ? '6. arc 层更侧重主线进展、人物关系变化、承诺与伏笔�
           const TokenEstimator().estimate(instruction) + const TokenEstimator().estimate(raw),
           model,
         );
-        final GenerationResult retry = await adapter.complete(GenerationRequest(
-          model: model,
+        final GenerationResult retry = await adapter.complete(summaryRequest(
           messages: <ChatMessage>[
             ChatMessage('system', instruction),
             ChatMessage(
@@ -1029,7 +1045,6 @@ ${arc ? '6. arc 层更侧重主线进展、人物关系变化、承诺与伏笔�
             ),
           ],
           temperature: 0,
-          maxTokens: maxTokens,
         ));
         parsed = _parseStructured(retry.text.trim());
       } on Object {

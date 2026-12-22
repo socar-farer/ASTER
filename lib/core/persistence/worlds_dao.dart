@@ -310,6 +310,11 @@ class WorldDao {
         <Object?>[id],
       );
       db.db.execute('DELETE FROM character_links WHERE source_character_id = ?', <Object?>[id]);
+      // AI intake history keeps the proposal row but drops the dangling link.
+      db.db.execute(
+        'UPDATE character_proposals SET character_id = NULL WHERE character_id = ?',
+        <Object?>[id],
+      );
       db.db.execute('DELETE FROM characters WHERE id = ?', <Object?>[id]);
       // Shared facts belong to the identity, not one row: only drop them when
       // no remaining character still carries that identity.

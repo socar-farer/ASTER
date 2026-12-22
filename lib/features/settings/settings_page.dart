@@ -1670,6 +1670,14 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               value: settings.enableDirector,
               onChanged: (bool value) => _commit(settings.copyWith(enableDirector: value)),
             ),
+            SwitchListTile(
+              title: Text(strings['settings.cacheFriendlyLayout']),
+              subtitle: Text(strings['settings.cacheFriendlyLayoutHint']),
+              value: settings.contextLayoutMode == ContextLayoutMode.cacheFriendly,
+              onChanged: (bool value) => _commit(settings.copyWith(
+                contextLayoutMode: value ? ContextLayoutMode.cacheFriendly : ContextLayoutMode.defaultLayout,
+              )),
+            ),
             ListTile(
               dense: true,
               title: Text(strings['settings.dailyTokenBudget']),

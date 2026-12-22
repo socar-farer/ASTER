@@ -269,6 +269,7 @@ class GroupChatRunner {
         persistInput: first,
         imagePaths: first ? imagePaths : const <String>[],
         directorNote: directorNote,
+        scenePlan: scenePlan,
       )) {
         yield GroupTurnEvent(e, speaker);
         if (e is TurnFailed) {

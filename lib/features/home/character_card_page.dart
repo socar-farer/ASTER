@@ -161,6 +161,7 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
                 item.isCharacterBound &&
                 (item.characterId == character.id ||
                     item.characterId == character.name ||
+                    character.aliases.contains(item.characterId) ||
                     item.characterId == null))
             .toList(growable: false);
     final Object? aiIntakeRaw = character.extra['aiIntake'];

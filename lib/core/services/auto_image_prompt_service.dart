@@ -13,6 +13,7 @@ import '../../data/adapters/text_generation.dart';
 import 'app_runtime.dart';
 import 'art_direction.dart';
 import 'authorization.dart' show sanitizeDestination;
+import 'model_router.dart';
 import 'story_session.dart';
 
 /// Writes an illustration prompt for the scene that was just narrated.
@@ -48,7 +49,13 @@ class AutoImagePromptService {
     String? focusCharacterId,
   }) async {
     final Story story = session.story;
-    final ProviderProfile provider = runtime.requireTextProvider(story.settings);
+    final ModelRoute? route = runtime.modelRouter.route(
+      story.settings,
+      ModelTask.imagePrompt,
+      maxTokens: 500,
+      temperature: 0.6,
+    );
+    final ProviderProfile provider = route?.provider ?? runtime.requireTextProvider(story.settings);
     runtime.auth.assertAllowed(
       storyId: story.id,
       providerId: provider.id,
@@ -66,7 +73,7 @@ class AutoImagePromptService {
     final Character? focus = focusCharacterId == null
         ? null
         : runtime.worlds.characterById(focusCharacterId);
-    final String model = story.settings.modelId ?? provider.defaultModel;
+    final String model = route?.model ?? (story.settings.modelId ?? provider.defaultModel);
     final String userContent = _buildUserContent(
       transcript: transcript,
       world: runtime.worlds.byId(story.worldId),
@@ -102,8 +109,8 @@ class AutoImagePromptService {
     );
 
     final GenerationResult result = await runtime.textAdapter(provider).complete(
-      GenerationRequest(
-        model: model,
+      runtime.modelRouter.buildRequest(
+        route: route ?? ModelRoute(task: ModelTask.imagePrompt, provider: provider, model: model),
         messages: <ChatMessage>[
           const ChatMessage('system', _instruction),
           ChatMessage('user', userContent),

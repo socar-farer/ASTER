@@ -517,6 +517,7 @@ class StorySession {
     String? directorNote,
     String? excludeMessageId,
     bool inputAlreadyFiltered = false,
+    ScenePlan? scenePlan,
   }) async* {
     final DateTime now = runtime.clock.nowUtc();
     final DateTime turnStartedAt = now;
@@ -542,7 +543,10 @@ class StorySession {
         playerMessageId: prepped.userMessage?.id,
         requestId: prepped.requestId,
         traceId: runtime.newId(),
-        traceJson: jsonEncode(prepped.prompt.trace.toJson()),
+        traceJson: jsonEncode(<String, Object?>{
+          ...prepped.prompt.trace.toJson(),
+          if (scenePlan != null) 'scenePlan': scenePlan.toJson(),
+        }),
         status: TurnStatus.drafting,
         createdAt: now,
         updatedAt: now,
@@ -846,7 +850,12 @@ class StorySession {
       yield TurnCommitted(
         turn: turn.copyWith(
           status: TurnStatus.committed,
+          messageIds: <String>[result.reply.id],
+          patch: result.patch,
           appliedPatch: result.outcome.appliedPatch,
+          promptTokens: usage?.promptTokens ?? 0,
+          completionTokens: usage?.completionTokens ?? 0,
+          estimated: usage == null,
           ttftMs: ttftMs,
           totalMs: totalMs,
           traceJson: _mergeTraceJson(turn.traceJson, finalTraceExtra),
@@ -928,13 +937,19 @@ class StorySession {
     // original request id is spent in the ledger. The follow-up commit therefore
     // expects the *current* head and uses its own request id.
     final Branch current = runtime.stories.branchById(branch.id) ?? branch;
+    final bool hadUsage = turn.promptTokens > 0 || turn.completionTokens > 0;
     final _CommitResult result = _commitReply(
       turn: turn,
       prose: reply.content,
       patch: turn.patch,
       userConfirmed: true,
-      usage: null,
-      estimated: true,
+      usage: hadUsage
+          ? TokenUsage(
+              promptTokens: turn.promptTokens,
+              completionTokens: turn.completionTokens,
+            )
+          : null,
+      estimated: hadUsage ? turn.estimated : true,
       reuseReply: reply,
       baseVersionOverride: current.headVersion,
       requestIdOverride: '${turn.requestId ?? turn.id}:state',
@@ -1043,6 +1058,73 @@ class StorySession {
     }
   }
 
+  /// Runs the optional LLM continuity critic for a committed turn and appends
+  /// its findings to the stored trace. Called asynchronously after commit by
+  /// the play controller; never blocks the turn and never runs by default.
+  Future<List<CriticIssue>> reviewOptionalCritic({
+    required Turn turn,
+    required Message reply,
+    Character? speaker,
+  }) async {
+    if (!_story.settings.enableCritic) return const <CriticIssue>[];
+    Map<String, Object?> decoded = const <String, Object?>{};
+    final Turn? stored = runtime.turns.byId(turn.id);
+    if (stored != null && stored.traceJson.trim().isNotEmpty) {
+      try {
+        final Object? raw = jsonDecode(stored.traceJson);
+        if (raw is Map) {
+          decoded = raw.map((Object? k, Object? v) => MapEntry(k.toString(), v));
+        }
+      } on FormatException {
+        decoded = const <String, Object?>{};
+      }
+    }
+    final Map<String, Object?> existingCritic = decoded['critic'] is Map
+        ? (decoded['critic']! as Map).map((Object? k, Object? v) => MapEntry(k.toString(), v))
+        : <String, Object?>{};
+    if (existingCritic['llmChecked'] == true) return const <CriticIssue>[];
+    final List<CriticIssue> extra = await runtime.critic.review(
+      session: this,
+      prose: reply.content,
+      speaker: speaker,
+      messageId: reply.id,
+      includeDeterministic: false,
+    );
+    final Turn? latest = runtime.turns.byId(turn.id);
+    if (latest == null) return extra;
+    Map<String, Object?> latestDecoded = decoded;
+    if (latest.traceJson != stored?.traceJson && latest.traceJson.trim().isNotEmpty) {
+      try {
+        final Object? raw = jsonDecode(latest.traceJson);
+        if (raw is Map) {
+          latestDecoded = raw.map((Object? k, Object? v) => MapEntry(k.toString(), v));
+        }
+      } on FormatException {
+        latestDecoded = decoded;
+      }
+    }
+    final Map<String, Object?> criticMap = latestDecoded['critic'] is Map
+        ? (latestDecoded['critic']! as Map).map((Object? k, Object? v) => MapEntry(k.toString(), v))
+        : <String, Object?>{};
+    final List<Object?> issues = criticMap['issues'] is List
+        ? List<Object?>.of(criticMap['issues']! as List)
+        : <Object?>[];
+    for (final CriticIssue issue in extra) {
+      final bool exists = issues.any((Object? e) =>
+          e is Map &&
+          e['source'] == issue.source &&
+          e['code'] == issue.code &&
+          e['message'] == issue.message);
+      if (!exists) issues.add(issue.toJson());
+    }
+    criticMap['issues'] = issues;
+    criticMap['llmChecked'] = true;
+    runtime.turns.upsert(latest.copyWith(
+      traceJson: jsonEncode(<String, Object?>{...latestDecoded, 'critic': criticMap}),
+    ));
+    return extra;
+  }
+
   /// Pending cast proposals for the active branch, oldest first.
   List<CastProposal> pendingCastProposals() {
     if (_branch == null) load();
@@ -1068,13 +1150,19 @@ class StorySession {
       throw AppException(FailureKind.badRequest, '角色提案已经处理过了');
     }
     CastProposalDraft draft = edits ?? proposal.draft;
-    if (draft.evidence.trim().isEmpty) {
+    final bool hadEvidence = draft.evidence.trim().isNotEmpty;
+    if (!hadEvidence) {
       draft = draft.copyWith(evidence: draft.name);
     }
+    // Evidence must still appear in the reply the proposal came from; when the
+    // message is gone (legacy/restored rows) fall back to the stored evidence.
+    final String sourceProse = !hadEvidence || proposal.messageId == null
+        ? draft.evidence
+        : (runtime.messages.byId(proposal.messageId!)?.content ?? draft.evidence);
     final CastValidationResult check = CastProposalValidator.validate(
       <CastProposalDraft>[draft],
       cast: _cast,
-      prose: draft.evidence,
+      prose: sourceProse,
       personaName: _persona?.name ?? '',
       narratorName: runtime.worlds.narrator(_story.worldId)?.name ?? '',
     );
@@ -1117,6 +1205,23 @@ class StorySession {
       },
     );
     runtime.db.write(() {
+      // Re-check inside the write transaction against the latest cast so two
+      // pending cards accepted in sequence can never create duplicates.
+      final List<Character> freshCast = runtime.worlds.characters(_story.worldId);
+      final CastValidationResult recheck = CastProposalValidator.validate(
+        <CastProposalDraft>[cleaned],
+        cast: freshCast,
+        prose: sourceProse,
+        personaName: _persona?.name ?? '',
+        narratorName: runtime.worlds.narrator(_story.worldId)?.name ?? '',
+      );
+      if (recheck.accepted.isEmpty) {
+        final CastProposalRejection? r = recheck.rejected.firstOrNull;
+        throw AppException(
+          FailureKind.badRequest,
+          r == null ? '角色提案校验失败' : '角色提案被拒绝：${r.message}',
+        );
+      }
       runtime.worlds.upsertCharacter(created);
       runtime.castProposals.resolve(
         proposal.id,
@@ -1363,13 +1468,32 @@ class StorySession {
             totalMs: totalMs,
             traceExtra: traceExtra,
           );
+          final Map<String, Object?> confirmExtra = <String, Object?>{
+            ...?traceExtra,
+            if (block.issues.isNotEmpty)
+              'patchValidation': <String, Object?>{
+                'issues': <Map<String, Object?>>[
+                  for (final PatchIssue issue in block.issues)
+                    <String, Object?>{
+                      'severity': issue.severity.name,
+                      'code': issue.code,
+                      'message': issue.message,
+                      if (issue.path != null) 'path': issue.path,
+                      if (issue.opIndex != null) 'opIndex': issue.opIndex,
+                    },
+                ],
+              },
+          };
           final Turn waiting = turn.copyWith(
             status: TurnStatus.awaitingConfirmation,
             messageIds: <String>[proseOnly.reply.id],
             patch: patch,
+            promptTokens: usage?.promptTokens ?? 0,
+            completionTokens: usage?.completionTokens ?? 0,
+            estimated: estimated,
             ttftMs: ttftMs,
             totalMs: totalMs,
-            traceJson: _mergeTraceJson(turn.traceJson, traceExtra),
+            traceJson: _mergeTraceJson(turn.traceJson, confirmExtra),
             updatedAt: runtime.clock.nowUtc(),
           );
           runtime.turns.upsert(waiting);
@@ -1448,7 +1572,7 @@ class StorySession {
         } on Object catch (e) {
           log.warn('memory', 'noteExchange failed after commit: $e');
         }
-        return _CommitResult(outcome: outcome, reply: reply);
+        return _CommitResult(outcome: outcome, reply: reply, patch: effective);
     }
   }
 
@@ -2467,6 +2591,13 @@ class StorySession {
       category: DataCategory.chat,
     );
     final bool castEnabled = _story.settings.characterIntakeMode != CharacterIntakeMode.off;
+    final int maxTokens = castEnabled ? 900 : 600;
+    final ModelRoute? route = runtime.modelRouter.route(
+      _story.settings,
+      ModelTask.utilityExtract,
+      maxTokens: maxTokens,
+      temperature: 0.2,
+    );
     final String castInstruction = castEnabled
         ? '\n如果正文里首次出现了值得保留的新角色，再追加一个 ```cast 代码块：'
             '{"create":[{"name":"角色名","role":"身份","persona":"人设","appearance":"外貌",'
@@ -2479,8 +2610,13 @@ class StorySession {
         '"path":"a.b","value":...,"reason":"一句话依据"}]}。'
         'path 每段只能含字母、数字、下划线、连字符，层级用点号分隔；'
         '只记录正文里确实发生的事实；没有变化就输出 {"ops":[]}。$castInstruction不要输出别的文字。';
-    final GenerationRequest request = GenerationRequest(
-      model: _story.settings.utilityModelId ?? provider.defaultModel,
+    final GenerationRequest request = runtime.modelRouter.buildRequest(
+      route: route ??
+          ModelRoute(
+            task: ModelTask.utilityExtract,
+            provider: provider,
+            model: _story.settings.utilityModelId ?? provider.defaultModel,
+          ),
       messages: <ChatMessage>[
         ChatMessage('system', instruction),
         ChatMessage(
@@ -2490,7 +2626,7 @@ class StorySession {
       ],
       temperature: 0.2,
       topP: 0.9,
-      maxTokens: castEnabled ? 900 : 600,
+      maxTokens: maxTokens,
       stream: false,
     );
     try {
@@ -2700,10 +2836,15 @@ class _Prepared {
 }
 
 class _CommitResult {
-  const _CommitResult({required this.outcome, required this.reply});
+  const _CommitResult({
+    required this.outcome,
+    required this.reply,
+    this.patch = StatePatch.none,
+  });
 
   final CommitOutcome outcome;
   final Message reply;
+  final StatePatch patch;
 }
 
 /// Internal control-flow signal: prose committed, patch waiting for the user.

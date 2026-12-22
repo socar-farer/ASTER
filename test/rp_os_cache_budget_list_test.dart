@@ -205,6 +205,63 @@ void main() {
     expect(h.adapter.completeCalls, 2);
   });
 
+  test('出图提示词任务路由：启用副模型时走副模型并记录真实 model 审计', () async {
+    final _H h = _build();
+    addTearDown(() {
+      h.rt.close();
+      h.db.close();
+    });
+    final String utilityId = h.rt.newId();
+    h.rt.providers.upsert(
+      ProviderProfile(
+        id: utilityId,
+        name: 'image-prompt-utility',
+        kind: ProviderKind.openAiCompatible,
+        baseUrl: 'https://example.invalid/v1',
+        defaultModel: 'util-1',
+        contextWindow: 16000,
+        enabled: true,
+        createdAt: _t0,
+        updatedAt: _t0,
+      ),
+      at: _t0,
+    );
+    h.rt.stories.updateSettings(
+      h.storyId,
+      h.rt.stories.byId(h.storyId)!.settings.copyWith(
+            useUtilityModel: true,
+            utilityProviderId: utilityId,
+            utilityModelId: 'util-image-prompt',
+          ),
+    );
+    h.rt.auth.setGrant(
+      storyId: h.storyId,
+      providerId: utilityId,
+      category: DataCategory.chat,
+      allowed: true,
+      at: _t0,
+    );
+    h.rt.messages.insert(Message(
+      id: h.rt.newId(),
+      storyId: h.storyId,
+      branchId: h.branchId,
+      seq: 1,
+      role: MessageRole.user,
+      content: '我推开门。',
+      createdAt: _t0,
+    ));
+    final StorySession session = StorySession(h.rt, story: h.rt.stories.byId(h.storyId)!)..load();
+    h.adapter.completeText = '{"scene":"雨夜码头","subject":"Linhe","mood":"冷","character":"Linhe"}';
+    final AutoImageDraft draft = await h.rt.autoImagePromptService.draft(session: session);
+    expect(draft.scene, '雨夜码头');
+    expect(h.adapter.completeCalls, 1);
+    final int utilAudits = h.db.scalarInt(
+      'SELECT count(*) FROM outbound_audit WHERE story_id = ? AND model = ?',
+      <Object?>[h.storyId, 'util-image-prompt'],
+    );
+    expect(utilAudits, 1, reason: '审计必须记录实际路由到的副模型');
+  });
+
   test('文风提取派生缓存：相同样本/模型/名称零外发，换样本重新请求', () async {
     final _H h = _build();
     addTearDown(() {

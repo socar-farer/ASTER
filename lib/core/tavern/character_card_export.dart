@@ -100,6 +100,7 @@ class CharacterCardExport {
         'speechExamples': character.speechExamples,
         'importance': character.importance,
         'aliases': character.aliases,
+        if (character.extra['aiIntake'] is Map) 'aiIntake': character.extra['aiIntake'],
       },
     };
 

@@ -849,8 +849,14 @@ class OutlineService {
       category: DataCategory.chat,
     );
     final String model = route.model;
-    final GenerationRequest request = GenerationRequest(
-      model: model,
+    final GenerationRequest request = runtime.modelRouter.buildRequest(
+      route: ModelRoute(
+        task: ModelTask.outline,
+        provider: provider,
+        model: model,
+        maxTokens: maxTokens,
+        temperature: temperature,
+      ),
       messages: <ChatMessage>[ChatMessage('user', prompt)],
       temperature: temperature,
       maxTokens: maxTokens,
