@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import '../domain/story.dart';
@@ -83,7 +84,12 @@ class NarrativeDirector {
         estimatedTokens: const TokenEstimator().estimate(instruction + payload) + 500,
         at: runtime.clock.nowUtc(),
       );
-      final GenerationResult result = await runtime.textAdapter(provider).complete(request);
+      // Bound the optional director so a slow utility model can never stall the
+      // group beat; a timeout falls back to the deterministic plan.
+      final GenerationResult result = await runtime
+          .textAdapter(provider)
+          .complete(request)
+          .timeout(const Duration(seconds: 8));
       final ScenePlan? parsed = parsePlan(
         result.text,
         snapshot: snapshot,

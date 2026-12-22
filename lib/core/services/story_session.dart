@@ -309,11 +309,16 @@ class StorySession {
       if (next >= attempt) break;
       attempt = next;
       final CompiledPrompt retry = build(bounded.copyWith(maxContextTokens: attempt));
+      final CompiledPrompt noted = CompiledPrompt(
+        messages: retry.messages,
+        trace: retry.trace.withWarning('context degraded to $attempt tokens to fit provider window'),
+        stateRevision: retry.stateRevision,
+      );
       if (retry.trace.totalInputTokens >= compiled.trace.totalInputTokens) {
-        compiled = retry;
+        compiled = noted;
         break;
       }
-      compiled = retry;
+      compiled = noted;
     }
     return compiled;
   }

@@ -534,5 +534,12 @@ void main() {
       settings: story.settings,
     );
     expect(plan.degradeStrategy.last, 'never_trim_player_input');
+    expect(prompt.trace.warnings.any((String w) => w.contains('nearly full')), isTrue,
+        reason: '接近预算上限应在 trace.warnings 中可见');
+    final GenerationTrace noted = prompt.trace.withWarning('context degraded to 200 tokens to fit provider window');
+    expect(noted.warnings.any((String w) => w.contains('context degraded')), isTrue);
+    final GenerationTrace again = noted.withWarning('context degraded to 200 tokens to fit provider window');
+    expect(again.warnings.where((String w) => w.contains('context degraded')).length, 1,
+        reason: '同一条降级警告不应重复堆积');
   });
 }

@@ -263,6 +263,7 @@ class _WorldEditorPageState extends ConsumerState<WorldEditorPage> {
                           if (c.role.isNotEmpty) c.role,
                           s.t('world.importanceShort', <String, Object?>{'n': c.importance}),
                           if (c.aliases.isNotEmpty) c.aliases.take(2).join(' / '),
+                          if (c.extra['aiIntake'] is Map) s['card.aiIntake'],
                         ].join(' · ')),
                         onTap: () => _editCharacter(c),
                         trailing: Row(

@@ -337,6 +337,17 @@ class GenerationTrace {
     );
   }
 
+  /// Returns a copy with one extra warning (used by degradation retries).
+  GenerationTrace withWarning(String warning) => GenerationTrace(
+        budgetTokens: budgetTokens,
+        reservedOutputTokens: reservedOutputTokens,
+        entries: entries,
+        warnings: warnings.contains(warning) ? warnings : <String>[...warnings, warning],
+        prefixHash: prefixHash,
+        cacheableTokens: cacheableTokens,
+        volatileTokens: volatileTokens,
+      );
+
   /// Human-readable summary for the "why was this sent?" panel.
   String summarize() {
     final StringBuffer b = StringBuffer();
@@ -880,6 +891,9 @@ class ContextCompiler {
       0,
       (int a, PromptMessage m) => a + _estimator.estimate(m.content),
     );
+    if (totalTokens > limit * 0.9) {
+      warnings.add('context is nearly full: $totalTokens / $limit tokens');
+    }
     return CompiledPrompt(
       messages: messages,
       trace: GenerationTrace(

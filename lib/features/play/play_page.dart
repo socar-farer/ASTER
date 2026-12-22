@@ -33,6 +33,7 @@ import '../../l10n/strings.dart';
 import '../art/art.dart';
 import '../art/avatar_sheet.dart';
 import '../experts/experts_home_page.dart';
+import '../home/character_card_page.dart';
 import '../import/import_wizard_page.dart';
 import '../import/preset_editor_page.dart';
 import '../import/world_info_import.dart';
@@ -830,9 +831,30 @@ class _PlayPageState extends ConsumerState<PlayPage> {
                 ),
                 title: Text(c.name),
                 subtitle: c.role.isEmpty ? null : Text(c.role),
-                trailing: TextButton(
-                  onPressed: () => Navigator.of(sheet).pop(c),
-                  child: Text(s['avatar.change']),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    IconButton(
+                      tooltip: s['card.open'],
+                      icon: const Icon(Icons.badge_outlined, size: 20),
+                      onPressed: () {
+                        Navigator.of(sheet).pop();
+                        Navigator.of(context).push<void>(
+                          MaterialPageRoute<void>(
+                            builder: (BuildContext context) => CharacterCardPage(
+                              worldId: worldId,
+                              characterId: c.id,
+                              storyId: widget.storyId,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.of(sheet).pop(c),
+                      child: Text(s['avatar.change']),
+                    ),
+                  ],
                 ),
                 onTap: () => Navigator.of(sheet).pop(c),
               ),
