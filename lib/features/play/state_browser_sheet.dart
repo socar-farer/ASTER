@@ -11,22 +11,33 @@ import '../../app/providers.dart';
 import '../../core/domain/state_patch.dart';
 import '../../core/domain/story.dart';
 import '../../core/domain/story_state.dart';
+import '../../core/failures.dart';
 import '../../core/services/app_runtime.dart';
+import '../../core/services/story_session.dart';
 import '../../l10n/strings.dart';
+import 'status_bar.dart' show StatusValueEditResult, showStatusValueEditor;
 
-Future<void> showStateBrowser(BuildContext context, {required String storyId}) async {
+Future<void> showStateBrowser(
+  BuildContext context, {
+  required String storyId,
+  void Function(String path, Object? value)? onEditValue,
+}) async {
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (BuildContext context) => _StateBrowserSheet(storyId: storyId),
+    builder: (BuildContext context) => _StateBrowserSheet(
+      storyId: storyId,
+      onEditValue: onEditValue,
+    ),
   );
 }
 
 class _StateBrowserSheet extends ConsumerStatefulWidget {
-  const _StateBrowserSheet({required this.storyId});
+  const _StateBrowserSheet({required this.storyId, this.onEditValue});
 
   final String storyId;
+  final void Function(String path, Object? value)? onEditValue;
 
   @override
   ConsumerState<_StateBrowserSheet> createState() => _StateBrowserSheetState();
@@ -290,6 +301,11 @@ class _StateBrowserSheetState extends ConsumerState<_StateBrowserSheet> {
               onPressed: () => _unlock(path, s),
             ),
           IconButton(
+            tooltip: s['common.edit'],
+            icon: const Icon(Icons.edit_outlined, size: 15),
+            onPressed: () => _editLeaf(path, value, s),
+          ),
+          IconButton(
             tooltip: s['state.copyPath'],
             icon: const Icon(Icons.content_copy, size: 15),
             onPressed: () => _copy(path, s),
@@ -326,6 +342,41 @@ class _StateBrowserSheetState extends ConsumerState<_StateBrowserSheet> {
         color: Theme.of(context).colorScheme.tertiary,
       ),
     );
+  }
+
+  Future<void> _editLeaf(String path, Object? value, AppStrings s) async {
+    final String normalized = normalizePath(path);
+    final String? invalid = validatePath(normalized);
+    if (invalid != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s.t('statusBar.invalidPath', <String, Object?>{'error': invalid}))),
+      );
+      return;
+    }
+    final StatusValueEditResult result = await showStatusValueEditor(
+      context,
+      item: StatusBarItem(label: _segment(path), path: normalized),
+      path: normalized,
+      existing: value,
+      strings: s,
+    );
+    if (result.cancelled || !mounted) return;
+    final AppRuntime runtime = ref.read(runtimeProvider);
+    try {
+      if (widget.onEditValue != null) {
+        widget.onEditValue!(normalized, result.value);
+      } else {
+        final Story? story = runtime.stories.byId(widget.storyId);
+        if (story == null) return;
+        final StorySession session = StorySession(runtime, story: story)..load();
+        session.setUserStateValue(normalized, result.value);
+      }
+      ref.read(dataRevisionProvider.notifier).state++;
+      _load();
+    } on AppException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+    }
   }
 
   Future<void> _copy(String path, AppStrings s) async {

@@ -224,16 +224,35 @@ class _StatusBarViewState extends ConsumerState<StatusBarView> {
                 itemBuilder: (BuildContext context, int index) {
                   final _BarEntry entry = visible[index];
                   final String value = StatusBarView._displayValue(entry.value, strings);
-                  final Widget chip = _StatusChip(
-                    label: entry.item.label,
-                    value: value,
-                    character: entry.character,
-                    highlighted: entry.isSpeaker,
-                    dimmed: entry.isAway,
-                    flash: 0,
-                    onTap: () => _editValue(context, entry),
-                    onLongPress: widget.onManage,
-                  );
+                  final bool showSectionDivider = entry.character != null &&
+                      visible.take(index).any((_BarEntry e) => e.character == null);
+                  Widget withDivider(Widget chip) {
+                    if (!showSectionDivider) return chip;
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Container(
+                          width: 1,
+                          height: 24,
+                          margin: const EdgeInsets.only(right: 6),
+                          color: scheme.outlineVariant,
+                        ),
+                        chip,
+                      ],
+                    );
+                  }
+
+                  Widget buildChip(double flash) => _StatusChip(
+                        label: entry.item.label,
+                        value: value,
+                        character: entry.character,
+                        highlighted: entry.isSpeaker,
+                        dimmed: entry.isAway,
+                        flash: flash,
+                        onTap: () => _editValue(context, entry),
+                        onLongPress: widget.onManage,
+                      );
+                  final Widget chip = withDivider(buildChip(0));
                   if (!_changed.contains(entry.path) || reduceMotion) return chip;
                   // Committed state changed: a short one-shot highlight; no
                   // timers and no prediction of unconfirmed pending patches.
@@ -241,16 +260,8 @@ class _StatusBarViewState extends ConsumerState<StatusBarView> {
                     key: ValueKey<String>('${entry.path}=$value'),
                     tween: Tween<double>(begin: 1, end: 0),
                     duration: const Duration(milliseconds: 700),
-                    builder: (BuildContext context, double t, Widget? child) => _StatusChip(
-                      label: entry.item.label,
-                      value: value,
-                      character: entry.character,
-                      highlighted: entry.isSpeaker,
-                      dimmed: entry.isAway,
-                      flash: t,
-                      onTap: () => _editValue(context, entry),
-                      onLongPress: widget.onManage,
-                    ),
+                    builder: (BuildContext context, double t, Widget? child) =>
+                        withDivider(buildChip(t)),
                   );
                 },
               ),
@@ -277,18 +288,15 @@ class _StatusBarViewState extends ConsumerState<StatusBarView> {
   }
 
   Future<void> _editValue(BuildContext context, _BarEntry entry) async {
-    final Object? existing = entry.value;
-    final _EditOutcome? outcome = await showDialog<_EditOutcome>(
-      context: context,
-      builder: (BuildContext context) => _StatusValueDialog(
-        item: entry.item,
-        path: entry.path,
-        existing: existing,
-        strings: widget.strings,
-        characterName: entry.character?.name,
-      ),
+    final StatusValueEditResult outcome = await showStatusValueEditor(
+      context,
+      item: entry.item,
+      path: entry.path,
+      existing: entry.value,
+      strings: widget.strings,
+      characterName: entry.character?.name,
     );
-    if (outcome == null || outcome.cancelled || !context.mounted) return;
+    if (outcome.cancelled || !context.mounted) return;
     try {
       widget.onEditValue(entry.path, outcome.value);
     } on AppException catch (e) {
@@ -307,6 +315,44 @@ class _EditOutcome {
 
   final bool cancelled;
   final Object? value;
+}
+
+/// Result of [showStatusValueEditor]: distinguishes cancel from clearing a
+/// value (which is a successful edit with `value == null`).
+class StatusValueEditResult {
+  const StatusValueEditResult.cancelled()
+      : cancelled = true,
+        value = null;
+  const StatusValueEditResult.value(this.value) : cancelled = false;
+
+  final bool cancelled;
+  final Object? value;
+}
+
+/// Opens the typed value editor for any state path, including paths outside
+/// the configured status bar (used by the state browser).
+Future<StatusValueEditResult> showStatusValueEditor(
+  BuildContext context, {
+  required StatusBarItem item,
+  required String path,
+  required Object? existing,
+  required AppStrings strings,
+  String? characterName,
+}) async {
+  final _EditOutcome? outcome = await showDialog<_EditOutcome>(
+    context: context,
+    builder: (BuildContext context) => _StatusValueDialog(
+      item: item,
+      path: path,
+      existing: existing,
+      strings: strings,
+      characterName: characterName,
+    ),
+  );
+  if (outcome == null || outcome.cancelled) {
+    return const StatusValueEditResult.cancelled();
+  }
+  return StatusValueEditResult.value(outcome.value);
 }
 
 class _StatusValueDialog extends StatefulWidget {
@@ -1526,17 +1572,15 @@ class _StatusBarSheetState extends ConsumerState<StatusBarSheet> {
       );
       return;
     }
-    final _EditOutcome? outcome = await showDialog<_EditOutcome>(
-      context: context,
-      builder: (BuildContext context) => _StatusValueDialog(
-        item: item,
-        path: path,
-        existing: _state?.read(path),
-        strings: s,
-        characterName: character?.name,
-      ),
+    final StatusValueEditResult outcome = await showStatusValueEditor(
+      context,
+      item: item,
+      path: path,
+      existing: _state?.read(path),
+      strings: s,
+      characterName: character?.name,
     );
-    if (outcome == null || outcome.cancelled || !mounted) return;
+    if (outcome.cancelled || !mounted) return;
     try {
       if (widget.onEditValue != null) {
         widget.onEditValue!(path, outcome.value);

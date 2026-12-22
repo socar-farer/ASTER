@@ -719,7 +719,11 @@ class _PlayPageState extends ConsumerState<PlayPage> {
       case 'branches':
         await showBranchesSheet(context, storyId: widget.storyId);
       case 'state':
-        await showStateBrowser(context, storyId: widget.storyId);
+        await showStateBrowser(
+          context,
+          storyId: widget.storyId,
+          onEditValue: controller.setUserStateValue,
+        );
       case 'statusbar':
         await showStatusBarSheet(
           context,
@@ -1024,6 +1028,17 @@ class _PlayPageState extends ConsumerState<PlayPage> {
                 onTap: () => Navigator.of(context).pop('history'),
               ),
               ListTile(
+                leading: const Icon(Icons.push_pin_outlined),
+                title: Text(s['play.pinCanon']),
+                onTap: () => Navigator.of(context).pop('pinCanon'),
+              ),
+              if (message.turnId != null)
+                ListTile(
+                  leading: const Icon(Icons.monitor_heart_outlined),
+                  title: Text(s['play.diagnostics']),
+                  onTap: () => Navigator.of(context).pop('diagnostics'),
+                ),
+              ListTile(
                 leading: Icon(message.includeInPrompt
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined),
@@ -1093,6 +1108,18 @@ class _PlayPageState extends ConsumerState<PlayPage> {
         }
       case 'history':
         await _showMessageHistory(message, controller, s);
+      case 'pinCanon':
+        controller.pinMessageAsCanon(message.id);
+      case 'diagnostics':
+        final Turn? turn = message.turnId == null
+            ? null
+            : ref.read(runtimeProvider).turns.byId(message.turnId!);
+        if (!mounted) return;
+        await showTurnDiagnosticsSheet(
+          context,
+          storyId: widget.storyId,
+          turn: turn,
+        );
       case 'toggleInclude':
         final bool include = !message.includeInPrompt;
         await controller.setMessageIncluded(message.id, include: include);

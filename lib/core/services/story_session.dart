@@ -780,7 +780,7 @@ class StorySession {
         castForProposals = castBlock;
       } else {
         final ({StatePatch patch, String? castBlock}) extracted =
-            await _utilityExtract(prepped, cleanProse, turn);
+            await _utilityExtract(cleanProse, turn);
         patch = extracted.patch;
         castForProposals = extracted.castBlock;
         actionTrace['state'] = <String, Object?>{
@@ -2580,24 +2580,11 @@ class StorySession {
   /// Failures are deliberately soft: a broken utility response must not lose the
   /// player's reply, so it degrades to "no state change / no cast" and logs.
   Future<({StatePatch patch, String? castBlock})> _utilityExtract(
-    _Prepared prepped,
     String prose,
     Turn turn,
   ) async {
-    final ProviderProfile provider = prepped.utilityProvider!;
-    runtime.auth.assertAllowed(
-      storyId: _story.id,
-      providerId: provider.id,
-      category: DataCategory.chat,
-    );
     final bool castEnabled = _story.settings.characterIntakeMode != CharacterIntakeMode.off;
     final int maxTokens = castEnabled ? 900 : 600;
-    final ModelRoute? route = runtime.modelRouter.route(
-      _story.settings,
-      ModelTask.utilityExtract,
-      maxTokens: maxTokens,
-      temperature: 0.2,
-    );
     final String castInstruction = castEnabled
         ? '\n如果正文里首次出现了值得保留的新角色，再追加一个 ```cast 代码块：'
             '{"create":[{"name":"角色名","role":"身份","persona":"人设","appearance":"外貌",'
@@ -2610,28 +2597,25 @@ class StorySession {
         '"path":"a.b","value":...,"reason":"一句话依据"}]}。'
         'path 每段只能含字母、数字、下划线、连字符，层级用点号分隔；'
         '只记录正文里确实发生的事实；没有变化就输出 {"ops":[]}。$castInstruction不要输出别的文字。';
-    final GenerationRequest request = runtime.modelRouter.buildRequest(
-      route: route ??
-          ModelRoute(
-            task: ModelTask.utilityExtract,
-            provider: provider,
-            model: _story.settings.utilityModelId ?? provider.defaultModel,
-          ),
-      messages: <ChatMessage>[
-        ChatMessage('system', instruction),
-        ChatMessage(
-          'user',
-          '当前状态（v${_state.revision}）：\n${_state.toJsonString()}\n\n本回合正文：\n$prose',
-        ),
-      ],
-      temperature: 0.2,
-      topP: 0.9,
-      maxTokens: maxTokens,
-      stream: false,
-    );
     try {
-      final GenerationResult result = await runtime.textAdapter(provider).complete(request);
-      final String block = extractFencedBlock(result.text, tag: 'state') ?? result.text;
+      final outcome = await runtime.modelRouter.completeWithFallback(
+        settings: _story.settings,
+        task: ModelTask.utilityExtract,
+        storyId: _story.id,
+        category: DataCategory.chat,
+        messages: <ChatMessage>[
+          ChatMessage('system', instruction),
+          ChatMessage(
+            'user',
+            '当前状态（v${_state.revision}）：\n${_state.toJsonString()}\n\n本回合正文：\n$prose',
+          ),
+        ],
+        maxTokens: maxTokens,
+        temperature: 0.2,
+        topP: 0.9,
+      );
+      final String resultText = outcome.result.text;
+      final String block = extractFencedBlock(resultText, tag: 'state') ?? resultText;
       StatePatch patch = StatePatch.parseModelBlock(
         block,
         baseRevision: _state.revision,
@@ -2649,19 +2633,9 @@ class StorySession {
         );
         patch = StatePatch.none;
       }
-      runtime.auth.record(
-        id: runtime.newId(),
-        storyId: _story.id,
-        providerId: provider.id,
-        category: DataCategory.chat,
-        destination: sanitizeDestination(provider.baseUrl),
-        model: request.model,
-        estimatedTokens: (prose.length ~/ 3) + request.maxTokens,
-        at: runtime.clock.nowUtc(),
-      );
       return (
         patch: patch,
-        castBlock: castEnabled ? extractFencedBlock(result.text, tag: 'cast') : null,
+        castBlock: castEnabled ? extractFencedBlock(resultText, tag: 'cast') : null,
       );
     } on Object catch (e) {
       runtime.log.warn('utility', 'utility model failed: $e');

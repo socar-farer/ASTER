@@ -962,6 +962,21 @@ class PlayController extends StateNotifier<PlayState> {
 
   /// Soft-deletes one message. [restoreMessage] reverses it without shifting
   /// the seq of any later message.
+  /// Pins a message as story canon (immune to summary invalidation).
+  void pinMessageAsCanon(String id) {
+    final StorySession? session = state.session;
+    if (session == null) return;
+    try {
+      session.pinMessageAsCanon(id);
+      ref.read(dataRevisionProvider.notifier).state++;
+      state = state.copyWith(
+        info: ref.read(stringsProvider)['play.pinnedCanon'],
+      );
+    } on AppException catch (e) {
+      state = state.copyWith(error: e);
+    }
+  }
+
   Future<void> deleteMessage(String id) async {
     final StorySession? session = state.session;
     if (session == null || state.busy) return;

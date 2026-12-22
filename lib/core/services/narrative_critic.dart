@@ -227,10 +227,6 @@ class NarrativeCritic {
       temperature: 0.1,
     );
     if (route == null) return deterministic;
-    final ProviderProfile provider = route.provider;
-    if (!runtime.auth.isAllowed(session.story.id, provider.id, DataCategory.chat)) {
-      return deterministic;
-    }
     const String instruction = '你是互动小说的连续性审稿人。只检查：角色 OOC/身份漂移、知识越界、'
         '与世界规则或锁定事实冲突、严重偏离当前大纲节点、与已确认记忆矛盾。'
         '不要改写正文，不要提出剧情走向建议。只输出 JSON：'

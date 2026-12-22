@@ -39,10 +39,6 @@ class NarrativeDirector {
       temperature: 0.2,
     );
     if (route == null) return deterministic;
-    final ProviderProfile provider = route.provider;
-    if (!runtime.auth.isAllowed(story.id, provider.id, DataCategory.chat)) {
-      return deterministic;
-    }
     const String instruction = '你是互动小说的场景导演。只做本回合的调度决策，不改写正文、不替玩家做决定。'
         '只输出 JSON：{"goal":"本回合叙事目标","beat":"本回合节拍",'
         '"allowedSpeakerIds":["允许发言的角色ID"],"maxSpeakers":1-4,'

@@ -16,7 +16,11 @@ import '../../core/services/app_runtime.dart';
 import '../../core/services/outline_service.dart';
 import '../../l10n/strings.dart';
 import 'outline_sheet.dart'
-    show WorldOutlinePreviewDialog, WorldPlanOutcome, showWorldOutlinePreview;
+    show
+        WorldOutlinePreviewDialog,
+        WorldPlanOutcome,
+        outlineSourceLabel,
+        showWorldOutlinePreview;
 import 'widgets/outline_metrics_panel.dart';
 
 class OutlineEditorPage extends ConsumerStatefulWidget {
@@ -572,6 +576,16 @@ class _OutlineEditorPageState extends ConsumerState<OutlineEditorPage> {
                                   color: node.worldRef.isEmpty
                                       ? theme.colorScheme.error
                                       : theme.colorScheme.primary,
+                                ),
+                              ),
+                            ),
+                          if (node.source != kOutlineSourceManual)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1),
+                              child: Text(
+                                outlineSourceLabel(s, node.source),
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
                                 ),
                               ),
                             ),

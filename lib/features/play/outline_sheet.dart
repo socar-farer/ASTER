@@ -27,6 +27,13 @@ Future<void> showOutlineSheet(BuildContext context, {required String storyId}) a
 }
 
 /// Read-only full view of the world outline used to steer this story.
+/// Localized provenance badge for one outline node.
+String outlineSourceLabel(AppStrings strings, String source) => switch (source) {
+      kOutlineSourceAi => strings['outline.source.ai'],
+      kOutlineSourceWorld => strings['outline.source.world'],
+      _ => strings['outline.source.manual'],
+    };
+
 Future<void> showWorldOutlinePreview(
   BuildContext context, {
   required AppStrings strings,
@@ -457,6 +464,16 @@ class _OutlineSheetState extends ConsumerState<_OutlineSheet> {
                         : '${s['play.outlineWorldCard']}: ${node.worldRef}',
                     style: theme.textTheme.labelSmall?.copyWith(
                       color: node.worldRef.isEmpty ? scheme.error : scheme.primary,
+                    ),
+                  ),
+                ),
+              if (node.source != kOutlineSourceManual)
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Text(
+                    outlineSourceLabel(s, node.source),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
                     ),
                   ),
                 ),
