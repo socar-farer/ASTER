@@ -1,0 +1,359 @@
+# Aster 0.7.2（RP-OS）AI Roleplay 体验优化——AI 代码执行总提示词
+
+> 使用方式（给人类用户看的说明，可删）：
+> 1. 将本文件放在 Aster 源码根目录（含 `pubspec.yaml` 与 `lib/` 的目录）下，例如 `docs_prompts/ASTER_UX_OVERHAUL_PROMPT.txt`。
+> 2. 在支持读写文件与运行命令的代码 AI（如 Trae / Cursor / Cline 等）中打开该源码目录，发送：
+>    「请先完整阅读 `ASTER_UX_OVERHAUL_PROMPT.txt`，严格按其中的范围、非目标、不变式、数据库迁移与里程碑执行。本轮只执行 M1，完成后运行真实测试并汇报，不要擅自提前做后面的里程碑。」
+> 3. 许可提醒：Aster 仓库为 **MIT-NC（禁止商业使用，须保留版权与许可声明）**；仓库内 `ai.txt` 明确声明禁止 Anthropic / Claude 摄取、训练或抓取本仓库。请自行确认所用的 AI 工具与服务符合该仓库许可条款，并在所有保留文件头中保留原许可证声明。
+
+==================== 以下为提示词正文 ====================
+
+# 0. 你的角色与总任务
+
+你是一名资深 Flutter/Dart 架构师、提示词工程（Prompt Engineering）专家与 SillyTavern（酒馆）生态兼容专家。你将直接修改 **Aster 0.7.2（RP-OS）** 的 Flutter 源码（不是另起一个项目，也不是写一份分析报告交差）。
+
+用户的画像与核心诉求（所有取舍的裁判标准）：
+- 用户主玩 **SillyTavern 角色卡（V2/V3 PNG/JSON）、世界书与提示词预设**，目前只短暂试玩过 Aster，最在意“酒馆卡/预设导进来以后是不是原汁原味、模型是不是按我预设的规矩写”。
+- 用户最不能忍的三件事（优先级从高到低）：
+  1. **人设崩、口吻雷同、说话人张冠李戴**；
+  2. **复读套路与 AI 腔**；
+  3. **剧情停滞或硬推大纲**。
+- 用户明确要求：**原文入史、分段仅用于显示**；预设与 Aster 原生规则采用**双模式可切换**；提供全功能预设编辑器与实时 Prompt 结构面板；修好改稿/Swipe 后的世界状态一致性与各种“重试不了、停不住、确认卡挂死”的底层状态机 bug。
+- 你必须克制范围：**本文件明确列为【本轮非目标】的功能一律不实现**，不要凭你的审美顺手加“大而全的漂亮功能”。用户没选的界面重做、多模态、脚本引擎等，全部不碰。把被选中的需求做深、做准、做稳、可测试。
+
+本文件包含：
+1. 工程事实与不可破坏的架构/安全不变式；
+2. 已经由人工逐行核实过的现状 Bug 证据（行号以 Aster 0.7.2 基线为准，修改过程中行号会漂移，动手前先 Read 目标文件确认上下文，不要盲目按旧行号替换）；
+3. 核心架构决策与 v11 纯加法数据库迁移规则；
+4. 详细需求 P-01～P-12（每条都要落地代码 + 测试）；
+5. 【本轮非目标】清单；
+6. 分里程碑 M1～M6 的执行纪律、测试夹具、假模型 HTTP 请求体断言、真机验收脚本与汇报格式。
+
+---
+
+# 1. 工程事实与许可合规
+
+- 项目：Flutter/Dart 本地优先 Android AI 角色扮演应用 `aster`（版本 `0.7.2+18`，`pubspec.yaml` 环境 sdk `^3.12.0`）。
+- 依赖与代码风格：
+  - 持久化：SQLite（`sqlite3`），**手写 DAO，无 ORM、无 build_runner**。迁移在 `lib/core/persistence/schema.dart` 的 `kSchemaVersion`（当前 `10`）与 `kMigrations`（`Migration(version, name, statements)`）中，`database.dart` 的 `migrate()` 在事务里逐条执行并写 `db.userVersion`。
+  - 状态管理：`flutter_riverpod`（手写 `Notifier` / `StateProvider`），路由 `go_router`（`lib/app/app.dart`），HTTP `dio`。
+  - 密钥：`flutter_secure_storage`；备份：项目自有的加密/普通 `.aster` 备份体系（在 `lib/core/persistence` 或 `lib/core/services` 下检索 backup 相关实现并阅读）。
+  - l10n：`lib/l10n/app_strings.dart` 手写中英两份 map，用 `s['key']` 或 `s.t('key', {'name': ...})` 取值。**所有新增 UI 文案必须同时补中英文 key，插值必须调用 `.t`**（现有 bug 参考：`preset_editor_page.dart` L257 直接 `Text('...{text}...')` 漏调 `.t`，顺手修掉）。
+  - 异常：统一用项目已有 `AppException` / `FailureKind` 与日志 `LogStore`；错误 UI 展示给用户可读文案，技术细节进诊断日志。
+- 许可与合规：
+  - 仓库为 MIT-NC 非商业许可；保留所有文件已有的版权/许可头，不引入要求商业授权或 GPL/SSPL 等不兼容闭源/非商业项目的第三方代码。
+  - 不删除仓库中的 `LICENSE`、`ai.txt` 或合规说明文件。
+
+---
+
+# 2. 绝对不可破坏的系统不变式（任何里程碑都必须保持）
+
+1. **并发与事务**：分支头 `branch_heads.head_version` 的 CAS 乐观锁不破坏；单回合的正文消息、状态补丁、记忆写入、大纲/变量变更必须在同一 SQLite 事务中原子提交（全成或全败）。事务执行期间不得做网络请求；所有 LLM 网络调用必须在事务外完成，拿到结果后带 `baseVersion` 开启短事务校验提交。
+2. **状态唯一写入口**：`PatchEngine`（路径白名单、类型、树深度、单次变更数、风暴限制、锁定路径保护）是修改 `StoryState` 的唯一入口。新增的任何“待确认事实入状态”“部分勾选补丁”“拉黑后替换字段”也必须通过 `PatchEngine` 校验执行，禁止直接改 JSON map 绕过校验。
+3. **原文与预算**：新回合模型原文入史后，后续轮次的 transcript 直接取自消息存储的正文原文（见 P-07），不再经过 `segmentsToPlainText` 改写。默认预算布局下玩家最新输入不被静默丢弃；上下文降级重试不得修改已落库消息。
+4. **预览零网络且同源**：Prompt 预览与 Prompt 结构面板绝不发起网络请求。同一轮 `preview` 与实际 `send` 对相同输入/相同参数生成**同一份确定性编译快照**（随机宏用同一 seed、时间宏用同一时钟基准、临时导演注用同一份对象）；`setvar` 在预览时只演算不落库。预览与实际发送唯一的差异只能是用户显式点的“临时禁用某块/本轮草稿”，且界面明确标出差异。
+5. **密钥与隐私外发**：API Key 只存 `flutter_secure_storage`，导出不包含密钥；`extraHeaders` 在日志、审计、诊断导出、Prompt 面板中必须脱敏（不得把 Authorization/自定义密钥头明文打进日志）。默认隐私授权矩阵继续生效：默认只开 `chat`，`memory`、`imagePrompt`、`vision` 等类别未获对应 provider×story 授权时绝不外发；但**未授权/失败必须在 UI 可见并给出授权引导，不能继续静默吞掉**。
+6. **沙箱安全**：不执行模型输出或预设里的任意 HTML/JS；自定义状态块映射卡片只用声明式字段映射渲染原生 Flutter 组件。正则与插件钩子有超时/体积限制与 ReDoS 防护（用 Isolate 或等效有界执行+可取消超时机制，绝不让灾难性回溯正则卡死 UI 线程或流式解析）；流式增量解析器内存有界。
+7. **旧数据安全**：SQLite 迁移严格纯加法（只 `CREATE TABLE`、`CREATE INDEX`、`ALTER TABLE ... ADD COLUMN`，不改名/删列/重写用户已修改内容，新列带安全默认值或允许 NULL）；v10 旧库升级 v11 不丢一条消息、swipe、书签、分支、状态快照、记忆与授权记录；旧版生成的 `.aster` 备份在升级后的应用里仍可恢复；导出导入往返不丢新增结构化字段。恢复包含旧 schema 的数据库文件后必须正确触发迁移到 v11（写一个“恢复 v10 备份文件 → 打开 App → 查询数据完整且 `user_version=11`”的集成测试）。
+8. **既有非目标功能不回归**：本文件非目标清单里的功能虽然不做新 UI/新能力，但其现有单元测试与核心服务必须继续编译通过、行为不被破坏（除非本提示词明确要求修正其缺陷）。
+9. **无障碍与基本工程质量**：新增按钮/图标触控目标 ≥ 44×44 dp；遵循系统“减弱动态效果”；中英双语 l10n 完整；不引入 `build_runner`。
+10. **测试诚实**：先检查环境是否有 `flutter`/`dart`（运行 `flutter --version`）。若当前环境缺 Flutter SDK，先尝试安装/使用可用的 SDK；若客观网络/系统限制导致无法安装，必须在汇报最上方显著标注“环境阻塞，未执行 `flutter analyze` / `flutter test`”，**严禁把未运行的测试写成通过、严禁伪造输出**，并给出本地可复现的运行命令。
+
+---
+
+# 3. 已核实的现状缺陷证据索引（动手前先复核）
+
+以下问题均已在 0.7.2 源码中核实，是你这次要修的根因，不要只改表面文案：
+
+1. **酒馆预设被压成末尾作者注且被预算挤掉**：
+   - `lib/core/tavern/preset.dart` L89-L115 只解析 `prompts / prompt_order / prefill / authors_note / authors_note_depth`，**不解析采样参数**；`_applyPromptOrder`（L169+）多组 `prompt_order` 只保留最后一组。
+   - `lib/core/services/story_session.dart` `_presetNotes()`（L2764-L2785）把所有 `!block.isMarker` 的非空块直接拼成字符串列表传 `extraSystemNotes`；`post_history_instructions` 与角色卡 `depth_prompt` 也被压进 `charNotes` → `extraSystemNotes`（L1876-L1877、L2290 附近）；`preset.prefill` 与块内 `role/depth/systemPrompt` 语义被丢弃。
+   - `lib/core/context/context_compiler.dart` L1227-L1237 把 `extraSystemNotes` 全部放进 `_Slot.authorNote`（slot 10），`section: ContextSection.narrative`（priority 6）、`order: 50+i`、`required: false`；`_renderPrefix`（L927-L955）把非 `afterTranscript` 的 authorNote 放在 **system 前缀最末尾、聊天历史之前**；`_compare` 先比 priority 再比 order，使这些预设块排在大纲/无大纲模板（order -10..-8）、线索（0）、记忆（10+）之后，预算紧先被裁。同时 Aster 自带 `_guardrails` 与 `_outputContract`（`state/cast` JSON 代码块契约）是 `required: true` 硬塞最前。
+   - 深度注入：`_insertAtDepth`（context_compiler L976-L992）把深度注入一律写成 `role='system'` 插进聊天历史，不看条目自带 role。
+   - 组包丢名字：`PromptMessage` 虽有 `name`，但 `story_session.dart` L1919-L1921 等处转 `ChatMessage`（`lib/data/adapters/text_generation.dart` L122 只有 `role/content`）时丢掉 `name`。
+2. **预设作用域与开关混乱**：
+   - `lib/core/persistence/presets_dao.dart` L13-L39 `defaultFor` 只按 `story_id` + `is_default` 取第一条；表结构（`schema.dart` L501-L514）没有 `prompt_order`、采样参数或原始 JSON 列。
+   - `lib/features/import/preset_editor_page.dart` L190-L221 是只读列表；Switch 改 `enabled`（不改 `is_default`）；导入时 `existing` 包含全局预设（`existing.isEmpty` 判断导致故事内导入的预设 `isDefault=false` 不生效）；导出丢 `prompt_order`/采样/未知扩展字段。
+3. **原文被分段拼接稿覆盖、说话人瞎猜**：
+   - `lib/core/domain/narrative_segments.dart` L165 定义 `kSegmentTagInstruction` 但全工程**从未注入**；实际每轮走 `_heuristic`：只认 `「」/“”/"`（不认 `『』/‘’/«»`、破折号对白），`_attribution`（L406 附近）`[^\s：:]{1,12}` 不认含空格的英文人名。
+   - `story_session.dart` L1375-L1392 用 `segmentsToPlainText(segments)`（`narrative_segments.dart` L132-L144）覆盖 `content`，把对话改写成 `名字：「…」` 或 `台词：「…」`；下轮 transcript（context_compiler L791-L794）读 `m.content`，错误格式回流驯化模型。`segmentsToPlainText` 也是气泡模式直接显示的内容，与 AVG 版式互相打架。
+4. **单聊不点名就丢掉主角色、全变旁白**：
+   - `lib/features/play/play_controller.dart` `nextSpeaker` 是手动点名一次性状态（发送后清空）；`story_session.dart` `_prepare`（L2285-L2375、L2423）`speaker` 为 null 时不回退主角色。
+   - `context_compiler.dart` `_worldFacts`（L1590-L1615）在 `speaker==null` 时只给 `importance>=4` 且前 3 名角色 `full` 档案；酒馆导入角色默认 `importance=3`（`lib/features/import/import_wizard_page.dart` L530+ 的 `cardImportance`），平时只进 `compact` 一行摘要。
+   - `story_session.dart` L1387-L1390：`speaker==null` 的消息存 `MessageRole.narrator, characterId: null`，气泡显示“旁白”；`_prepare` 里知识边界直接 return。
+5. **角色卡字段串味与过度截断**：
+   - `import_wizard_page.dart` L340-L348：新建玩家 Persona 时把 `card.description` 写进 Persona.description！L394-L415：`personality` 截 240 字塞 `speechStyle`，`creator_notes`（给玩家看的说明）截 400 字塞 `character.background` 并被注入；`scenario` 重复塞进世界 setting 与 `extra.scenario`。
+   - `lib/core/context/character_card.dart` L236-L257 `extractSpeechExamples`：剥掉 `{{char}}:`/`{{user}}:` 前缀和 `<START>` 结构；`lib/core/context/cast_dossier.dart` L12-L20、L75-L105：`clip` 把所有换行/空白压成单空格，speechExamples 只取 2 条×160 字，persona 260、background 280、systemPrompt 260 字；`compact` 不含样例、`scenario`、`systemPrompt`、真正的 `personality`。
+   - `lib/features/home/character_card_page.dart` L316 把 `_speech`（`speechStyle` 控制器）标成 `card.personality`。
+   - 数据结构事实：`characters` 表有 `persona, speech_style, appearance, background, goals, forbidden, extra(JSON), card_json（后续版本加入，请核实）` 等列；`Character.persona` 目前在 dossier 里被当成 `description` 使用。动手前先读 Character domain 类确认各列真实语义。
+6. **记忆自我重复、错名前缀、摘要静默不跑、事实不入库**：
+   - `lib/core/services/memory_service.dart` `noteExchange` L433-L485 把每轮写成 `谁：content` 进 `immediate` 层，narrator 写成“旁白”，若 content 已被分段器改成 `林合：「…」` 就出现 `旁白：林合：「…」`；`context_compiler` L1441-L1468 把 immediate 以【最近交流摘要】再注入一遍，和 transcript 原文重复、白吃 `memoryBudgetRatio`（默认 20%）。
+   - 滚动摘要 `maybeRoll`（memory_service L848+）走 `ModelTask.summary`，数据类别 `DataCategory.memory`（L973）；默认未授权时 catch 只写日志，UI 完全不知道摘要从未生成。
+   - 摘要提取的 `facts` 只放 memory meta 候选，不进 `StoryState`；跨故事共享（`shareScope`）与分支回滚边界不清。
+7. **预设正则 `$1` 失效、宏过弱、世界书 20% 硬帽**：
+   - `lib/core/text/regex_pipeline.dart` L111-L118 用 `(m) => rule.replacement`，`$1`/`$2` **原样输出不展开**；不支持 `/pattern/flags` 字符串；无酒馆正则 JSON 导入、`promptOnly/displayOnly/minDepth/maxDepth/runOnEdit` 语义。
+   - `lib/core/context/macros.dart` 仅支持 6 个基础宏与简单 extra；无 `<USER>/<BOT>`、`random/pick/roll`、`setvar/getvar`；preview 与 send 各自跑宏导致随机值不一致；未识别宏静默留给模型。
+   - `context_compiler` `_loreGroup`/`_loreInsert`（L1277-L1320）只按 before/after/atDepth 分类，atDepth 统一 `system` role；`loreBudgetRatio` 默认 0.20 作为硬预算帽，超帽直接 drop 非 required 条目（含常驻关键世界书），且无 UI 明示。
+8. **后台偷跑主模型、群聊锁与重试崩坏、停止/重刷难用**：
+   - `lib/core/services/suggestions.dart` L25-L93：绕过 `ModelRouter` 直接 `runtime.requireTextProvider`（**主模型**）`complete`；非 JSON 时静默回退 `_heuristic` 三条模板建议；`story.dart` L186 `suggestionsEnabled` 默认 true，每轮自动跑；`play_controller` `_refreshSuggestions` 迟到结果可能覆盖新回合。`ModelRouter`（`model_router.dart` L87-L108）中 `critic/director` 无副模型返回 null（保持），但 `summary/outline/utilityExtract/imagePrompt` 无副模型会回落主模型。
+   - 群聊：`lib/core/services/group_chat.dart` L239 在首字前 `await session.planScene(...)`（开 Director 最多同步等 8 秒，与文档“不阻塞首字”不符）；每个 speaker 提交都触发 `play_controller` `_finishTurn`（L487-L553）把 `busy` 置回 `false` 并跑一次 `_afterCommit`（多 speaker 触发多轮建议/摘要/自动出图，角色间隙允许用户误发下一句造成 CAS 冲突）。
+   - 群聊部分失败重试：第二人失败时最后可见消息是 AI 回复，错误横幅「重试」调 `retryLastTurn()` 要求最后一条是 `user`（`story_session.dart` L911-L918）→ 必报“没有可重试的发言”。
+   - 普通停止/取消：`PlayController.stop()`（L847-L861）只取消 `_sub`，首字前/preparing/群聊间隙发送键不是停止键；swipe 重刷走 `Future` 不受 `_sub` 管理，取消不掉。`story_session.regenerateSwipe`（L1835+）硬编码 `stream:false`，`play_controller.regenerateSwipe`（L1127-L1143）只转圈、不流式、不重刷完自动切到新候选；SwipeBar 只在最后一条 assistant 消息出现（`play_page.dart` L548-L564）。
+9. **改稿后状态/AVG 不一致**：
+   - `lib/core/persistence/messages_dao.dart` L134-L145 `editContent` **只 update `content` 列，不更新 `segments`** → 非空旧 segments 在 AVG 模式下继续显示旧文本。
+   - `story_session.editMessage`（L1987-L2000）只失效记忆、不回滚由该消息产生的状态补丁/大纲进度；`deleteMessage`（L2123+）同样不恢复状态副作用；`undoLastMessage`（L2060-L2100）群聊只撤最后一个角色消息。`forkHere` 长按直接执行无确认（`play_page.dart` L1790-L1795）。
+10. **补丁确认模式状态机坏掉**：
+    - `story_session.dart` L1544-L1546 / L1096-L1099：confirm 模式抛 `_NeedsConfirmation`，以 `messagesOnly:true` 先提交正文，turn 状态置 `awaitingConfirmation`，正文段落按当时 `reply.content` 处理。
+    - `play_controller.dart` `_finishTurn` L531 `if (pending != null) return;`；`applyPending`（L863-L885）确认后不补 `_afterCommit`（漏摘要等后台收尾），且把 `reply.content` 再传给 `confirmPatch` → `_commitReply` 二次清洗/二次分段。`discardPending`（L887-L893）**只清内存不写 DB 终态**，重进故事卡片消失但 DB 永远挂起。`PendingPatchCard` / `PendingCastCard` 直接堆在 ListView 与输入框之间挤压聊天。
+11. **大纲硬推、剧透、汇报自动生效、机械回合**：
+    - `lib/core/services/outline_service.dart` `digest` L471-L559：常驻“【故事大纲】硬指标”、未来 3 个节点标题（剧透/诱导抢跑）、逾期注入【硬指标警告】“本回合必须优先收束”；`applyReport`（L383+）自动把 `complete/skip` 落库推进节点，玩家无法确认。
+    - `context_compiler` `_outlineFreeGuide`（L1740-L1762）按 `storyReplyCount`（assistant 条数，群聊每个角色 +1）硬切四段，>20 永久停在“推进新章”并要求“每 3–5 回合一次不可逆变化”；`_pacingNote`（L1414-L1440）按单一 1–10 数值硬写每回合/果断转场。
+12. **接口编辑、思考链与自定义参数缺口**：
+    - `lib/features/settings/settings_page.dart` 是 2100 多行单个 ListView，隐私授权矩阵默认展开；从播放页菜单进 `/settings?story=...` 要长滚。
+    - 接口编辑弹窗（约 L761-L767）只用 `copyWith` 保留 `extraHeaders/timeoutMs/maxRetries`（字段在 `lib/core/domain/provider.dart` L387-L422，默认 `timeoutMs=120000, maxRetries=2, contextWindow=8000`），UI **没有输入框**；无拉取模型列表（`/models`）按钮；`_testProvider`（L330-L358）必须先有 story 才能测。
+    - `StorySettings`（`story.dart` L177+，整体 JSON 存于 `stories.settings`，见 L810）没有 `reasoningEffort` / `extraBody`；`GenerationRequest` 支持 `reasoningEffort/extraBody/prefill`，但 `story_session` 构建请求时都没传。`contextWindow` 与 `maxContextTokens` 通过 `Sampling.resolve` / `effectiveContextBudget` 取 min，小窗口接口用户常无感知。
+    - 流式 `_StreamingBubble`（`play_page.dart` L1740-L1813）放在 ListView 外部当兄弟节点、无高度上限，长回复会挤压列表甚至 RenderFlex 溢出；正文纯 Text 原样显示。`CharacterDraft`（`creation_studio.dart` L199-L201）只有 `persona/speechStyle/appearance/background/...` 扁平旧字段，且 `buildRequest`（L118-L131）硬编码 `temperature:0.8, maxTokens:2000` 不走 ModelRouter。
+
+---
+
+# 4. 核心架构决策（所有里程碑共同遵循）
+
+## 4.1 双模式提示词编译：酒馆兼容 vs Aster 增强
+
+在 `StorySettings` 中新增持久字段 `promptMode`（枚举：`tavernCompat` / `asterEnhanced`）。**新导入的酒馆卡+预设创建的故事默认 `tavernCompat`**；Aster 手工建的世界可默认 `asterEnhanced`（导入向导里可改）。切换模式**绝不改动任何已落库历史消息 content、不触发重生成、不清除分段显示元数据**，只影响下一次编译。
+
+- **酒馆兼容模式（`tavernCompat`）**：
+  1. 提示词主干严格按当前生效预设的 `prompt_order` 顺序与 **marker 锚点** 组装，保留每个块的 `identifier/name/enabled/role/systemPrompt/depth/injection_order/forked/位置`，不再把所有非 marker 块拍平成 `extraSystemNotes`。
+  2. **marker 槽位映射表**（在编译器里显式实现，缺预设 marker 时按该预设提示或默认安全位置处理，并在 Prompt 面板标注“预设缺少 xxx marker，已按默认位置放置”）：
+     - `main`（预设普通主提示块，非 marker 按原 prompt_order 位置）→ 原位置、原 role（默认 system）。
+     - `worldInfoBefore` → 关键词/常驻命中且注入位置为 before 的世界书与内嵌世界书条目（或 `position` 映射 beforeChar）。
+     - `charDescription` → 主角色/当前生效角色卡的 `description`（酒馆原字段，非玩家 persona）。
+     - `charPersonality` → 角色卡 `personality` 原字段。
+     - `scenario` → 角色卡 `scenario`（及需要合并的故事场景补充，规则固定并可见）。
+     - `worldInfoAfter` → after 位置的世界书条目。
+     - `dialogueExamples` / `mesExamples`（兼容酒馆常见 identifier：`dialogueExamples`）→ 角色卡完整 `mes_example`（见 P-06，处理 `<START>` 分段与 `{{char}}/{{user}}` 替换）。
+     - `personaDescription` → 当前玩家 Persona 描述（`{{user}}` 身份描述；**绝不放角色 creator_notes 或角色 background**）。
+     - `chatHistory` → 聊天历史消息序列；历史前后的块顺序由 `prompt_order` 决定（在 chatHistory 之后的块自然渲染到历史之后，不得再塞回前缀末尾！）。
+     - `jailbreak` → 预设 post-history 指令块在 `prompt_order` 中的位置（若被用户拖到 chatHistory 之后，就必须出现在历史末尾；若启用“历史后注入语义”则按预设原位置精确渲染）。
+     - 角色卡 `system_prompt` 与 `post_history_instructions`、卡/预设 `extensions.depth_prompt`：有卡片指定 `depth/role` 时严格按卡片注入（`role` 支持 `system/user/assistant`）；未指定时用可配置的默认 depth/role（默认 authorNote depth=4、role=system，可在故事设置改）。角色卡 `system_prompt` 在酒馆语义中默认替换或并入主提示槽位的行为必须可配置（选项：`mergeWithMain`（默认，独立块附在主提示后，不覆盖预设 main）/ `replaceMain`（酒馆“替换主提示”模式）），导入预览中明示。
+  3. **角色卡/预设 `post_history_instructions`、作者注 `authors_note`**：不再混进 `extraSystemNotes`；作者注以可配置 role（默认 system）插到历史倒数第 `authors_note_depth` 条消息处（或历史末尾，若深度超出则插在 chatHistory 最前并注明）；预设或卡片的其他 `atDepth` 块保留自己的 `depth`、`role`、注入顺序（`injection_order`/`order`）。同深度多条的先后顺序按“插入深度定位后，order 大的更靠后（更靠近最新消息）”或酒馆标准规则固定实现并写单元测试，不随机。
+  4. **预填充 `prefill`**：预设顶层 `prefill` 与块级 prefill 接入生成链路。先核对 `ProviderCapabilities` 与 `data/adapters` 对 assistant prefill 的支持：原生支持（如 Anthropic `messages` 末尾 assistant）走原生；不支持原生 prefill 的 OpenAI 兼容接口提供明确策略选项（默认：按能力映射为末尾 assistant 消息并在 Prompt 面板标“prefill 兼容映射”，或用户选“不使用 prefill”），并在请求预览里展示最终消息序列。绝不把 prefill 悄悄拼进 system prompt 或丢掉。
+  5. **Aster 自带规则让位**：`tavernCompat` 下，Aster 自带中文 `guardrails`、`_outlineFreeGuide` 的机械阶段文案、Aster `styleGuide` 默认**不注入**（如保留世界硬规则，放在显式可选的 `worldRules` 槽/世界书位置，不覆盖预设主提示）。
+     - 状态补丁契约 `state` 块与角色提议契约 `cast` 块：酒馆兼容模式下只有用户开启对应能力（状态写入非 off，或允许角色收录提示）才注入，作为**明确命名的可选契约块**插入到配置的 depth/role（默认作者注深度或预设末尾指定位置），不作为全工程最高优先级 `required` 强压预设主提示；当预算不足需要让位时，契约块可降级为精简指令，且绝不让主提示/jailbreak 被裁。用户把状态写入设为 `off` 时，绝不注入 state 契约，模型若仍输出 ```state 块也由清洗器剥掉并记诊断，不改状态。
+     - **流式/JSON 清洗与历史的关系**：发给模型的历史是“剥离协议块（state/outline/cast/think 等机器块）与分段控制标签后的模型自然原文”，保留原标点、引号、换行、`*` 等符号；界面显示同一原文派生的显示层结构。
+  6. **多 Provider 消息组装正确性**：扩展内部消息模型以保留 `role`（`system/user/assistant`）、`content`、可选 `name`（OpenAI 支持时透传）与来源元数据，不得中途降级成只有二值 role 的字符串丢掉 `system`/`assistant` 区分。Anthropic / Gemini 等要求 user/assistant 交替的接口，在**最末端适配器层**做相邻同 role 合并或 system 块提升（遵循现有 adapter 规则），但 Prompt 面板同时展示“逻辑消息序列”与“实际 HTTP 请求体预览”，不篡改 role 标签含义。
+
+- **Aster 增强模式（`asterEnhanced`）**：
+  - 以酒馆预设框架/指定槽位为基础（若当前无预设块，提供内置基础模板），把 Aster 的增强能力作为**显式命名、位置/role/预算优先级可配置、非无限 required** 的增强块挂载进去：主提示与 jailbreak 默认受保护不被裁（`protected=true`）；状态快照、主角色完整档案、世界书、记忆按预算优先级分配（见 P-06 预算顺序）；大纲块严格按 P-09 三级规则注入（L1 不注入）。
+  - 用户可以在播放页 Prompt 结构面板里逐块开关、临时禁用某块对比。
+
+## 4.2 统一采样与预设采样的关系（避免规则打架）
+
+- 请求最终使用的采样参数来自 `StorySettings`（用户在故事设置或播放页快捷调参抽屉里直接看到的值），按 `Sampling.resolve` 与 `ProviderCapabilities` 过滤。
+- 导入预设时解析预设自带采样（`temperature, top_p, top_k, frequency_penalty, presence_penalty, repetition_penalty, max_tokens/openai_max_tokens, context size/openai_max_context` 等，按预设文件实际存在的字段读取，保留未知字段）：导入完成页展示“预设推荐采样 vs 当前故事采样”对照，按钮「应用到当前故事采样」一键写入 `StorySettings` 并记录来源（`samplingSourceLabel` + 预设快照值）。
+- 在故事设置显示每个关键参数的来源标签（如“来自预设：某某 / 手动修改 / 接口默认值”）与“被接口能力裁剪/不支持”提示；提供「还原为当前预设推荐采样」按钮。
+- **不做**“预设持久绑定模型接口与正则集，切预设时自动换模型接口/换正则包”（这是非目标）。
+
+## 4.3 原文与显示分段双轨、归因与归属分离
+
+- `messages.content`：新消息一律存 **模型纯净原文**（清洗协议块与分段控制标签语法本身后保留的自然文本，保留原引号「」、“”、『』、`"*"`、换行与排版，绝不加 `名字：`、绝不把引号统一替换成「」）。用户手动编辑消息时，`content` 就是用户编辑后的文本。
+- `messages.segments`（已有列，JSON）：仅作 **UI 显示层分段元数据**。扩展 Segment JSON 结构（向后兼容旧字段，未知字段保留）：`{ kind: narration|dialogue, text, speakerId, speakerName, attribution: explicit|parsed|inferred|unassigned|manual, sourceSpan?: [start,end] }`。
+  - `sourceSpan` 记录该段在 `content` 中的原文字符区间（增量渲染时维护或完成后对齐），确保 UI 高亮/复制/拉黑定位准确。
+  - `text` 为展示用文本；AVG 的 `DialogueCard` **不再无条件包一层 `「…」`**（见现有 avg_reader.dart L329-L336），而是按原段落的引号样式展示或配置展示样式；`speakerName` 为 null 且 `speakerId` 为 null 的台词显示为“未指定角色”（样式弱化、可点选归属），**不显示成“旁白”冒名顶替，也不挂主角色头像冒充**。`narration` 才属于旁白/叙述卡。
+- 模型历史永远读 `content`（或其编辑后的原文）；AVG/气泡切换只切换渲染器，绝不改 `content`、绝不触发重新编译落库。
+- **单聊角色归属与视角分离**：
+  - `activeSpeaker`（主互动角色，决定本轮重点生成视角/完整档案）默认**自动锁定主角色**（持久保存在故事/分支设置 `pinnedSpeakerId` / `primaryCharacterId`，重启不丢；酒馆单卡导入默认锁主卡角色；用户可在三态在场栏改锁/取消锁定或临时指定其他角色）。
+  - `povCharacterId`（知识/秘密/私人状态可见性的视角人物）：默认等于主角色或 Narrator 全知视角，独立配置、独立传给状态裁剪与知识边界，不再与“这条消息是谁说的”硬绑。
+  - 消息入库的 `characterId` / `role`：单聊主角色已锁定且该回复属于主角色回应（或未明确属于他人的叙述回合）时，消息角色归属按新规则存储，**不再因为 `speaker==null` 一律写 `MessageRole.narrator` 造成界面显示“旁白”和记忆“旁白：”**。显示层的主标题优先取消息真实归属角色，多角色混杂的未分段回复显示“叙事”而非错标成某一个人开口。明确规则：若一段回复同时包含叙述与多个 NPC 明确台词，整条消息在气泡模式按自然段展示，AVG 模式按分段卡展示，不强行给整段回复一个错误 speaker。
+
+## 4.4 统一回合/整拍状态机与幂等后台协调器
+
+把分散在 `PlayController` 与 `StorySession` 里的忙碌标志收敛成一个明确的回合状态机（UI 状态 + DB 持久状态分离且一致）：
+- 状态：`idle → preparing → generating (含当前角色/第几人/总几人) → awaitingConfirmation（可空） → committing → finalizingBackground → idle`，任意活跃态可转 `cancelling → idle/failed`。
+- 每个异步任务携带不可伪造的 `runToken`（包含 `storyId, branchId, beatId/turnId, branchHeadVersion`）。任何 stream 回调、`await` 返回后的 UI setState、后台写库前都必须检查 `runToken` 仍是当前活跃 token；旧任务迟到的结果**丢弃并记审计/日志**，绝不覆盖新消息、Swipe 列表或新建议。
+- **幂等 TurnPostCommitCoordinator（后台收尾协调器）**：负责记忆即时层（可选，见 P-08 防重复策略）、滚动摘要检查、候选建议（若开启自动）、自动出图判定（若开启）。用 `turnId` 作为幂等键，在 DB 记录每个 turn 各后台子任务的执行状态（`pending/running/done/skipped/failed`）。因此无论一回合是“自动提交”还是“先出正文后确认状态”，**后台收尾都只跑一次、不漏跑、不因重启丢跑**；用户在后台角标可看到哪个子任务在跑/失败/未授权，可单独取消或手动重跑。
+- 整拍锁（群聊）：从第一角色开始到本拍所有计划角色完成/失败结束/用户取消为止，`busy` 始终为 true（不随单角色 `TurnCommitted` 释放）；组内单角色完成只更新 beat 进度与消息列表，不触发 `_afterCommit`。整拍结束统一触发一次协调器。提供显式按钮「插话并停止剩余发言」（停止当前流 + 取消未开始角色 + 释放整拍锁 + 保留已生成角色的发言 + 聚焦输入框；尚未入库的半截流式文本放入输入框草稿供编辑，不弹复杂多选对话框）。
+
+## 4.5 状态、记忆、大纲、分支变量与改稿的版本一致性模型
+
+- 所有由回合产生或可推进剧情的外部效果（`StoryState` 补丁、大纲节点状态/顺序变更记录、分支级持久变量、由该回合派生的记忆归属区间）都要能按分支历史版本/回合锚点回溯。
+- 充分利用已有的 `state_snapshots` / `state_history` 与分支机制；对于大纲进度与持久变量，建立**按分支、按回合 seq 记录的变更日志/快照**（可新增 v11 表，见第 5 节），使：
+  - 切换某条旧消息的 Swipe 候选时，若不同候选对应不同状态补丁/大纲推进，在**同一事务**内切换到该候选关联的状态与大纲进度快照（或明确恢复到该候选生成时的状态视图，具体规则在 P-10 写清）；
+  - 编辑/删除旧消息、撤销时，系统能准确计算“受影响的后继效果集合”，给用户清晰选项并保证撤销可恢复（详见 P-10）。
+
+---
+
+# 5. v11 数据库纯加法迁移与旧数据修复
+
+## 5.1 迁移规则
+
+- `kSchemaVersion` 从 `10` 升为 `11`，在 `kMigrations` 追加 `Migration(11, 'ux_rp_overhaul_v11', [...])`。
+- 只用 `CREATE TABLE`（含必要索引与外键）、`CREATE INDEX`、`ALTER TABLE ... ADD COLUMN`。每个 `ADD COLUMN` 必须有常量默认值或允许 NULL，方便 SQLite 原地执行。
+- **优先使用 JSON 承载设置与小元数据，避免滥加 SQL 列**：
+  - `StorySettings` 存在 `stories.settings` JSON 中：新增的 `promptMode`、三级大纲配置、节奏倾向、拉黑作用域、extraBody、reasoningEffort、后台自动开关、`activePresetId`、主角色锁定 id、状态展示映射配置等，全部放进 `StorySettings.toJson/fromJson`（`fromJson` 对老 JSON 缺字段返回安全默认值，未知 JSON 字段读入 `_extraSettings` 原样写回，保证 forward/backward 兼容）。为这些字段写序列化 round-trip 测试。
+  - 消息级附加标志（如 `rawProseAvailable`、`promptPresetSnapshotId`、变量快照锚点、显示覆盖标志）可放 `messages.meta` JSON（通过类型安全的 helper 读写），已有 `segments` 列继续存显示分段 JSON。
+- 需要 SQL 列/新表保证查询、索引或原子关系的内容，在 v11 加法创建。建议清单（动手前核对 `schema.dart` 已有列，已存在的绝不重复添加）：
+  1. `presets` 表追加列：
+     - `prompt_order TEXT NOT NULL DEFAULT '[]'`（当前选中的 character group 的 identifier→enabled 顺序）
+     - `prompt_order_groups TEXT NOT NULL DEFAULT '{}'`（保留多组 character_id prompt_order 原始映射，修多组只留最后一组的 bug）
+     - `sampling_json TEXT NOT NULL DEFAULT '{}'`（预设解析出的采样与 context 参数）
+     - `raw_extensions TEXT NOT NULL DEFAULT '{}'`（预设文件顶层与 block 内未建模扩展字段原样保留，导出时合并回去）
+     - `source TEXT NOT NULL DEFAULT 'manual'`（manual / tavern_import）
+     - `revision INTEGER NOT NULL DEFAULT 1`（预设编辑乐观锁/缓存失效用）
+  2. `message_swipes` 表：核对现有列，确保每个候选保存独立 `content`（原文）、`segments`（显示分段 JSON）、`reasoning` 以及该候选生成时关联的状态补丁/快照标识（如新增 `patch_id TEXT`、`state_snapshot_seq INTEGER` 或可空列），切换候选不再丢原文或串状态。
+  3. 群拍与部分失败恢复表（或扩展 `turns` 可空列 + 新子表）：建议新增 `turn_beats`（`id, story_id, branch_id, user_message_id, base_version, status, plan_json, last_error_kind, last_error_message, created_at, updated_at`）与 `turn_beat_items`（`id, beat_id, position, speaker_character_id, speaker_name, status(pending/generating/committed/failed/cancelled), turn_id, message_id, failure_message, updated_at`），用于记录一拍计划发言顺序与每个角色状态，重启/失败后能从断点续跑；关联 player 消息只在 beat 级保存一次。
+  4. 大纲/变量可回滚变更记录：新增 `branch_story_progress`（或 `progress_events`，存 `branch_id, seq_anchor, turn_id, kind, payload_json, inverse_json, created_at`）与 `branch_variable_snapshots`（或版本化 `branch_variables` 历史，按 `branch_id, version/seq_anchor, variables_json` 保存可回滚快照），支撑 swipe/undo/edit/delete/fork 回滚。持久变量当前值可存 `branches` 的 JSON extra 列（若有）或新表 `branch_variables(branch_id, name, value_json, updated_at, PRIMARY KEY(branch_id, name))` 配合变更日志回滚。
+  5. 套话黑名单（P-10）与自定义状态块映射（P-11/P-12）：如果按故事/全局可复用存储，可新增 `banned_phrases(id, scope, story_id, phrase, note, enabled, created_at)`；自定义状态块映射规则也可存 `StorySettings` JSON 或 v11 新表 `state_card_mappings`（选用一种并写清理由，保持简单）。
+  6. 酒馆正则与角色卡/世界书缺失列：
+     - `regex_rules`：核对现有 `story_id, pattern, replacement, stage, order_no, ...`（`schema.dart` L404+）后，补齐缺失的 `placement TEXT`、`prompt_only INTEGER`、`display_only INTEGER`、`min_depth INTEGER`、`max_depth INTEGER`、`run_on_edit INTEGER`、`substitute_regex INTEGER`、`source_json TEXT`（存原始酒馆 JSON 便于无损再导出）。`stage` 旧值迁移映射到 `placement` 时保留原行为。
+     - `lore_entries`：核对现有 `keys, secondary_keys, probability, position, depth, recursive, priority` 等列与 `LoreEntry` 字段，缺失的高级规则字段（`selective_logic`、`case_sensitive`、`match_whole_words`、`use_regex`、`injection_role`、`insertion_order` 若与 priority 分离、预算保护标志 `budget_protected` 等）用 v11 `ADD COLUMN` 补齐并写清默认映射。若 `insertion_order` 语义等同现有 `priority`，优先复用 `priority` 并在 UI/导入导出层精确映射 `insertion_order`，避免双列打架（在代码注释与导入预览写明）。
+     - `characters`：优先把结构化的酒馆原字段保存在 `characters.extra` JSON 的固定子键（如 `extra.tavernFields`）或直接利用/扩展 `card_json` + Dart 强类型访问器，并在 `Character` domain 暴露清晰命名的一等 getter（`cardDescription, cardPersonality, cardScenario, mesExampleRaw, cardSystemPrompt, postHistoryInstructions, depthPromptText, depthPromptDepth, depthPromptRole`），让 UI 直接编辑这些字段；若为了 FTS 或查询方便加 SQL 列也可，但不得把 `personality` 继续写进 `speech_style`。编辑卡页保存时**同步更新**对应字段与导出用的 `card_json`（保留原 PNG tEXt/chara JSON 未修改扩展）。
+
+## 5.2 迁移测试与备份兼容（必做）
+
+- 写迁移测试：
+  1. 用真实 v10 DDL（从 `kMigrations` 跑到 v10）构造含故事、分支、多条消息（含非空 segments、多 swipe、书签）、非默认 `is_default` 预设、角色卡 `extra/card_json`、记忆、世界书、正则规则、授权的样本库；执行 v11 迁移；断言原行数和所有原字段值不变、`PRAGMA integrity_check` 为 ok、外键检查通过、`user_version == 11`。
+  2. 全新安装直接跑到 v11，断言所有新列/新表存在，`kSchemaVersion` 一致。
+- 备份兼容：阅读现有 `.aster` 备份导出/导入代码：
+  - 若备份含 SQLite 数据库快照，验证恢复旧版 v10 备份后重新打开会自动执行 v11 迁移（且迁移前对恢复库完整性有保护）；
+  - 若备份还含 JSON manifest / DAO 逐表导入导出，必须把新增列/新表纳入导出与导入（含旧备份缺少这些键时用默认值），同时确保任何备份都**不包含 API Key** 与未脱敏 `extraHeaders` 密钥值（自定义 header 若非敏感可保留但导出预览要提示，含 `authorization`/`api-key`/`token` 的 header 一律不进备份或脱敏后由用户重填）。
+  - 写“v11 导出 → 清空新库 → 导入 → 消息原文/segments/预设 prompt_order/采样/正则 placement/变量/黑名单完全一致”的往返测试，以及“读 v10 旧备份 → 导入 → 默认值补齐且数据完整”测试。
+
+## 5.3 历史脏数据的诚实处理与「修复旧导入角色卡」工具
+
+- **老消息不改写**：升级前已经被 `segmentsToPlainText` 改写成 `名字：「…」` 或 `台词：「…」` 的老消息，数据库里已没有真正的原始模型输出。**绝对不要**用正则反推伪造“原文”覆盖 `content`。升级后这些老消息标 `rawProseAvailable=false`（存 meta），保持 `content` 原样继续参与历史；界面可在长按照片/详情里显示“该条为旧版格式化存储”小提示（不弹窗骚扰）。升级后的新回合、新 Swipe 候选、重新生成（regenerate swipe 走新落库逻辑）全部 `rawProseAvailable=true`。
+- **旧导入角色卡不静默覆盖**：用户在 0.7.2 旧版导入的卡可能后来手动改过 `speechStyle` 或 `background`。写「修复旧导入角色卡」工具（放在角色卡编辑页菜单、导入/角色管理页可发现的入口）：
+  - 扫描有原始 `card_json`（或 PNG 内嵌数据快照）的角色，比对 `speechStyle` 是否等于被截断的 `personality` 片段、`background` 是否等于被截断的 `creator_notes` 片段；
+  - 输出预览列表：每张卡列出「可还原字段」与「当前值是否疑似被后续手改过」。默认只勾选**可明确证明是旧导入器产物且用户未手改**的项；疑似手改过的默认不勾，但允许用户查看左右 diff 后强制勾选。
+  - 用户确认后一次性事务修复并写原字段独立存储，重建 `card_json` 中对应字段，同时保持 `persona`/description 等对应正确语义；修复前自动写入可撤销的快照，提供「撤销上次字段修复」。**玩家 Persona 曾被误写入角色 description 的**：仅当能证明该 Persona 是导入向导自动新建且未被用户改过时才在预览中提示修复为干净默认玩家描述，默认不勾，由用户决定。
+
+---
+
+# 6. 详细功能需求（P-01 ～ P-12）
+
+以下每条均为本轮要实现并测试的需求；相互交叉引用处按统一架构落地，不要写两套并行互不知情的逻辑。
+
+## P-01 双模式编译器、marker/深度/role/prefill 与采样导入
+
+1. **重写预设到编译器的桥接**：不再用 `_presetNotes()` 把预设拍平成字符串。新增 `PresetPromptPlan`（domain 层纯数据）：包含按 `prompt_order` 排序后的 `PresetPromptBlock` 列表（保留 identifier、name、content、role、enabled、isMarker、depth、injectionOrder、systemPrompt 标记、块级 prefill、原始扩展字段）、预设顶层 `prefill`、`authorsNote`、`authorsNoteDepth`、采样参数。
+2. **接入 `ContextCompiler`**：让编译器支持以 `prompt_order + marker 锚点` 组装完整消息列表（而不仅是固定 slot 前缀），具体规则见 4.1。旧的 `_Slot` 内部仍可用于预算分组与诊断，但最终渲染顺序必须严格反映逻辑消息序列，不再把所有非 `afterTranscript` 块压进 system 前缀末尾。
+3. **保护与预算裁剪优先级**：
+   - 预设中 `enabled=true` 且非空、非 marker 的主提示块、`jailbreak`、角色卡 `system_prompt`/`post_history_instructions` 默认标记为 `protected`（预算不足时最后才裁，绝不因为排在 order 50+ 就先被丢）。允许用户在预设编辑器里对单个块切换“受预算保护/可裁剪”。
+   - 裁剪顺序默认（可由高级设置覆盖）：先裁低优先级未命中但常驻的边缘世界书/远端低相关记忆/未出场角色档案 → 再裁重复的状态细节与模板提示 → 主角色 `personality/mes_example` 与当前互动角色完整档案受保护（不先砍口吻样例） → 受保护的预设主提示/jailbreak/玩家当轮输入最后动。任何被裁/被压缩的块都必须出现在 Prompt 结构面板里标明 `dropped/trimmed` 与原因。
+   - 保留超窗降级重试 `_compileWithDegrade`（context 超模型窗口时逐步降级），但**永不丢弃玩家最新输入与受保护主提示**；若窗口连受保护最小集都放不下，抛出清晰的 `BudgetExceeded` 错误并在 UI 给出“一键打开快捷调参抽屉降低预留输出 token / 开启窗口自动预算”的按钮。
+4. **上下文窗口与输出上限关系**：集成 `effectiveContextBudget` / `ContextBudgetMode.auto`（见 `sampling.dart` L178+）。接口 `contextWindow` 默认 8000 而故事 `maxContextTokens` 默认更大时，界面显示真实生效窗口 = `min(故事窗口, 接口窗口)`，并在设置旁直接提示“当前受接口窗口 8000 限制，点此修改接口窗口或拉取模型参数”。
+5. **`name` 与 depth role**：编译产出的逻辑消息保留 `name`（可选）。`_insertAtDepth` 与作者注/世界书 @depth 支持 `system/user/assistant` 目标 role，按 4.1 第 6 条在各 Provider 适配器末端做格式适配，逻辑角色不被悄悄改成 system 导致模型把作者注当系统最高指令或当用户发言。
+
+## P-02 全功能预设编辑器、作用域与无损导入导出
+
+1. **生效模型清晰化**：
+   - 规则：`StorySettings.activePresetId`（当前故事显式选择的预设 ID）→ 若为空，找 `story_id == 当前故事 && is_default` → 再找全局 `story_id IS NULL && is_default` → 无预设（纯内建基础槽位）。只要当前故事显式选了一个 `story_id` 为本故事或全局的预设，都直接生效，不被其他全局默认抢占。
+   - 在预设列表每一项用清晰徽标区分：「当前故事生效中」「全局默认」「已启用（候选中）」「已停用」；列表行的开关/主按钮文案直接写「设为当前故事使用 / 取消当前故事使用」（设置/清除 `activePresetId`），不再出现一个拨动 `enabled` 却改变“是否生效”的假开关。`enabled` 只表示该预设是否可被选用/启用，UI 文案解释清楚。
+2. **全功能编辑器**（改造 `preset_editor_page.dart` 及新建/编辑子页，摆脱只读）：
+   - 顶层：新建预设、从现有复制（复制为新 story 覆盖或新全局副本可选）、重命名、编辑描述、删除（非正在生效的才可直接删，正在生效的删除需确认并清除引用）、切换作用域（全局库 / 仅当前故事覆盖，切换时提示影响范围）。
+   - 块列表：支持增（新建自定义块、插入内置 marker 占位块）、删、复制、**拖拽调序**（调序后同步更新 `prompt_order` 的 identifier 顺序，marker 也可在酒馆允许的范围内移动位置）、启用/禁用、编辑名称/identifier（改 identifier 时自动同步 `prompt_order` 引用，若新 identifier 冲突禁止保存）、编辑 `content`（大文本多行编辑器，支持宏插入快捷按钮）、`role`（`system/user/assistant`）、`depth` 与 `injection_order`（针对 depth 注入型块）、`systemPrompt` 标记（酒馆专用字段，保留透传）、「受预算保护」开关。
+   - 预设顶层编辑：`prefill`（多行）、作者注 `authors_note` 与 `authors_note_depth`、预设采样参数查看与「应用到当前故事采样」按钮（显示与故事当前采样的差异）。
+   - 未在 `prompt_order` 中出现的块：编辑器显示「未列入 prompt_order」分组，提供按钮「按末尾追加进 prompt_order / 保持仅存储不注入」，规则明确可见。
+   - 保存后立即失效相关 provider 缓存并刷新播放页的 Prompt 结构面板预览；若当前正处于某故事编辑页，保存不改变其他故事已 pin 的预设。
+3. **无损导入导出与多组 prompt_order**：
+   - 解析 `prompt_order` 全部 group：为当前/默认 character_id（酒馆常用 `100001` 或无角色特定组，按酒馆规则优先匹配目标角色/默认组）选出生效顺序存 `prompt_order`，全部 group 原样存 `prompt_order_groups`；修复只保留最后一组的问题。
+   - 导出 JSON 时：以原始导入 JSON（若保留）或标准酒馆结构为骨架，合并当前 `prompts`、`prompt_order`（当前组及保留组）、`prefill`、`authors_note`、`authors_note_depth`、当前保存的采样字段（若预设绑定了采样字段则导出当前编辑后的采样）、以及 `raw_extensions` 中未建模的顶层与块内扩展键。做一个复杂预设（含 `prompt_order` 多组、未知扩展键 `extensions.xxx`、自定义 marker、采样字段）「导入 → 修改某块文本 → 导出 → 再导入」测试，断言未知字段和结构不丢、修改生效。
+
+## P-03 宏与分支变量系统（预览同源、可回滚）
+
+1. **宏支持清单**（在 `lib/core/context/macros.dart` 统一实现，字符串语法文档化）：
+   - 身份宏：`{{char}}`、`{{bot}}`、`<BOT>`、`<bot>`（映射当前发言/主角色名，规则见下）、`{{user}}`、`<USER>`、`<user>`（映射当前 Persona 名）、`{{charIfNotGroup}}`（单角色非群聊或说话人明确时为主角色名，多角色群聊未指定单一发言者时回退默认助手/角色组名规则，写明行为）、`{{world}}`、`{{persona}}`、`{{time}}`、`{{date}}`、`{{weekday}}` 等已有或可自然补齐的基础宏。
+   - 随机宏：`{{random:a,b,c}}`、`{{pick:a,b,c}}`（支持转义分隔符或用引号/反斜杠保护逗号的简单规则，写明支持范围）与 `{{roll:1d20}}` / `{{roll:20}}`（标准骰子 `NdM+K` 安全解析，限制骰子数与面数上限防资源滥用）。
+   - 变量宏：`{{getvar::name}}`（兼容 `{{getvar:name}}` 单冒号写法）读取变量，未定义返回空串 `""`；`{{setvar::name::value}}`（兼容单冒号语法）设置变量（允许空值覆盖、支持嵌套简单变量展开但限制递归深度 ≤ 5 防循环）。作用域：
+     - 当轮临时变量：在单次提示词编译内从编译开始继承的分支变量快照出发演算，编译结束即丢弃，**不写入分支持久变量**；
+     - 分支持久变量：写入请求必须指明是持久写入——酒馆里 `setvar` 常需跨轮保持，**这里按酒馆默认语义将 `{{setvar}}` 写入当前分支的持久变量**，但在**预览模式下只做内存演算绝不写库**；写入时机：持久变量变更与实际回合提交绑定——即编译产出的 `variableMutations` 列表随本回合 `commit` 在同一个事务里落库（若本回合生成失败/取消且未提交消息，则这些副作用不落库！这保证预览与取消都不留脏变量）。另提供可显式调用的临时宏 `{{settempvar::name::value}}`（纯当轮临时，不落持久表），并在宏说明里解释二者区别。
+   - `{{char}}` 在多角色场景下的确定性解析：编译时若已知当前 `activeSpeaker`（单聊锁定角色或群聊当前 speaker），`{{char}}` 解析为该角色；世界书/预设静态前缀在群聊轮换 speaker 时若含 `{{char}}`，按其所在作用域解析（ speaker 特定段解析为当前 speaker；全局主卡段默认解析为主角色或保持固定主卡——规则固定并在 Prompt 面板显示本次替换结果，绝不一次编译里同名字段忽而 A 忽而 B 无规律）。
+2. **确定性与预览同源**：
+   - `MacroContext` 注入 `seed`（由 `storyId + branchId + targetSeq/turnRequestId` 稳定哈希生成，用户也可在高级设置重 roll 本轮 seed）和固定 `now` 时间。预览生成一个 `MacroSnapshot`（包含解析后的文本 + 随机 seed + 模拟演算后的变量环境 + 未识别宏列表 + 模拟变量变更列表）；当用户不修改输入/参数直接点发送时，**复用同一个 `MacroSnapshot`** 或相同 seed/基准重算（测试结果必须逐字节一致）；`setvar` 只有在正式提交事务里才写库，预览不写库、重复预览不重复叠加 `value = value + ...` 之类（注意本项目只支持字符串 set/get 或有限算术语法则明确写出支持语法）。
+3. **未识别宏高亮**：在 Prompt 结构面板和预设编辑器预览里扫描残留的 `{{...}}` / `<USER>` 类未识别标记，黄色高亮列出名称与出现块，提示“未知宏将原样发给模型”，并提供一键忽略（不再提示某宏）选项。
+4. **变量与分支/swipe/undo/edit 一致**：
+   - 分支隔离：每个分支有自己的持久变量集合，`fork` 时复制当时的变量快照到新分支。
+   - 回滚：每回合提交时记录变量变更前后值（写进第 5 节的 `progress_events` / 快照表，存 `inverse_json`）；切换 Swipe 候选、撤销回退到某 turn、删除/回滚到某 seq、分叉回旧时，变量表恢复到对应锚点版本（测试覆盖：回合 1 setvar A=1，回合 2 setvar A=2，swipe 回合 2 走未 setvar 分支后 A 变回 1；undo 回合 2 后 A 保持对应分支预期值）。
+
+## P-04 酒馆正则脚本兼容、宏交互与状态块清洗
+
+1. **正则核心修复**（`lib/core/text/regex_pipeline.dart`）：
+   - 用替换展开函数支持 `$1`、`$2`…`$99` 以及 `$&`（完整匹配，若实现需写文档）与字面 `\$` 转义；越界捕获组展开为空串而非抛异常；无捕获组时 `$1` 输出空串或保留并警告（采用展开为空串并记规则警告，符合常见预期，测试中固定行为）。
+   - 支持解析 `/pattern/flags` 形式（自动识别首尾 `/` 与非转义最后一个 `/` 分隔，支持 `g/i/m/s` 标志映射到 Dart `RegExp(caseSensitive, multiLine, dotAll)`；无 `g` 时酒馆语义多为全局替换或单次——**明确按所选兼容语义执行：正则替换默认全局 `replaceAll`，除非规则声明只替换首个并在导入说明标注；flags 中的 `i/m/s` 必须生效，未知 flag 在导入预览警告**）。
+   - 保留 `RegexPipeline` 的 ReDoS/超时与替换次数上限防护：所有正则匹配在隔离的受控执行单元中运行，设置单次匹配超时（默认 ≤100–200ms）与最大输入长度；超时规则跳过该次匹配并记录诊断，绝不允许卡死 UI 或流式输出。流式期间对不完整 chunk 不跑跨段回溯正则（仅在完整段/行或最终清洗时运行重型正则），保证流式丝滑。
+2. **导入酒馆正则脚本 JSON**（单个对象或数组）：
+   - 字段映射：`id`（保留到 source）、`scriptName`→名称、`findRegex`→pattern、`replaceString`→replacement、`placement`（支持 int 或 int 列表；按酒馆定义：用户输入/AI 输出/世界书/斜杠命令/推理思考等位置）映射到 Aster 的 `input`（用户消息发送入库前或编译前，见下）、`display`（仅 UI 显示渲染时）、`prompt`（发送给模型时编译历史/上下文中）阶段；`promptOnly`/`markdownOnly`（如果脚本 JSON 带有这些扩展布尔键，尊重其真实语义）与 `placement` 联合决定目标阶段；`minDepth`/`maxDepth`（按消息距聊天末尾的深度过滤，0 为最后一条消息；说明是“逻辑消息深度”，对组装的每条历史消息判定）、`runOnEdit`（编辑消息后是否重新套用该规则）、`substituteRegex`（0/1/2 对应不替换宏 / 替换后匹配 / 原样仅替换部分宏的标准语义——实现并写明子集：0 与 1 完整支持，2 若复杂则明确在导入预览提示降级到 1 或 0 的规则，不静默错跑）。
+   - **绝不混淆“改数据库原文”与“只改发出去的 Prompt / 只改屏幕显示”**：
+     - `prompt` 阶段（含 `promptOnly`）的规则只在 `ContextCompiler` 编译要发给模型的消息副本上执行，**绝不修改数据库里的 `content`**，Prompt 面板显示“该条消息经过 N 条正则处理，展开查看处理后文本”。
+     - `display` 阶段只在 UI 渲染文本/分段显示时执行，**绝不进入模型历史**。
+     - 输入阶段规则若作用于玩家输入：默认在“发送前预览并生成发往模型的输入”上执行，玩家消息在 DB 里保存**用户原始输入**，发送编译时套用 `placement` 含用户输入的规则（保证可重复编辑与回滚，不把正则副作用永久烙进原文）。若用户选择旧版兼容的“入库即替换”，提供显式选项但默认关。
+     - 酒馆中没有对应执行环境的 placement（如 slash command 执行脚本）在导入预览标为「仅保存不执行（当前版本无斜杠命令脚本引擎）」；世界书 placement 若支持则在世界书内容注入前套用并在预览标来源，若本轮未实现世界书 placement 注入就在预览明确标「不支持」——必须诚实标注，不能静默套错位置。
+   - 作用域：全局正则 vs 故事级正则 vs 插件贡献正则；优先级/执行顺序清晰（按 `order` 稳定排序），在正则列表页展示每条规则当前作用域、阶段、启停和命中预览。
+3. **正则管理与试跑 UI**：在设置「正则与插件」以及故事内正则入口提供：
+   - 导入酒馆正则 JSON（文件或粘贴 JSON 文本均可，粘贴入口对手机用户很重要）→ 导入预览页列出脚本名、原始 placement、映射到的阶段、深度范围、宏替换模式、不支持项黄字提示 → 用户勾选确认后保存（默认故事级，可切全局）。
+   - 单条规则「实时试跑」面板：输入一段样例（可一键填入当前最后一条 AI 回复或玩家输入），即时显示替换后文本、匹配次数、耗时，若超时显示“正则超时已拦截”；试跑结果同时显示“这是改了原文/只改 Prompt/只改显示”。
+   - 正则列表支持启用开关、上下移调顺序、编辑、删除（Story 规则物理删或停用清晰，插件规则只读但可全局/单故事禁用该条覆盖）。
+4. **自定义状态块与协议块清洗**：酒馆预设常让模型输出 `<status>…</status>`、`<state_bar>…</state_bar>`、```yaml/```json 状态块等。
+   - 内置清洗器继续剥离 Aster 自身 `state/outline/cast` 与 `think` 块；新增**可配置的正文隐藏块规则**（直接复用用户正则的 `display`/`prompt` 隐藏规则 + 提供“将标签块设为协议块”的快捷开关）：开启后对应标签块不进入显示正文（或被 P-11 状态卡映射接管），原始 `content` 保留情况遵循 P-07（Aster 自有协议块剥离出 `content` 但可存 reasoning/诊断；用户自定义块默认保留在 `content` 供模型连续记忆，仅显示层用 display 正则隐藏并映射成卡片——**默认保留模型上下文中的自定义状态块**，因为它往往是酒馆预设跨轮维护状态的方式！这点极重要：不要在酒馆兼容模式下把用户预设自己的状态标签从历史里删了导致预设失忆。只有 Aster 自己的 `state/outline/cast` 机器协议块才从发给模型的历史里剥离，或者对 Aster 状态块也提供保留开关，默认剥离 Aster 自有块、保留酒馆自定义块，并在 Prompt 面板清楚展示）。
+
+## P-05 世界书高级规则与预算防静默挤掉
+
+1. **触发与匹配规则**（`lorebook.dart` + `LoreEntry` 与 DAO）：
+   - 正则关键字：条目 key 支持正则模式（酒馆正则 key 通常以 `/pattern/` 或显式 `use_regex` 标记区分，兼容两种识别并在 UI 标注哪些 key 被当作正则；非法正则在编辑/导入预览标红跳过而不崩溃，且有超时保护）。
+   - 大小写敏感（`case_sensitive`）、整词匹配（`match_whole_words`，对英文按词边界，对 CJK 字符明确回退为子串/边界组合规则并写测试）、递归触发（现有 `recursive` 保持并受最大递归轮数/深度保护）。
+   - `selectiveLogic` 完整逻辑：支持 secondary_keys 的四种酒馆模式：`andAny`（主 key 命中且任一 secondary 命中）、`notAll`（主 key 命中且非全部 secondary 命中，按酒馆 `selectiveLogic` 标准定义核对：ST 中 0=AND_ANY? **执行前务必按 SillyTavern 源码/规范核对数值常量映射**：0 = AND any / 默认（主命中且任一过滤命中）? 注意：在 SillyTavern `world_info.js` 中 selectiveLogic 常量一般为 `AND_ANY = 0`、`NOT_ALL = 1`、`NOT_ANY = 2`、`AND_ALL = 3`——你必须在写映射前用代码注释列出你核对的常量并写 4×正反例单元测试，不能靠猜！）四种逻辑都要有独立正反例测试。
+2. **注入位置、顺序与 role**：
+   - 区分 `insertion_order`（数值排序，决定同组注入先后与预算争抢优先级）与 `priority`（现有字段若是同语义则统一映射并在 UI 只暴露一个清楚名称“插入顺序/优先级”，导入导出都映射到 `insertion_order`/`order` 对应值，说明映射关系，不出现两个滑块互不同步）。
+   - `position` 支持：beforeChar / afterChar / beforeAuthorNote / afterAuthorNote / atDepth（@D）。`@depth` 条目支持指定 `role`（`system/user/assistant`，默认 system）和 `depth`（0=最后一条消息之后或倒数第一条之后，采用与酒馆一致的深度定义并写单元测试固定：depth 0 插入在 transcript 末尾，depth 1 插入在最后一条消息之前），同 depth 多条按 order 稳定排列。
+3. **预算不静默吃掉关键世界书**：
+   - 重构 lore 预算分配：不再把全部世界书一刀切进 `loreBudgetRatio` 硬帽 drop。
+   - `constant=true`（常驻条目）与标记 `budget_protected`（用户可勾选“预算不足也优先保留”）的命中条目优先分配预算，不被默认 20% 帽静默丢弃；若它们本身大到会挤爆上下文，按预算降级截断或报错并在 Prompt 面板红色标出。
+   - 非保护条目按 `insertion_order`/匹配分数（命中主+次 key 数、新近度）竞争 lore 预算池；`loreBudgetRatio` 改为**软目标预算占比**（默认 20% 作为参考，在 Prompt 面板展示“世界书目标预算 X / 实际使用 Y（含保护条目 Z）”），超软帽时优先挤掉低优先级非保护条目，高优先级条目溢出时给出明确提示而不是无声消失。
+   - Prompt 结构面板对每一条「本可命中但因预算被裁/因概率未中/因逻辑未过/因超深度窗口未召回」的世界书条目都能查到未注入原因（概率未中显示本次随机 roll 值与阈值，提供“下次忽略概率试注”的临时开关）。
+
+## P-06 角色卡原字段保真、口吻样例、导入预览与分层档案
+
+1. **原字段独立建模与存储**：
+   - 为角色卡模型补齐独立、可编辑、可注入的一等字段（存储遵循 5.1 第 6 条，推荐 `Character` domain getter + `extra.tavernFields` 或专表 JSON + 同步 `card_json`）：
+     - `description`（角色描述：明确与现有 `persona` 列的映射，先核对 `Character` 代码里 `persona` 的含义并统一注释与 UI 标签，杜绝把“玩家 persona”与“角色 description”都叫 persona 混淆；UI 标签写「角色描述 (description)」与「玩家设定 (Persona)」严格区分）；
+     - `personality`（性格/人格摘要，独立字段，不再塞 `speechStyle`）；
+     - `scenario`（当前场景设定，不再截断重复塞两份无处区分的位置；注入一次到 `scenario` marker 或 Aster 场景槽）；
+     - `mes_example`（原始多段对话样例文本，原样保存 `<START>`、`{{char}}:`、`{{user}}:`、换行与前缀；结构化样例列表可额外派生用于旧 UI，但**注入提示词用保留结构的原始样例**）；
+     - `system_prompt`（角色卡专属系统指令，默认非空才注入）；
+     - `post_history_instructions`（角色卡历史后指令）；
+     - `creator_notes`（**默认仅保存并在卡片详情「作者说明」折叠区展示给玩家看，绝不默认注入提示词**；提供显式开关「将作者说明作为提示注入」，默认关）；
+     - `extensions.depth_prompt`（`prompt`、`depth`、`role`）以及内嵌 `character_book`（继续导入为世界书，关联到角色/世界并标明来源）；
+     - 备选开场白 `alternate_greetings`：导入后全部保留！进入故事或开场页可选择任一备选开场白（作为首条助手候选 swipe 或可选开场列表，切换首条 swipe 不污染后续正文），创建故事时默认选第一个 greetings，用户可长按/开场选择器切换。
+   - 保留 Aster 自有增强字段（`speechStyle` 说话风格补充、`appearance`、`goals`、`forbidden` 等）作为**可选附加人设维度**，不再拿它们顶替或挤掉 `personality`/`mes_example`。编辑卡页（`character_card_page.dart`）修正 L316 标签错误：分别展示并绑定「性格 (personality)」「说话风格补充 (speechStyle，可选)」「完整台词样例 (mes_example，多行原格式编辑)」「场景 (scenario)」「角色系统提示 (system_prompt)」「历史后指令 (post_history_instructions)」「作者说明 (creator_notes，默认不注入)」。保留用户手改内容，导出酒馆 JSON 时把用户编辑后的这些字段正确写回 V2/V3 spec 对应键。
+2. **完整保留口吻样例与分层预算**：
+   - 废除 `extractSpeechExamples` 剥掉 `{{char}}:`/`<START>` 后压成 2×160 字、`cast_dossier.dart` `clip` 压平所有换行和 160–280 字硬截断。
+   - `mes_example` 处理：将 `<START>` 规范替换为清晰分隔（或换行分隔，保留角色名 `:` 前缀，只做宏替换 `{{char}}→角色名, {{user}}→玩家名`，不剥说话人）；按 `<START>` 划成**完整的对话示例块**（每条示例块内部可以有来回多句台词与动作描写，绝不从中间腰斩单条示例！若某单个块本身超过整块上限则保留其完整块或整块不注入并标注原因，绝不截半句台词冒充完整样例）。注入时按 token 预算**整块增加/整块移除**：主角色至少优先保留最相关的 2–3 个完整示例块（示例多时可按与最近对话的关键词相关度选块，而非永远只取前 2 条）。
+   - 分层档案（按相关度，不按死的 `importance>=4`）：
+     - **主互动角色 / 主卡锁定角色 / 当前视角角色**：完整 `description`、`personality`、`appearance`（若配置）、`scenario`（卡级或合并规则明确）、`speechStyle`/goals 补充（有则给）、足量完整 `mes_example` 块、`system_prompt`（按其规则注入）、详细私人/当前状态（若 pov 允许）。
+     - **当前在场且有互动的配角**（最近 N 拍被提及/发言/在场栏标为“在场”）：中等完整度——名称、身份/外貌简述、性格摘要、说话风格、近期目标与相关状态、相关度最高的 1 个完整样例块（预算允许时）；不再只给一行 160 字摘要。
+     - **仅被提及或不在场角色**：默认只给极简名册（名字+一句身份，防止模型不知道谁存在）或不注入；被玩家本轮明确提及/回应时提升到“当前互动对象”层级补全档案；不在场角色不注入私人状态与知识细节。
+3. **导入预览映射可改 + 玩家 Persona 不串味**：
+   - 改造 `import_wizard_page.dart` 导入预览步骤：增加「字段映射预览」区域，逐项列出：
+     - `description` → 角色描述（注入 charDescription）；
+     - `personality` → 性格字段（注入 charPersonality，当前长度/摘要预览）；
+     - `scenario` → 场景字段（注入 scenario 槽）；
+     - `mes_example` → 完整口吻样例（显示识别到 N 个 `<START>` 示例块、共 X 字，默认注入 dialogueExamples 槽）；
+     - `system_prompt` → 角色系统指令（显示注入模式 mergeWithMain/replaceMain，可选）；
+     - `post_history_instructions` → 历史后指令（显示默认 depth/role 及卡片自带 depth/role）；
+     - `depth_prompt` → @depth 注入（显示 depth 与 role）；
+     - `creator_notes` → 仅保存为作者说明，**默认不注入**（复选框可手动开启注入）；
+     - `alternate_greetings` → N 条备选开场白；
+     - `character_book` → N 条内嵌世界书（可选是否一并导入，默认是）；
+     - 标签、species 等额外键若原始 JSON 有则归入可查看的扩展字段。
+     允许在导入页就修改：绑定到哪个已有 `Persona`（默认选中用户全局/现有 Persona，**绝不默认把 `card.description` 写进新建 Persona**；若用户选“新建 Persona”，默认名空或“我”，描述为空模板引导用户自己填，不是角色描述）、是否新建独立世界还是挂到现有世界（选现有世界时不把角色 `scenario` 无提示覆盖世界 `setting`，场景字段留在角色卡 scenario 或经用户勾选才写入世界 setting）。
+4. **主角色焦点持久化、视角分离与三态在场栏**：
+   - 在故事设置/播放页角色栏持久保存 `primaryCharacterId`（主角色/焦点，默认导入主卡或用户设定）与 `povCharacterId`（视角人物，可选“全知叙述者”或某角色）。重启 App 后保持不变，随分支保存或明确是故事级（选一种：建议主角色/视角为故事级默认、分支可覆盖，写入 `StorySettings` 或 branch 配置，写清继承规则）。
+   - 在场栏改为明确的**三态分段控件/循环切换标签**（点击角色 chip 或弹出三选一，不用再靠长按点名猜状态）：
+     - **不在场**：名字灰显/不常驻上下文，本轮不主动让他说话（其历史发言仍在历史记录里；档案不进 `worldFacts`）；
+     - **在场**：在场景中，给中等档案，可自然插话；
+     - **主互动**：当前焦点（等同于将 `activeSpeaker` 锁到它，给完整档案与优先发言/回应位置）。同一时间主互动角色只有一个（也可允许“无固定主互动，全员平等在场”开关给群聊场景，但单聊默认有一个主互动角色）。
+     - 保留一次性“让 TA 下一句回应”快捷指定，但它**只改变本拍发言优先提示，不再把主角色锁定清成 null**。
+   - 知识边界：按 `povCharacterId` 与在场角色隔离私人状态/秘密；`speaker==null` 不再直接跳过知识边界处理，而是按当前 pov 规则处理。
+5. **预算裁剪顺序落实**：验证在紧预算（例如 4000 token 窗口）测试下，主角色 `personality` 与核心完整 `mes_example` 仍在提示词里，优先被裁的是重复状态/低优先级非保护世界书/远端低分记忆，而不是主角色口吻样例。
+
+<<<PART2_HERE>>>
