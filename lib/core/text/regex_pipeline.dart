@@ -7,6 +7,8 @@
 ///    reported per rule instead of thrown.
 library;
 
+import 'dart:convert';
+
 enum RegexStage { input, output, display }
 
 class RegexRule {
@@ -20,6 +22,14 @@ class RegexRule {
     this.order = 0,
     this.caseSensitive = false,
     this.storyId,
+    this.placement = '',
+    this.promptOnly = false,
+    this.displayOnly = false,
+    this.minDepth,
+    this.maxDepth,
+    this.runOnEdit = false,
+    this.substituteRegex = 0,
+    this.sourceJson = const <String, Object?>{},
   });
 
   final String id;
@@ -31,6 +41,19 @@ class RegexRule {
   final int order;
   final bool caseSensitive;
   final String? storyId;
+  final String placement;
+  final bool promptOnly;
+  final bool displayOnly;
+  final int? minDepth;
+  final int? maxDepth;
+  final bool runOnEdit;
+
+  /// SillyTavern substitute_regex mode (0 = none, 1 = raw, 2 = escaped).
+  final int substituteRegex;
+  final Map<String, Object?> sourceJson;
+
+  /// Explicit placement, falling back to the legacy [stage] name when empty.
+  String get effectivePlacement => placement.trim().isEmpty ? stage.name : placement;
 
   Map<String, Object?> toMap() => <String, Object?>{
         'id': id,
@@ -42,25 +65,66 @@ class RegexRule {
         'order_no': order,
         'case_sensitive': caseSensitive ? 1 : 0,
         'story_id': storyId,
+        'placement': placement,
+        'prompt_only': promptOnly ? 1 : 0,
+        'display_only': displayOnly ? 1 : 0,
+        'min_depth': minDepth,
+        'max_depth': maxDepth,
+        'run_on_edit': runOnEdit ? 1 : 0,
+        'substitute_regex': substituteRegex,
+        'source_json': jsonEncode(sourceJson),
       };
 
   /// Row shape used by the persistence layer.
   Map<String, Object?> toRow() => toMap();
 
   static RegexRule fromRow(Map<String, Object?> row) => RegexRule(
-        id: row['id']! as String,
-        name: row['name']! as String,
-        pattern: row['pattern']! as String,
-        replacement: row['replacement']! as String,
+        id: (row['id'] as String?) ?? '',
+        name: (row['name'] as String?) ?? '',
+        pattern: (row['pattern'] as String?) ?? '',
+        replacement: (row['replacement'] as String?) ?? '',
         stage: RegexStage.values.firstWhere(
           (RegexStage s) => s.name == row['stage'],
           orElse: () => RegexStage.output,
         ),
-        enabled: (row['enabled'] as int? ?? 1) != 0,
-        order: row['order_no'] as int? ?? 0,
-        caseSensitive: (row['case_sensitive'] as int? ?? 0) != 0,
-        storyId: row['story_id'] as String?,
+        enabled: _intOf(row['enabled'], 1) != 0,
+        order: _intOf(row['order_no'], 0),
+        caseSensitive: _intOf(row['case_sensitive'], 0) != 0,
+        storyId: row['story_id'] is String && (row['story_id']! as String).isNotEmpty
+            ? row['story_id']! as String
+            : null,
+        placement: (row['placement'] as String?) ?? '',
+        promptOnly: _intOf(row['prompt_only'], 0) != 0,
+        displayOnly: _intOf(row['display_only'], 0) != 0,
+        minDepth: row['min_depth'] == null ? null : _intOf(row['min_depth'], 0),
+        maxDepth: row['max_depth'] == null ? null : _intOf(row['max_depth'], 0),
+        runOnEdit: _intOf(row['run_on_edit'], 0) != 0,
+        substituteRegex: _intOf(row['substitute_regex'], 0),
+        sourceJson: _mapOf(row['source_json']),
       );
+
+  static int _intOf(Object? v, int fallback) {
+    if (v is bool) return v ? 1 : 0;
+    if (v is num) return v.toInt();
+    if (v is String) return int.tryParse(v) ?? fallback;
+    return fallback;
+  }
+
+  static Map<String, Object?> _mapOf(Object? raw) {
+    Object? v = raw;
+    if (raw is String) {
+      if (raw.trim().isEmpty) return const <String, Object?>{};
+      try {
+        v = jsonDecode(raw);
+      } on FormatException {
+        return const <String, Object?>{};
+      }
+    }
+    if (v is Map) {
+      return v.map((Object? k, Object? val) => MapEntry<String, Object?>('$k', val));
+    }
+    return const <String, Object?>{};
+  }
 }
 
 class RegexHit {
@@ -84,7 +148,8 @@ class RegexApplication {
 
   Map<String, Object?> toTrace() => <String, Object?>{
         'hits': hits
-            .map((RegexHit h) => <String, Object?>{'id': h.ruleId, 'name': h.ruleName, 'count': h.count})
+            .map((RegexHit h) =>
+                <String, Object?>{'id': h.ruleId, 'name': h.ruleName, 'count': h.count})
             .toList(),
         'failures': failures,
       };
@@ -126,7 +191,8 @@ class RegexPipeline {
   /// [storyId] scopes story-specific rules; pass null for global-only.
   RegexApplication apply(List<RegexRule> rules, String text, RegexStage stage, {String? storyId}) {
     final List<RegexRule> active = rules
-        .where((RegexRule r) => r.enabled && r.stage == stage && (r.storyId == null || r.storyId == storyId))
+        .where((RegexRule r) =>
+            r.enabled && r.stage == stage && (r.storyId == null || r.storyId == storyId))
         .toList()
       ..sort((RegexRule a, RegexRule b) => a.order.compareTo(b.order));
 

@@ -458,7 +458,8 @@ class AppStrings {
     'settings.imageKindHint': '绘画接口不需要上下文设置；保存后到「外发授权」里允许「出图提示词」即可在故事里出图。',
     'settings.workflowMissing': '尚未导入工作流',
     'settings.workflowNodes': '已导入 {n} 个节点：{titles}',
-    'settings.workflowInvalid': '不是有效的 ComfyUI API 格式工作流：需要节点 dict，且要有两个标题为 prompt / negative 的 CLIPTextEncode 节点。',
+    'settings.workflowInvalid':
+        '不是有效的 ComfyUI API 格式工作流：需要节点 dict，且要有两个标题为 prompt / negative 的 CLIPTextEncode 节点。',
     'settings.importWorkflow': 'Import workflow JSON…',
     'settings.importTemplate': '载入内置模板',
     'settings.testDisabled': '这个接口未启用，先打开开关再测试',
@@ -916,7 +917,8 @@ class AppStrings {
     'card.identityLocal': '未关联（使用本角色 ID）',
     'card.linkHint': '只有显式关联后，跨世界/重复导入的角色才会共享长期记忆；同名不会自动合并。',
     'card.linkIdentity': '关联为同一角色',
-    'card.mappingHint': '描述 → 角色设定；性格 → 说话风格；场景 → 世界设定；首条/备选开场白 → 故事开场；对话示例 → 台词样本；内嵌世界书 → 世界书。未能直接映射的字段保存在扩展数据中。',
+    'card.mappingHint':
+        '描述 → 角色设定；性格 → 说话风格；场景 → 世界设定；首条/备选开场白 → 故事开场；对话示例 → 台词样本；内嵌世界书 → 世界书。未能直接映射的字段保存在扩展数据中。',
     'card.memoryHint': '这里的事实以角色 ID 共享，故事专家面板里新增的记忆默认仍是故事私有。',
     'card.memorySaved': '已保存角色记忆',
     'card.name': '名称',
@@ -1303,6 +1305,8 @@ class AppStrings {
     'play.stateUpdated': '状态已更新',
     'play.stateDiscarded': '已丢弃这次状态变更',
     'play.undone': '已撤销上一轮',
+    'play.cancelledDraft': '已停止，未提交的文本已放入输入框',
+    'play.retryGeneration': '重试生成回复',
     'play.forked': '已从第 {seq} 条分叉出「{name}」',
     'play.previewEmpty': '无法生成预览（未配置模型或输入为空）',
     'play.previewUsage': '上下文 {used} / {budget} tokens',
@@ -1447,7 +1451,8 @@ class AppStrings {
     'story.world': 'World',
     'story.synopsis': 'Synopsis',
     'story.create': 'Create',
-    'story.outlineTemplateHint': 'This world has a world outline: new stories inherit it as a template and can regenerate from it later; editing the world outline never overwrites existing story outlines.',
+    'story.outlineTemplateHint':
+        'This world has a world outline: new stories inherit it as a template and can regenerate from it later; editing the world outline never overwrites existing story outlines.',
     'play.inputHint': 'What do you do?',
     'play.groupMode': 'Group chat',
     'play.preview': 'Preview the request',
@@ -1482,7 +1487,8 @@ class AppStrings {
     'play.pinnedCanon': 'Pinned as canon',
     'play.diagnosticsTitle': 'Turn diagnostics (read-only)',
     'play.diagContext': 'Context & cache',
-    'play.diagBudget': 'Context: {used} / {budget} tokens (cacheable prefix {cacheable}, hash {hash})',
+    'play.diagBudget':
+        'Context: {used} / {budget} tokens (cacheable prefix {cacheable}, hash {hash})',
     'play.diagTiming': 'Timing: first token {ttft} ms · total {total} ms · model {model}',
     'play.diagUsage': 'Tokens: input {prompt} · output {completion}{estimated}',
     'play.diagFallback': 'Fallback provider used: {provider} / {model} (reason: {reason})',
@@ -1512,7 +1518,8 @@ class AppStrings {
     'play.outlineReplace': 'Replace outline (resets progress)',
     'play.outlinePreviewTitle': 'Preview (editable before confirming)',
     'play.outlineWorldHint': 'Editing the world outline never overwrites existing story outlines.',
-    'play.outlineWorldRefHint': 'World-outline beat or constraint this node serves; leave empty for none',
+    'play.outlineWorldRefHint':
+        'World-outline beat or constraint this node serves; leave empty for none',
     'play.outlineNoWorldRef': 'Not linked to world outline',
     'play.outlineConfirmReplace': 'Replacing clears existing nodes and progress. Continue?',
     'play.outlineGenerating': 'Generating…',
@@ -1541,7 +1548,8 @@ class AppStrings {
     'settings.storySettings': 'Story settings',
     'settings.contextBudget': 'Context budget',
     'settings.contextMode': 'Context budget mode',
-    'settings.contextModeHint': 'Auto follows the selected model window and reserves the reply; manual uses the cap below',
+    'settings.contextModeHint':
+        'Auto follows the selected model window and reserves the reply; manual uses the cap below',
     'settings.contextModeAuto': 'Auto (follow model window)',
     'settings.contextModeManual': 'Manual (fixed cap)',
     'settings.confirmState': 'Confirm state changes',
@@ -1551,19 +1559,25 @@ class AppStrings {
     'settings.intake.off': 'Off (never propose or add)',
     'settings.intake.ask': 'Ask first (default)',
     'settings.intake.auto': 'Auto-add (explicit opt-in)',
-    'settings.intakeAutoConfirm': 'When enabled, validated new characters are added to the cast automatically (you can still delete them). Continue?',
+    'settings.intakeAutoConfirm':
+        'When enabled, validated new characters are added to the cast automatically (you can still delete them). Continue?',
     'settings.enableCritic': 'Optional continuity critic',
-    'settings.enableCriticHint': 'Uses the utility model to review OOC/knowledge leaks/outline drift; off by default, never blocks prose, never uses the main model',
+    'settings.enableCriticHint':
+        'Uses the utility model to review OOC/knowledge leaks/outline drift; off by default, never blocks prose, never uses the main model',
     'settings.enableDirector': 'Optional LLM scene director',
-    'settings.enableDirectorHint': 'Uses the utility model to produce a structured scene plan in group chat; off by default, falls back to deterministic rules on failure or missing grant',
+    'settings.enableDirectorHint':
+        'Uses the utility model to produce a structured scene plan in group chat; off by default, falls back to deterministic rules on failure or missing grant',
     'settings.fallbackProvider': 'Fallback provider (optional)',
-    'settings.fallbackProviderHint': 'Tried only when the primary fails and you explicitly configured one; never switched silently',
+    'settings.fallbackProviderHint':
+        'Tried only when the primary fails and you explicitly configured one; never switched silently',
     'settings.fallbackNone': 'No fallback provider',
     'settings.fallbackModelOverride': 'Fallback model override (optional)',
     'settings.cacheFriendlyLayout': 'Cache-friendly context layout',
-    'settings.cacheFriendlyLayoutHint': 'Moves volatile state out of the static prefix to improve provider prefix-cache hits; default keeps the old layout',
+    'settings.cacheFriendlyLayoutHint':
+        'Moves volatile state out of the static prefix to improve provider prefix-cache hits; default keeps the old layout',
     'settings.dailyTokenBudget': 'Daily story token budget',
-    'settings.dailyTokenBudgetHint': 'Stop generation once today\'s prompt + completion tokens reach this limit; 0 = unlimited',
+    'settings.dailyTokenBudgetHint':
+        'Stop generation once today\'s prompt + completion tokens reach this limit; 0 = unlimited',
     'settings.dailyTokenBudgetOff': 'Unlimited',
     'settings.dailyTokenBudgetValue': '{n} tokens / day',
     'settings.suggestions': 'Show action suggestions',
@@ -1621,14 +1635,17 @@ class AppStrings {
     'play.image': 'Generate illustration',
     'statusBar.title': 'In-chat status bar',
     'statusBar.enabled': 'Show in-chat status bar',
-    'statusBar.enabledHint': 'The bar shows fields from story state; tap a field to edit it, or add, remove and rename fields here.',
+    'statusBar.enabledHint':
+        'The bar shows fields from story state; tap a field to edit it, or add, remove and rename fields here.',
     'statusBar.manage': 'Manage status bar fields',
     'statusBar.add': 'Add field',
     'statusBar.editField': 'Edit field',
     'statusBar.label': 'Label',
     'statusBar.path': 'State path',
-    'statusBar.pathHint': 'e.g. scene.location; the value is saved to story state and used in later prompts',
-    'statusBar.characterHint': 'Bound fields appear in that character group and stay visible on narration turns; use {characterId} as a path placeholder',
+    'statusBar.pathHint':
+        'e.g. scene.location; the value is saved to story state and used in later prompts',
+    'statusBar.characterHint':
+        'Bound fields appear in that character group and stay visible on narration turns; use {characterId} as a path placeholder',
     'statusBar.storyLevel': 'Story level (no character)',
     'statusBar.paths': 'Pick from existing state paths',
     'statusBar.remove': 'Remove',
@@ -1647,7 +1664,8 @@ class AppStrings {
     'statusBar.advanced': 'Advanced',
     'statusBar.manualEdit': 'Enter path manually',
     'statusBar.jsonEdit': 'Edit JSON',
-    'statusBar.jsonHint': 'Edit the field configuration JSON; path and fields are validated on save',
+    'statusBar.jsonHint':
+        'Edit the field configuration JSON; path and fields are validated on save',
     'statusBar.jsonInvalid': 'Invalid JSON or path',
     'statusBar.invalidRange': 'Max must be greater than min',
     'statusBar.editValue': 'Edit current value',
@@ -1686,7 +1704,8 @@ class AppStrings {
     'card.open': 'Open character card',
     'card.statusFields': 'Status bar fields',
     'card.addStatusField': 'Add character status field',
-    'card.noStoryForStatus': 'No playable story in this world yet. Open a story once, then edit status bar fields here.',
+    'card.noStoryForStatus':
+        'No playable story in this world yet. Open a story once, then edit status bar fields here.',
     'card.aiIntake': 'Added by AI story intake',
     'card.aiIntakeEvidence': 'Evidence: {evidence}',
     'state.title': 'Story state',
@@ -1726,8 +1745,10 @@ class AppStrings {
     'image.progress': 'Generating {percent}%',
     'image.done': 'Illustration saved',
     'image.failed': 'Generation failed: {error}',
-    'image.noProvider': 'No image provider. Add ComfyUI, OpenAI, Stability or Volcano Ark in Settings → Providers.',
-    'image.noGrant': 'Image prompts are not granted for this story. Allow them in Settings → Outbound grants.',
+    'image.noProvider':
+        'No image provider. Add ComfyUI, OpenAI, Stability or Volcano Ark in Settings → Providers.',
+    'image.noGrant':
+        'Image prompts are not granted for this story. Allow them in Settings → Outbound grants.',
     'image.needPrompt': 'Write a prompt first.',
     'image.busy': 'Generating, please wait…',
     'settings.restore': 'Restore backup',
@@ -1760,17 +1781,20 @@ class AppStrings {
     'world.saved': 'Saved',
     'world.delete': 'Delete world',
     'world.deleteConfirm': 'Delete world "{name}"? This cannot be undone.',
-    'world.deleteConfirmStories': 'Delete world "{name}"? Its {n} stories, characters and conversations will be permanently removed. This cannot be undone.',
+    'world.deleteConfirmStories':
+        'Delete world "{name}"? Its {n} stories, characters and conversations will be permanently removed. This cannot be undone.',
     'world.deleted': 'World deleted',
     'story.delete': 'Delete story',
-    'story.deleteConfirm': 'Delete story "{name}"? All branches, messages, memories and generated-image records will be permanently removed. This cannot be undone.',
+    'story.deleteConfirm':
+        'Delete story "{name}"? All branches, messages, memories and generated-image records will be permanently removed. This cannot be undone.',
     'story.deleted': 'Story deleted',
     'story.longPressHint': 'Long-press a story card to delete it',
     'home.worlds': 'Worlds',
     'world.editHint': 'Tap or long-press a world card to edit it and its cast',
     'art.gallery': 'Art',
     'art.open': 'Open art library',
-    'art.hint': 'Bundled art and generated illustrations live here; set one as a story cover or a character portrait.',
+    'art.hint':
+        'Bundled art and generated illustrations live here; set one as a story cover or a character portrait.',
     'art.pick': 'Pick from library',
     'art.pickTitle': 'Pick an image',
     'art.clear': 'Clear',
@@ -1792,7 +1816,8 @@ class AppStrings {
     'settings.playHeaderArtHint': 'Show a thin band of the story cover above the transcript.',
     'image.subject': 'Subject (optional)',
     'image.mood': 'Mood (optional)',
-    'image.noWorkflow': 'This ComfyUI provider has no workflow JSON yet. Import one in Settings → Providers.',
+    'image.noWorkflow':
+        'This ComfyUI provider has no workflow JSON yet. Import one in Settings → Providers.',
     'play.lore': 'Lore',
     'search.title': 'Search transcript',
     'search.hint': 'Type keywords, space separated',
@@ -1822,7 +1847,8 @@ class AppStrings {
     'lore.empty': 'No lore entries yet',
     'lore.deleteConfirm': 'Delete "{title}"?',
     'lore.untitled': 'Untitled',
-    'lore.hint': 'Entries inject when a trigger word appears; a story override wins over a world entry with the same title.',
+    'lore.hint':
+        'Entries inject when a trigger word appears; a story override wins over a world entry with the same title.',
     'lore.secondaryKeys': 'Secondary keys (comma separated)',
     'lore.secondaryKeysHint': 'Used together with primary keys via the logic below',
     'lore.selective': 'Use secondary keys',
@@ -1847,12 +1873,14 @@ class AppStrings {
     'lore.matchWholeWords': 'Match whole words (Latin)',
     'lore.fromCard': 'Card embedded',
     'lore.worldview': 'World setting',
-    'lore.worldviewHint': 'The comprehensive premise, history, factions, rules and taboos of the world; always injected before ordinary lore.',
+    'lore.worldviewHint':
+        'The comprehensive premise, history, factions, rules and taboos of the world; always injected before ordinary lore.',
     'lore.worldviewAdd': 'Add world setting',
     'lore.worldviewEdit': 'Edit world setting',
     'lore.worldviewBadge': 'Core',
     'lore.worldviewTitleDefault': 'World setting',
-    'lore.worldviewPlaceholder': 'Write the most important overall setting: era, central conflict, factions, power system, rules, taboos, tone...',
+    'lore.worldviewPlaceholder':
+        'Write the most important overall setting: era, central conflict, factions, power system, rules, taboos, tone...',
     'lore.open': 'Lore & world',
     'knowledge.open': 'Knowledge',
     'knowledge.add': 'Add knowledge',
@@ -1873,10 +1901,12 @@ class AppStrings {
     'settings.kindOpenAiImage': 'OpenAI Images',
     'settings.kindStability': 'Stability AI',
     'settings.kindVolcano': 'Volcano Ark Seedream',
-    'settings.imageKindHint': 'Image providers need no context settings. After saving, allow "Image prompts" under Outbound permissions to generate pictures in a story.',
+    'settings.imageKindHint':
+        'Image providers need no context settings. After saving, allow "Image prompts" under Outbound permissions to generate pictures in a story.',
     'settings.workflowMissing': 'No workflow imported',
     'settings.workflowNodes': '{n} nodes imported: {titles}',
-    'settings.workflowInvalid': 'Not a valid ComfyUI API workflow: expected a node dict containing CLIPTextEncode nodes titled prompt and negative.',
+    'settings.workflowInvalid':
+        'Not a valid ComfyUI API workflow: expected a node dict containing CLIPTextEncode nodes titled prompt and negative.',
     'settings.importWorkflow': 'Import workflow JSON…',
     'settings.importTemplate': 'Load bundled template',
     'settings.testDisabled': 'This provider is disabled; turn it on before testing',
@@ -1900,7 +1930,8 @@ class AppStrings {
     'art.sourceTitle': 'Choose art source',
     'art.sourceBundled': 'Bundled art',
     'art.sourceGallery': 'Import from gallery',
-    'art.sourceGalleryHint': 'Pick photos from the phone; imported images work as covers, portraits and backgrounds.',
+    'art.sourceGalleryHint':
+        'Pick photos from the phone; imported images work as covers, portraits and backgrounds.',
     'art.sourceGenerated': 'Images generated for this story',
     'art.sourceGeneratedHint': 'Illustrations ComfyUI generated for this story.',
     'art.noGenerated': 'No images have been generated for this story yet.',
@@ -1926,7 +1957,8 @@ class AppStrings {
     'style.unboundHint': 'No style is bound to this story; the default voice is used.',
     'style.preview': 'Preview',
     'style.previewTitle': 'Style preview',
-    'style.previewHint': 'Generated by buildStyleGuide — exactly what the model receives while writing.',
+    'style.previewHint':
+        'Generated by buildStyleGuide — exactly what the model receives while writing.',
     'style.previewFor': '"{name}" guides the model like this',
     'style.copied': 'Copied',
     'style.listTitle': 'Available styles',
@@ -1943,7 +1975,8 @@ class AppStrings {
     'style.extractStart': 'Extract',
     'style.extractEmpty': 'Paste a sample first',
     'style.extractFailed': 'Extraction failed: {error}',
-    'style.extractUnauthorized': 'This provider is not authorized for chat data. Allow it in settings first.',
+    'style.extractUnauthorized':
+        'This provider is not authorized for chat data. Allow it in settings first.',
     'style.extractInvalid': 'The model JSON could not be parsed. Try another sample.',
     'style.duplicate': 'Duplicate',
     'style.duplicateName': '{name} copy',
@@ -1976,13 +2009,15 @@ class AppStrings {
     'style.tense.past': 'Past',
     'style.tense.present': 'Present',
     'style.rhythm': 'Sentence rhythm',
-    'style.rhythmHint': 'e.g. "Mostly short sentences, at most three per paragraph; dashes for tension."',
+    'style.rhythmHint':
+        'e.g. "Mostly short sentences, at most three per paragraph; dashes for tension."',
     'style.banned': 'Banned phrases',
     'style.bannedHint': 'Words or phrasings the model must avoid.',
     'style.bannedAdd': 'Add banned phrase',
     'style.bannedEmpty': 'No banned phrases yet',
     'style.samples': 'Samples',
-    'style.samplesHint': 'Excerpts that best represent the style; samples matching more dimensions rank higher.',
+    'style.samplesHint':
+        'Excerpts that best represent the style; samples matching more dimensions rank higher.',
     'style.samplesEmpty': 'No samples yet',
     'style.sampleIndex': 'Sample {n}',
     'style.sampleText': 'Sample text',
@@ -1992,7 +2027,8 @@ class AppStrings {
     'style.addSample': 'Add sample',
     'style.removeSample': 'Remove sample',
     'style.effectPreview': 'Effect preview',
-    'style.effectPreviewHint': 'Expand for the full buildStyleGuide output and confirm before saving.',
+    'style.effectPreviewHint':
+        'Expand for the full buildStyleGuide output and confirm before saving.',
     'style.saved': 'Style saved',
     'style.kind.story': 'Narrative',
     'style.kind.dialogue': 'Dialogue',
@@ -2013,7 +2049,8 @@ class AppStrings {
     'style.samples.feedHint':
         'Paste passages or import a .txt file; AI distills the style from them.',
     'style.samples.pasteLabel': 'Paste passages',
-    'style.samples.pasteHint': 'Separate passages with blank lines; each is clipped to 400 characters.',
+    'style.samples.pasteHint':
+        'Separate passages with blank lines; each is clipped to 400 characters.',
     'style.samples.parse': 'Add samples',
     'style.samples.importTxt': 'Import .txt',
     'style.samples.encodingError':
@@ -2030,7 +2067,8 @@ class AppStrings {
     'style.samples.count': '{n} passages',
     'style.ai.extract': 'Distill with AI',
     'style.ai.filled': 'Filled in; review and save',
-    'style.ai.hint': 'Uses the first {segments} passages (up to {chars} characters) for distillation.',
+    'style.ai.hint':
+        'Uses the first {segments} passages (up to {chars} characters) for distillation.',
     'style.ai.busy': 'Distilling…',
     'style.ai.empty': 'Add at least one sample before distilling',
     'char.speech.title': 'Character speech samples',
@@ -2044,10 +2082,12 @@ class AppStrings {
 
     // ---------------------------------------------------- tavern import (en)
     'import.title': 'Import Tavern assets',
-    'import.subtitle': 'Start from a SillyTavern card or world info file instead of retyping the setup.',
+    'import.subtitle':
+        'Start from a SillyTavern card or world info file instead of retyping the setup.',
     'import.pickPng': 'PNG card',
     'import.pickJson': 'JSON card',
-    'import.pickHint': 'Accepts .png (embedded chara / ccv3) and .json (V1 / V2 / V3); multiple files at once.',
+    'import.pickHint':
+        'Accepts .png (embedded chara / ccv3) and .json (V1 / V2 / V3); multiple files at once.',
     'import.busy': 'Parsing…',
     'import.empty': 'No files selected yet.',
     'import.ready': '{n} ready',
@@ -2149,14 +2189,12 @@ class AppStrings {
     'experts.memory.pinned': 'Pinned (never evicted)',
     'experts.memory.add': 'Add memory',
     'experts.memory.edit': 'Edit memory',
-    'experts.memory.deleteConfirm':
-        'Delete this memory? The model will stop remembering it.',
+    'experts.memory.deleteConfirm': 'Delete this memory? The model will stop remembering it.',
     'experts.memory.stale': 'Stale',
     'experts.memory.markStale': 'Mark stale',
     'experts.memory.unmarkStale': 'Clear stale flag',
     'experts.memory.summarizeNow': 'Summarize now',
-    'experts.memory.summarizeDone':
-        'Summarize attempted; if nothing new existed the log says why.',
+    'experts.memory.summarizeDone': 'Summarize attempted; if nothing new existed the log says why.',
     'experts.memory.recompute': 'Recompute all',
     'experts.memory.recomputeConfirm':
         'Clear every stale flag? This asserts that the prose and the memories now agree.',
@@ -2189,11 +2227,9 @@ class AppStrings {
     'experts.thread.range': 'seq {from}-{to}',
     'experts.thread.open': 'open',
     'experts.thread.resolve': 'Mark resolved',
-    'experts.thread.resolveConfirm':
-        'Mark as resolved? The closing seq is written with it.',
+    'experts.thread.resolveConfirm': 'Mark as resolved? The closing seq is written with it.',
     'experts.thread.deleteConfirm': 'Delete this thread?',
-    'experts.thread.empty':
-        'No threads yet. Distil one from the conflict in this chapter.',
+    'experts.thread.empty': 'No threads yet. Distil one from the conflict in this chapter.',
     'experts.thread.titleEmpty': 'Title cannot be empty',
     'experts.thread.kind': 'Beat kind',
     'experts.thread.kind.setup': 'Setup',
@@ -2281,7 +2317,8 @@ class AppStrings {
     'play.swipe.synced': 'World state synced to v{v}',
     'play.presence.pinned': 'Next turn: {name}',
     'play.presence.clear': 'Clear pick',
-    'play.presence.hint': 'Tap to move in or out (away characters skip group turns); long-press to call on them next turn.',
+    'play.presence.hint':
+        'Tap to move in or out (away characters skip group turns); long-press to call on them next turn.',
     'play.ooc.label': "Director's note",
     'play.ooc.hint': 'Applies to the next turn only; never appears in the prose.',
     'play.quick.quote': 'Quotes',
@@ -2313,7 +2350,8 @@ class AppStrings {
     'art.clearFilters': 'Clear filters',
     'art.delete': 'Delete asset',
     'art.deleteConfirm': 'Delete this picture and its index? The file is removed too.',
-    'art.deleteRefs': 'This picture still has {n} reference(s); deleting will detach them. Continue?',
+    'art.deleteRefs':
+        'This picture still has {n} reference(s); deleting will detach them. Continue?',
     'art.deleted': 'Asset deleted',
     'art.detail': 'Details',
     'art.download': 'Save original',
@@ -2340,7 +2378,8 @@ class AppStrings {
     'backup.tooNew': 'This backup requires app version {version}. Please update first.',
     'card.addMemory': 'New long-term character memory',
     'card.addMemoryButton': 'Add as shared character memory',
-    'card.addMemoryHint': 'Shared with every story this character appears in. Same-name characters that were not linked never see it.',
+    'card.addMemoryHint':
+        'Shared with every story this character appears in. Same-name characters that were not linked never see it.',
     'card.alternateGreetings': 'Alternate greetings',
     'card.appearance': 'Appearance',
     'card.background': 'Background',
@@ -2359,13 +2398,17 @@ class AppStrings {
     'card.fromStory': 'Source story',
     'card.identity': 'Global identity',
     'card.identityLocal': 'Not linked (uses this character id)',
-    'card.linkHint': 'Only explicitly linked characters share long-term memory across worlds or re-imports; same names never merge automatically.',
+    'card.linkHint':
+        'Only explicitly linked characters share long-term memory across worlds or re-imports; same names never merge automatically.',
     'card.linkIdentity': 'Link as the same character',
-    'card.mappingHint': 'Description → character sheet; personality → speech style; scenario → world setting; greetings → story openings; examples → speech samples; embedded book → lorebook. Fields with no direct slot stay in extension data.',
-    'card.memoryHint': 'Facts here are shared by stable character id. Memories added in the story expert panel stay story-private by default.',
+    'card.mappingHint':
+        'Description → character sheet; personality → speech style; scenario → world setting; greetings → story openings; examples → speech samples; embedded book → lorebook. Fields with no direct slot stay in extension data.',
+    'card.memoryHint':
+        'Facts here are shared by stable character id. Memories added in the story expert panel stay story-private by default.',
     'card.memorySaved': 'Character memory saved',
     'card.name': 'Name',
-    'card.noAvatarForPng': 'This character has no avatar file, so a PNG card cannot be written. Export JSON instead.',
+    'card.noAvatarForPng':
+        'This character has no avatar file, so a PNG card cannot be written. Export JSON instead.',
     'card.noLinkTargets': 'No other character to link with',
     'card.noSharedMemory': 'No shared character memory yet',
     'card.notProvided': 'Not in source card',
@@ -2394,7 +2437,8 @@ class AppStrings {
     'experts.memory.excludedDone': 'Excluded from this story',
     'experts.memory.include': 'Restore inheritance',
     'experts.memory.includedDone': 'Inheritance restored',
-    'experts.memory.inheritHint': 'Turning this off stops this story reading shared character memory; global rows are not deleted.',
+    'experts.memory.inheritHint':
+        'Turning this off stops this story reading shared character memory; global rows are not deleted.',
     'experts.memory.inheritShared': 'Inherit long-term character memory',
     'experts.memory.layerAll': 'All layers',
     'experts.memory.noCast': 'This story has no character to own a shared memory',
@@ -2428,10 +2472,13 @@ class AppStrings {
     'image.addReference': 'Add reference',
     'image.attempts': 'attempt(s)',
     'image.authAllow': 'Allow and continue',
-    'image.authImageInput': 'These reference images will be sent to the image provider. Allow this story to upload reference images to it?',
-    'image.authImagePrompt': 'The final prompt, model and size will be sent to the image provider. Allow image prompts for this story?',
+    'image.authImageInput':
+        'These reference images will be sent to the image provider. Allow this story to upload reference images to it?',
+    'image.authImagePrompt':
+        'The final prompt, model and size will be sent to the image provider. Allow image prompts for this story?',
     'image.authTitle': 'Outbound permission',
-    'image.autoStale': 'Structured fields changed; you have a manual edit. Use "restore auto" to replace it.',
+    'image.autoStale':
+        'Structured fields changed; you have a manual edit. Use "restore auto" to replace it.',
     'image.cancel': 'Cancel generation',
     'image.cancelled': 'Cancelled',
     'image.character': 'Reference character',
@@ -2444,12 +2491,16 @@ class AppStrings {
     'image.mode.characterRef': 'Character reference',
     'image.mode.img2img': 'Image-to-image',
     'image.mode.text2img': 'Text-to-image',
-    'image.modeUnsupported': 'This provider does not declare the capability this mode needs. Switch provider or use text-to-image.',
+    'image.modeUnsupported':
+        'This provider does not declare the capability this mode needs. Switch provider or use text-to-image.',
     'image.modelDefault': 'provider default',
-    'image.needReference': 'Image-to-image / character reference needs at least one reference image',
-    'image.negativeIgnored': 'This provider does not receive a negative prompt; the text above is kept locally only.',
+    'image.needReference':
+        'Image-to-image / character reference needs at least one reference image',
+    'image.negativeIgnored':
+        'This provider does not receive a negative prompt; the text above is kept locally only.',
     'image.negativePrompt': 'Final negative prompt',
-    'image.noPortrait': 'This character has no indexed portrait yet; import one into the art library first',
+    'image.noPortrait':
+        'This character has no indexed portrait yet; import one into the art library first',
     'image.params': 'Model {model} · {w}×{h}',
     'image.pickCharacter': 'Pick reference character',
     'image.positivePrompt': 'Positive prompt',
@@ -2487,7 +2538,8 @@ class AppStrings {
     'plugin.installFailed': 'Install failed: {error}',
     'plugin.installTitle': 'Install {name}',
     'plugin.installed': 'Installed {name} (disabled; enable it in the list)',
-    'plugin.intro': 'Plugins may only declare prompt blocks, regex, lore, themes and workflows, and run through restricted hooks. They never execute arbitrary Dart or native code.',
+    'plugin.intro':
+        'Plugins may only declare prompt blocks, regex, lore, themes and workflows, and run through restricted hooks. They never execute arbitrary Dart or native code.',
     'plugin.logs': 'Logs',
     'plugin.minApp': 'Minimum app version',
     'plugin.newPermission': 'new permission',
@@ -2500,7 +2552,8 @@ class AppStrings {
     'plugin.perm.readStory': 'Read the current story',
     'plugin.perm.readTranscript': 'Read the transcript window',
     'plugin.perm.storage': 'Write its own storage',
-    'plugin.permissionWarning': 'Installed disabled; review permissions and source before enabling.',
+    'plugin.permissionWarning':
+        'Installed disabled; review permissions and source before enabling.',
     'plugin.permissions': 'Declared permissions',
     'plugin.scope': 'Scope',
     'plugin.scopeGlobal': 'Global',
@@ -2522,12 +2575,14 @@ class AppStrings {
     'privacy.imageInput': 'Reference images / image input',
     'privacy.strict': 'Strict mode',
     'settings.backupIncludeImages': 'Include image files',
-    'settings.backupIncludeImagesHint': 'Larger, but originals survive a device change. Without it only asset metadata is backed up.',
+    'settings.backupIncludeImagesHint':
+        'Larger, but originals survive a device change. Without it only asset metadata is backed up.',
     'settings.backupLibrary': 'Back up the whole library',
     'settings.backupSearch': 'Search stories',
     'settings.cap.charRef': 'Supports character reference',
     'settings.cap.img2img': 'Supports image-to-image',
-    'settings.cap.img2imgHint': 'Enable only for providers that really accept uploaded reference images; most remote text-to-image APIs do not.',
+    'settings.cap.img2imgHint':
+        'Enable only for providers that really accept uploaded reference images; most remote text-to-image APIs do not.',
     'settings.cap.maxRefs': 'Max reference images',
     'settings.cap.negative': 'Supports negative prompt',
     'settings.cap.seed': 'Supports fixed seed',
@@ -2535,7 +2590,8 @@ class AppStrings {
     'settings.plugins': 'Plugins',
     'settings.pluginsHint': 'Install, enable and review permissions; plugins start disabled.',
     'story.archive': 'Archive story',
-    'story.menuHint': 'Archiving keeps everything; permanent delete removes the transcript and private memories.',
+    'story.menuHint':
+        'Archiving keeps everything; permanent delete removes the transcript and private memories.',
     'story.unarchive': 'Unarchive',
     'world.artCount': '{n} art assets',
     'world.castCount': '{n} characters',
@@ -2572,7 +2628,8 @@ class AppStrings {
     'world.unarchive': 'Unarchive world',
     'settings.storySearch': 'Search stories',
     'import.importBook': 'Also import the embedded lorebook',
-    'import.promptFields': 'System prompt and post-history instructions are kept in extension data (not injected directly yet).',
+    'import.promptFields':
+        'System prompt and post-history instructions are kept in extension data (not injected directly yet).',
     'home.filterWorld': 'Only this world',
     'art.messageRefCount': '{n} message(s) use this picture',
     'art.setWorldCover': 'Set as world cover',
@@ -2589,22 +2646,26 @@ class AppStrings {
     'image.autoDrafted': 'Scene filled in from the latest exchange; edit it freely',
     'image.autoDraftFailed': 'Could not draft the scene: {error}',
     'image.autoPrompt': 'Draft an illustration prompt every turn',
-    'image.autoPromptHint': 'After each turn the text model writes a scene description and generates a picture. Requires the image-prompt grant.',
+    'image.autoPromptHint':
+        'After each turn the text model writes a scene description and generates a picture. Requires the image-prompt grant.',
     'image.generatePortrait': 'Generate portrait with AI',
     'image.generateCover': 'Generate cover with AI',
-    'image.libraryScope': 'Pictures not tied to a story (portraits, covers) use a separate grant scope.',
+    'image.libraryScope':
+        'Pictures not tied to a story (portraits, covers) use a separate grant scope.',
     'image.noStoryForArt': 'Create a story in this world first to generate pictures with AI.',
     'image.refLimit': 'This provider accepts at most {n} reference image(s)',
     'workshop.title': 'AI Creation Workshop',
     'workshop.subtitle': 'Interview with the AI to shape character cards and worlds.',
     'workshop.mode.character': 'Create a character',
-    'workshop.mode.characterDesc': 'The AI asks, you discuss; a character card takes shape under a world',
+    'workshop.mode.characterDesc':
+        'The AI asks, you discuss; a character card takes shape under a world',
     'workshop.mode.world': 'Create a world',
     'workshop.mode.worldDesc': 'Setting plus worldbook entries, then character seeds to pick from',
     'workshop.mode.combined': 'World + characters',
     'workshop.mode.combinedDesc': 'Shape the world first, then interview its characters one by one',
     'workshop.mode.outline': 'Create an outline',
-    'workshop.mode.outlineDesc': 'Discuss a plot outline for an existing story to steer how it unfolds',
+    'workshop.mode.outlineDesc':
+        'Discuss a plot outline for an existing story to steer how it unfolds',
     'workshop.pickWorld': 'Choose target world',
     'workshop.pickWorldNone': 'Not now (choose when saving)',
     'workshop.newWorld': 'New world…',
@@ -2663,12 +2724,14 @@ class AppStrings {
     'outline.enabled': 'Enable outline',
     'outline.enabledHint': 'When off the AI ignores the outline; progress is kept',
     'outline.text': 'Outline text',
-    'outline.textHint': 'Free text: separate beats with blank lines or "1. 2. 3." numbering, then split into nodes',
+    'outline.textHint':
+        'Free text: separate beats with blank lines or "1. 2. 3." numbering, then split into nodes',
     'outline.saveText': 'Save text',
     'outline.splitRules': 'Split into nodes',
     'outline.splitAi': 'AI smart split',
     'outline.generate': 'AI draft outline',
-    'outline.generateConfirm': 'AI generation replaces the current text (nodes are untouched). Continue?',
+    'outline.generateConfirm':
+        'AI generation replaces the current text (nodes are untouched). Continue?',
     'outline.generated': 'Outline drafted. Split it into nodes when ready',
     'outline.splitConfirm': 'Re-splitting replaces all nodes and resets progress. Continue?',
     'outline.splitEmpty': 'Write some outline text before splitting',
@@ -2683,13 +2746,16 @@ class AppStrings {
     'outline.markPending': 'Mark pending',
     'outline.skip': 'Skip this node',
     'outline.nodesProgress': 'Plot nodes ({done}/{total} done)',
-    'outline.noNodes': 'No nodes yet. Save the text and split it into nodes so the AI follows the outline.',
+    'outline.noNodes':
+        'No nodes yet. Save the text and split it into nodes so the AI follows the outline.',
     'outline.edit': 'Edit outline',
     'outline.editHint': 'Edit the outline text and plot nodes',
     'outline.empty': 'This story has no outline yet',
-    'outline.emptyHint': 'Write an outline and split it into nodes; the AI will then follow your plan',
+    'outline.emptyHint':
+        'Write an outline and split it into nodes; the AI will then follow your plan',
     'outline.freeModeTitle': 'Outline-free mode',
-    'outline.freeModeHint': 'You can play without an outline: the AI follows the world, character goals and your choices, pacing the story on its own.',
+    'outline.freeModeHint':
+        'You can play without an outline: the AI follows the world, character goals and your choices, pacing the story on its own.',
     'outline.freeModeActive': 'Active: outline-free narration',
     'outline.freeModeSuggestion': 'Want a clearer main plot? Let AI draft an outline.',
     'outline.progress': 'Outline progress: {done}/{total}',
@@ -2699,17 +2765,20 @@ class AppStrings {
     'outline.source.manual': 'Manual',
     'outline.status.skipped': 'Skipped',
     'outline.allDone': 'All outline nodes are processed',
-    'outline.allDoneHint': 'The story now continues freely; generate a sequel outline to keep steering it',
+    'outline.allDoneHint':
+        'The story now continues freely; generate a sequel outline to keep steering it',
     'outline.sequel': 'Generate sequel outline',
     'outline.sequelTitle': 'Sequel outline preview',
     'outline.sequelConfirm': 'Append to outline',
     'outline.sequelAdded': 'Sequel appended as new nodes',
     'outline.pacingValue': 'AI pacing: {n}/10',
-    'outline.pacingHint': 'Higher = faster plot: with an outline nodes complete sooner; without one the overall pace quickens',
+    'outline.pacingHint':
+        'Higher = faster plot: with an outline nodes complete sooner; without one the overall pace quickens',
     'reading.title': 'Reading appearance',
     'reading.reset': 'Reset',
     'reading.hint': 'Only changes how this story is displayed; prose and prompts stay untouched.',
-    'reading.previewNarration': 'Rain kept falling, dock lights went out one by one, leaving only the clock tower in the distance.',
+    'reading.previewNarration':
+        'Rain kept falling, dock lights went out one by one, leaving only the clock tower in the distance.',
     'reading.previewDialogue': '"Don\'t look back. Those footsteps don\'t belong to this street."',
     'reading.mode': 'Reading mode',
     'reading.theme': 'Colour theme',
@@ -2731,7 +2800,8 @@ class AppStrings {
     'play.includeHint': 'The message stays in the transcript but is not sent to the model.',
     'play.deleteMessage': 'Delete this message',
     'play.hiddenTitle': 'Hidden messages',
-    'play.hiddenHint': 'Deleted messages stay here and can be restored any time; they are excluded from prose, context and search.',
+    'play.hiddenHint':
+        'Deleted messages stay here and can be restored any time; they are excluded from prose, context and search.',
     'play.hiddenEmpty': 'No hidden messages',
     'play.restore': 'Restore',
     'play.restoredToast': 'Message restored',
@@ -2748,6 +2818,8 @@ class AppStrings {
     'play.stateUpdated': 'State updated',
     'play.stateDiscarded': 'State change discarded',
     'play.undone': 'Last turn undone',
+    'play.cancelledDraft': 'Stopped; unfinished text was placed in the composer',
+    'play.retryGeneration': 'Retry reply generation',
     'play.forked': 'Forked branch "{name}" at message {seq}',
     'play.previewEmpty': 'Cannot build a preview (no model configured or input is empty)',
     'play.previewUsage': 'Context {used} / {budget} tokens',
@@ -2758,7 +2830,8 @@ class AppStrings {
     'play.previewRole.assistant': 'Model',
     'common.undo': 'Undo',
     'branch.title': 'Branches',
-    'branch.hint': 'Switching also swaps the transcript, world state and story-private memories; shared character memories stay.',
+    'branch.hint':
+        'Switching also swaps the transcript, world state and story-private memories; shared character memories stay.',
     'branch.current': 'Current',
     'branch.main': 'Main',
     'branch.switch': 'Switch to this branch',
@@ -2767,7 +2840,8 @@ class AppStrings {
     'branch.renameHint': 'Branch name',
     'branch.renamed': 'Branch renamed',
     'branch.delete': 'Delete branch',
-    'branch.deleteConfirm': 'Delete branch "{name}"? Its messages, snapshots and story-private memories are removed; shared character memories stay.',
+    'branch.deleteConfirm':
+        'Delete branch "{name}"? Its messages, snapshots and story-private memories are removed; shared character memories stay.',
     'branch.deleted': 'Branch deleted',
     'branch.forkFrom': 'Forked from {name}',
     'branch.messages': '{n} messages',
@@ -2775,7 +2849,8 @@ class AppStrings {
     'branch.switched': 'Switched to branch "{name}"',
     'settings.readingHint': 'Font size, line height, spacing, colour theme and reading mode',
     'settings.advanced': 'Advanced generation',
-    'settings.advancedHint': 'Sampling, memory, lorebook, regex and utility model — defaults are fine if unsure.',
+    'settings.advancedHint':
+        'Sampling, memory, lorebook, regex and utility model — defaults are fine if unsure.',
     'settings.narratorVoice': 'Narrator voice',
     'settings.narratorVoice.second': 'Second person (you)',
     'settings.narratorVoice.third': 'Third person (he/she)',
@@ -2786,29 +2861,38 @@ class AppStrings {
     'settings.summarizeEvery': 'Summarize every N turns',
     'settings.lorebookDepth': 'Lorebook scan depth',
     'settings.allowStateWrites': 'Allow model to write story state',
-    'settings.allowStateWritesHint': 'When off the model still writes prose, but state patches are ignored.',
+    'settings.allowStateWritesHint':
+        'When off the model still writes prose, but state patches are ignored.',
     'settings.regexEnabled': 'Enable regex pipeline',
-    'settings.regexEnabledHint': 'When off, input substitutions and display cleanup rules are skipped.',
+    'settings.regexEnabledHint':
+        'When off, input substitutions and display cleanup rules are skipped.',
     'settings.utilityModel': 'Use a utility model for summaries and state',
-    'settings.utilityModelHint': 'The main model writes prose only; state patches go to a cheaper model.',
+    'settings.utilityModelHint':
+        'The main model writes prose only; state patches go to a cheaper model.',
     'settings.utilityProvider': 'Utility model provider',
     'settings.utilityNoProvider': 'No text provider available; add or enable one first.',
     'settings.aboutVersion': 'Aster {version} · local-first roleplay engine',
-    'settings.aboutBody': 'State, memory and transcripts live in local SQLite; only providers you explicitly authorise receive data.',
+    'settings.aboutBody':
+        'State, memory and transcripts live in local SQLite; only providers you explicitly authorise receive data.',
     'settings.samplingCaps': 'Sampling support (advanced)',
-    'settings.samplingCapsHint': 'Choose which sampler fields this endpoint really accepts; defaults are safe.',
+    'settings.samplingCapsHint':
+        'Choose which sampler fields this endpoint really accepts; defaults are safe.',
     'settings.cap.temperature': 'Send temperature',
     'settings.cap.topP': 'Send top_p',
     'settings.cap.maxTemperature': 'Temperature ceiling',
     'settings.cap.frequencyPenalty': 'Send frequency_penalty',
     'settings.cap.presencePenalty': 'Send presence_penalty',
     'settings.cap.minP': 'Send min_p (local inference extension)',
-    'settings.cap.minPHint': 'Not supported by official OpenAI; enable only for local servers such as vLLM or llama.cpp.',
+    'settings.cap.minPHint':
+        'Not supported by official OpenAI; enable only for local servers such as vLLM or llama.cpp.',
     'settings.cap.stopSequences': 'Send stop sequences',
     'settings.cap.maxCompletionTokens': 'Use max_completion_tokens',
-    'settings.cap.maxCompletionTokensHint': 'Required by some reasoning models; leave off for regular models.',
-    'settings.contextBudgetHint': 'Effective input budget is the smaller of the story budget and provider window; the reply limit is reserved from it.',
-    'settings.contextBudgetEffective': 'Story budget {budget} · provider window {window} · effective {effective} tokens',
+    'settings.cap.maxCompletionTokensHint':
+        'Required by some reasoning models; leave off for regular models.',
+    'settings.contextBudgetHint':
+        'Effective input budget is the smaller of the story budget and provider window; the reply limit is reserved from it.',
+    'settings.contextBudgetEffective':
+        'Story budget {budget} · provider window {window} · effective {effective} tokens',
     'settings.suggestionCount': 'Suggestion count',
     'settings.modelOverride': 'Model override',
     'settings.modelDefault': 'Provider default: {model}',
@@ -2819,11 +2903,13 @@ class AppStrings {
     'settings.frequencyPenalty': 'Frequency penalty',
     'settings.presencePenalty': 'Presence penalty',
     'settings.minP': 'Min-P sampling',
-    'settings.maxOutputTokensHint': 'Changing the reply limit also adjusts the output reservation so input budget is not overrun.',
+    'settings.maxOutputTokensHint':
+        'Changing the reply limit also adjusts the output reservation so input budget is not overrun.',
     'settings.stopSequences': 'Stop sequences',
     'settings.stopNone': 'Not set',
     'settings.stopClear': 'Clear stop sequences',
-    'settings.stopDialogHint': 'One stop sequence per line, up to 4; use \\n for a newline. Generation stops when one appears.',
+    'settings.stopDialogHint':
+        'One stop sequence per line, up to 4; use \\n for a newline. Generation stops when one appears.',
     'settings.utilityModelOverride': 'Utility model name (optional)',
     'sampling.title': 'Request parameters',
     'sampling.notSent': 'Not sent (unsupported)',
@@ -2838,20 +2924,25 @@ class AppStrings {
     'sampling.field.maxCompletionTokens': 'Reply limit (max_completion_tokens)',
     'sampling.note.ignored': '{field} is not supported by this provider and will not be sent',
     'sampling.note.clamped': '{field} exceeds the provider range and was adjusted to {value}',
-    'sampling.note.clampedTemp': 'Temperature exceeds the provider range and will be adjusted to {value}',
+    'sampling.note.clampedTemp':
+        'Temperature exceeds the provider range and will be adjusted to {value}',
     'sampling.note.stopTrimmed': 'Only {n} stop sequences can be sent; extras were dropped',
     'sampling.note.disabledSummary': 'Not sent by this provider: {fields}',
-    'sampling.note.providerDisabled': 'Bound provider "{name}" is disabled; "{fallback}" will be used instead',
-    'sampling.note.utilityFallback': 'Utility provider is unavailable; summaries and state fall back to the main model',
+    'sampling.note.providerDisabled':
+        'Bound provider "{name}" is disabled; "{fallback}" will be used instead',
+    'sampling.note.utilityFallback':
+        'Utility provider is unavailable; summaries and state fall back to the main model',
     'import.aliases': 'Aliases: {names}',
     'import.worldBookName': 'Linked world book: {name}',
     'import.groupGreetings': '{n} group-only openings',
     'world.outline': 'World outline',
-    'world.outlineHint': 'World-level plot, history and non-negotiable background facts; injected into every prompt and used as the outline template for new stories.',
+    'world.outlineHint':
+        'World-level plot, history and non-negotiable background facts; injected into every prompt and used as the outline template for new stories.',
     'world.worldview': 'World setting',
     'world.worldviewEmpty': 'No world setting yet. Tap to add one.',
     'world.aliases': 'Aliases & titles',
-    'world.aliasesHint': 'Separate with commas or "、"; group mentions and character consistency recognise them',
+    'world.aliasesHint':
+        'Separate with commas or "、"; group mentions and character consistency recognise them',
     'world.importance': 'Character importance',
     'world.importanceShort': 'Importance {n}/5',
     'world.importance.1': 'Walk-on',
@@ -2864,11 +2955,14 @@ class AppStrings {
     'outline.metrics.progress': 'Hard metric: {percent}% complete · {done}/{total} nodes',
     'outline.metrics.current': 'Current node [{index}] has {turns} turns (min {min} / max {max})',
     'outline.unlimited': 'Unlimited',
-    'outline.metrics.gate': 'Below minimum: {remaining} turn(s) left; model completion reports are ignored until then',
-    'outline.metrics.overdue': 'Over the {max}-turn limit ({turns} turns); prompts now pressure the model to close this node',
+    'outline.metrics.gate':
+        'Below minimum: {remaining} turn(s) left; model completion reports are ignored until then',
+    'outline.metrics.overdue':
+        'Over the {max}-turn limit ({turns} turns); prompts now pressure the model to close this node',
     'outline.minTurns': 'Min turns per node',
     'outline.maxTurns': 'Max turns per node',
-    'outline.hardHint': 'Hard metrics drive both prompts and the completion gate: reports are ignored below the minimum; exceeding the maximum pressures the model to close the current node.',
+    'outline.hardHint':
+        'Hard metrics drive both prompts and the completion gate: reports are ignored below the minimum; exceeding the maximum pressures the model to close the current node.',
   });
 
   static AppStrings of(String locale) => locale.startsWith('en') ? en : zh;

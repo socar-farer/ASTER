@@ -4,6 +4,7 @@ import '../domain/world.dart';
 import '../persistence/turns_dao.dart';
 import 'scene_manager.dart';
 import 'story_session.dart';
+import 'turn_run_guard.dart';
 
 /// Thin facade that makes the existing turn pipeline explicit and scriptable.
 ///
@@ -39,6 +40,9 @@ class TurnOrchestrator {
     String? excludeMessageId,
     bool inputAlreadyFiltered = false,
     ScenePlan? scenePlan,
+    TurnRunGuard? runGuard,
+    String? beatId,
+    bool deferPostCommit = false,
   }) =>
       session.send(
         input,
@@ -50,6 +54,9 @@ class TurnOrchestrator {
         excludeMessageId: excludeMessageId,
         inputAlreadyFiltered: inputAlreadyFiltered,
         scenePlan: scenePlan,
+        runGuard: runGuard,
+        beatId: beatId,
+        deferPostCommit: deferPostCommit,
       );
 
   Future<CommitOutcome> confirmPatch(Turn turn) => session.confirmPatch(turn);

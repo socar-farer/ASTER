@@ -99,6 +99,12 @@ class Preset {
     this.authorsNoteDepth = 4,
     this.enabled = true,
     this.isDefault = false,
+    this.promptOrder = const <String>[],
+    this.promptOrderGroups = const <String, Object?>{},
+    this.samplingJson = const <String, Object?>{},
+    this.rawExtensions = const <String, Object?>{},
+    this.source = 'manual',
+    this.revision = 1,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -116,6 +122,14 @@ class Preset {
   final int authorsNoteDepth;
   final bool enabled;
   final bool isDefault;
+
+  /// SillyTavern prompt_order identifiers when imported from a preset.
+  final List<String> promptOrder;
+  final Map<String, Object?> promptOrderGroups;
+  final Map<String, Object?> samplingJson;
+  final Map<String, Object?> rawExtensions;
+  final String source;
+  final int revision;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -130,6 +144,12 @@ class Preset {
     int? authorsNoteDepth,
     bool? enabled,
     bool? isDefault,
+    List<String>? promptOrder,
+    Map<String, Object?>? promptOrderGroups,
+    Map<String, Object?>? samplingJson,
+    Map<String, Object?>? rawExtensions,
+    String? source,
+    int? revision,
     DateTime? updatedAt,
   }) {
     return Preset(
@@ -143,6 +163,12 @@ class Preset {
       authorsNoteDepth: authorsNoteDepth ?? this.authorsNoteDepth,
       enabled: enabled ?? this.enabled,
       isDefault: isDefault ?? this.isDefault,
+      promptOrder: promptOrder ?? this.promptOrder,
+      promptOrderGroups: promptOrderGroups ?? this.promptOrderGroups,
+      samplingJson: samplingJson ?? this.samplingJson,
+      rawExtensions: rawExtensions ?? this.rawExtensions,
+      source: source ?? this.source,
+      revision: revision ?? this.revision,
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
@@ -159,6 +185,12 @@ class Preset {
         authorsNoteDepth: asInt(r['authors_note_depth'], 4),
         enabled: asInt(r['enabled'], 1) != 0,
         isDefault: asInt(r['is_default']) != 0,
+        promptOrder: _stringListJson(r['prompt_order']),
+        promptOrderGroups: _mapJson(r['prompt_order_groups']),
+        samplingJson: _mapJson(r['sampling_json']),
+        rawExtensions: _mapJson(r['raw_extensions']),
+        source: asString(r['source'], 'manual'),
+        revision: asInt(r['revision'], 1),
         createdAt: dtOf(r['created_at'] as int?),
         updatedAt: dtOf(r['updated_at'] as int?),
       );
@@ -174,9 +206,45 @@ class Preset {
         'authors_note_depth': authorsNoteDepth,
         'enabled': enabled ? 1 : 0,
         'is_default': isDefault ? 1 : 0,
+        'prompt_order': jsonEncode(promptOrder),
+        'prompt_order_groups': jsonEncode(promptOrderGroups),
+        'sampling_json': jsonEncode(samplingJson),
+        'raw_extensions': jsonEncode(rawExtensions),
+        'source': source,
+        'revision': revision,
         'created_at': msOf(createdAt),
         'updated_at': msOf(updatedAt),
       };
+
+  static Map<String, Object?> _mapJson(Object? raw) {
+    Object? decoded = raw;
+    if (raw is String) {
+      if (raw.trim().isEmpty) return const <String, Object?>{};
+      try {
+        decoded = jsonDecode(raw);
+      } on FormatException {
+        return const <String, Object?>{};
+      }
+    }
+    if (decoded is Map) {
+      return decoded.map((Object? k, Object? v) => MapEntry<String, Object?>('$k', v));
+    }
+    return const <String, Object?>{};
+  }
+
+  static List<String> _stringListJson(Object? raw) {
+    Object? decoded = raw;
+    if (raw is String) {
+      if (raw.trim().isEmpty) return const <String>[];
+      try {
+        decoded = jsonDecode(raw);
+      } on FormatException {
+        return const <String>[];
+      }
+    }
+    if (decoded is List) return decoded.whereType<String>().toList(growable: false);
+    return const <String>[];
+  }
 
   static List<PresetBlock> _blocks(Object? raw) {
     if (raw is! String || raw.isEmpty) return const <PresetBlock>[];

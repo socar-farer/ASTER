@@ -20,8 +20,7 @@ class NarrativeSegment {
     this.emotion,
   });
 
-  const NarrativeSegment.narration(String text)
-      : this(kind: SegmentKind.narration, text: text);
+  const NarrativeSegment.narration(String text) : this(kind: SegmentKind.narration, text: text);
 
   const NarrativeSegment.dialogue(
     String text, {
@@ -80,9 +79,8 @@ class NarrativeSegment {
 
   static NarrativeSegment fromJson(Map<String, Object?> json) {
     final Object? kindRaw = json['kind'];
-    final SegmentKind kind = kindRaw == 'dialogue' || kindRaw == 'speech'
-        ? SegmentKind.dialogue
-        : SegmentKind.narration;
+    final SegmentKind kind =
+        kindRaw == 'dialogue' || kindRaw == 'speech' ? SegmentKind.dialogue : SegmentKind.narration;
     String? str(Object? v) => v is String && v.isNotEmpty ? v : null;
     return NarrativeSegment(
       kind: kind,
@@ -94,9 +92,8 @@ class NarrativeSegment {
   }
 
   @override
-  String toString() => isDialogue
-      ? 'dialogue(${speakerName ?? speakerId ?? '?'}: $text)'
-      : 'narration($text)';
+  String toString() =>
+      isDialogue ? 'dialogue(${speakerName ?? speakerId ?? '?'}: $text)' : 'narration($text)';
 }
 
 /// JSON helpers shared by the message DAO and the swipe DAO so both tables
@@ -117,7 +114,9 @@ List<NarrativeSegment> segmentsFromJson(String? raw) {
   for (final Object? item in decoded) {
     if (item is Map) {
       final NarrativeSegment s = NarrativeSegment.fromJson(
-        <String, Object?>{for (final MapEntry<Object?, Object?> e in item.entries) '${e.key}': e.value},
+        <String, Object?>{
+          for (final MapEntry<Object?, Object?> e in item.entries) '${e.key}': e.value
+        },
       );
       if (!s.isEmpty) out.add(s);
     } else if (item is String && item.trim().isNotEmpty) {
@@ -162,8 +161,7 @@ final RegExp _attr = RegExp(
 
 /// Concrete syntax kept in one place because the compiler's output contract,
 /// the parser and the editor all have to agree on it.
-const String kSegmentTagInstruction =
-    '把这一回合拆成分段输出：旁白用 <seg kind="narration">旁白正文</seg>，'
+const String kSegmentTagInstruction = '把这一回合拆成分段输出：旁白用 <seg kind="narration">旁白正文</seg>，'
     '角色台词用 <seg kind="dialogue" speaker="角色名">台词正文</seg>；'
     '台词里不要包含说话人前缀，也不要在标签外写任何正文。';
 
@@ -208,7 +206,8 @@ class SegmentParser {
   final String? defaultSpeaker;
   final int maxSegments;
 
-  SegmentParseResult parse(String raw, {Map<String, String> speakerIds = const <String, String>{}}) {
+  SegmentParseResult parse(String raw,
+      {Map<String, String> speakerIds = const <String, String>{}}) {
     final String text = raw.trim();
     if (text.isEmpty) {
       return const SegmentParseResult(
@@ -320,7 +319,8 @@ class SegmentParser {
 
   /// Recognises `林合：「…」`, `林合: '…'`, `**林合**：…` and `「…」林合说`.
   _Attribution? _attribution(String paragraph) {
-    final RegExpMatch? m = RegExp(r'^([^\s：:]{1,12})\s*[：:]\s*(.+)$', dotAll: true).firstMatch(paragraph);
+    final RegExpMatch? m =
+        RegExp(r'^([^\s：:]{1,12})\s*[：:]\s*(.+)$', dotAll: true).firstMatch(paragraph);
     if (m == null) return null;
     final String candidate = m.group(1)!.replaceAll(RegExp(r'[*_`]'), '').trim();
     if (candidate.isEmpty) return null;
@@ -410,6 +410,12 @@ String sanitizeProse(String text, {bool final_ = true}) {
   if (final_) return out.trim();
   return out;
 }
+
+/// Model prose with only machine protocol removed, safe for message history.
+///
+/// Unlike [tidyProse], this does not reflow line breaks or collapse spacing and
+/// unlike `segmentsToPlainText` it never synthesizes `Name: 「…」` wrappers.
+String cleanNaturalProse(String text) => _stripSegTags(sanitizeProse(text)).trim();
 
 /// Reader-facing typography cleanup for *committed* model prose.
 ///

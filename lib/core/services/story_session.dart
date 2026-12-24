@@ -22,6 +22,7 @@ import '../domain/story_state.dart';
 import '../domain/state_patch.dart';
 import '../domain/style.dart';
 import '../domain/turn.dart';
+import '../domain/turn_beat.dart';
 import '../domain/world.dart';
 import '../failures.dart';
 import '../json_x.dart';
@@ -40,6 +41,7 @@ import 'model_router.dart';
 import 'narrative_critic.dart';
 import 'plugin_manager.dart';
 import 'scene_manager.dart';
+import 'turn_run_guard.dart';
 
 /// Events emitted while a turn runs, so the UI never has to poll.
 sealed class TurnEvent {
@@ -122,11 +124,60 @@ class StorySession {
   /// The adapter with a model call in flight, so the stop button can abort the
   /// HTTP request itself instead of only closing the Dart listener.
   TextAdapter? _activeAdapter;
+  Turn? _activeTurn;
+  int _activeEpoch = 0;
 
   static const RepetitionGuard _repetitionGuard = RepetitionGuard();
 
   /// Aborts the in-flight generation, if any. Safe to call when idle.
-  void cancelActiveGeneration() => _activeAdapter?.cancelCurrent();
+  ///
+  /// Persisting `cancelled` immediately also covers fake/slow transports whose
+  /// Dart stream does not close until long after its HTTP CancelToken fires.
+  void cancelActiveGeneration() {
+    _activeEpoch += 1;
+    _activeAdapter?.cancelCurrent();
+    final Turn? active = _activeTurn;
+    if (active != null) _cancelTurn(active);
+  }
+
+  /// Cancels a group beat without touching speakers that already committed.
+  void cancelActiveBeat(String beatId) {
+    cancelActiveGeneration();
+    final TurnBeat? beat = runtime.beats.byId(beatId);
+    if (beat == null) return;
+    final DateTime now = runtime.clock.nowUtc();
+    runtime.db.write(() {
+      for (final TurnBeatItem item in runtime.beats.items(beatId)) {
+        if (item.status == 'pending' || item.status == 'generating') {
+          runtime.beats.updateItem(TurnBeatItem(
+            id: item.id,
+            beatId: item.beatId,
+            position: item.position,
+            speakerCharacterId: item.speakerCharacterId,
+            speakerName: item.speakerName,
+            status: 'cancelled',
+            turnId: item.turnId,
+            messageId: item.messageId,
+            failureMessage: item.failureMessage,
+            updatedAt: now,
+          ));
+        }
+      }
+      runtime.beats.updateBeat(TurnBeat(
+        id: beat.id,
+        storyId: beat.storyId,
+        branchId: beat.branchId,
+        userMessageId: beat.userMessageId,
+        baseVersion: beat.baseVersion,
+        status: 'cancelled',
+        planJson: beat.planJson,
+        lastErrorKind: beat.lastErrorKind,
+        lastErrorMessage: beat.lastErrorMessage,
+        createdAt: beat.createdAt,
+        updatedAt: now,
+      ));
+    });
+  }
 
   AppLog get log => runtime.log;
 
@@ -243,8 +294,7 @@ class StorySession {
       if (speaker != null) ...<String>[speaker.id, speaker.name, ...speaker.aliases],
       if (_persona != null && _persona!.name.trim().isNotEmpty) _persona!.name,
       for (final Character c in _cast)
-        if (!c.isNarrator && !away.contains(c.id))
-          ...<String>[c.id, c.name, ...c.aliases],
+        if (!c.isNarrator && !away.contains(c.id)) ...<String>[c.id, c.name, ...c.aliases],
     ];
     final RecallResult recall = runtime.memory.recallForTurn(
       storyId: _story.id,
@@ -311,7 +361,8 @@ class StorySession {
       final CompiledPrompt retry = build(bounded.copyWith(maxContextTokens: attempt));
       final CompiledPrompt noted = CompiledPrompt(
         messages: retry.messages,
-        trace: retry.trace.withWarning('context degraded to $attempt tokens to fit provider window'),
+        trace:
+            retry.trace.withWarning('context degraded to $attempt tokens to fit provider window'),
         stateRevision: retry.stateRevision,
       );
       if (retry.trace.totalInputTokens >= compiled.trace.totalInputTokens) {
@@ -364,6 +415,40 @@ class StorySession {
           'meta': <String, Object?>{'revision0': 0},
         });
     return this;
+  }
+
+  /// Restores session state and returns the oldest persisted patch still waiting
+  /// for confirmation on the active branch.
+  Future<Turn?> init() async {
+    load();
+    return pendingConfirmation();
+  }
+
+  List<Turn> pendingConfirmations({String? branchId}) {
+    final String id = branchId ?? branch.id;
+    final List<Map<String, Object?>> rows = runtime.db.query(
+      "SELECT * FROM turns WHERE branch_id = ? AND status = 'awaitingConfirmation' "
+      'ORDER BY created_at ASC, rowid ASC',
+      <Object?>[id],
+    );
+    return rows.map(Turn.fromRow).toList(growable: false);
+  }
+
+  Turn? pendingConfirmation({String? branchId}) =>
+      pendingConfirmations(branchId: branchId).firstOrNull;
+
+  String? _latestSnapshotIdForBranch() => runtime.db.queryOne(
+        'SELECT id FROM state_snapshots WHERE branch_id = ? ORDER BY version DESC LIMIT 1',
+        <Object?>[branch.id],
+      )?['id'] as String?;
+
+  void _cancelTurn(Turn turn) {
+    final Turn? stored = runtime.turns.byId(turn.id);
+    if (stored != null && stored.isTerminal) return;
+    runtime.turns.upsert((stored ?? turn).copyWith(
+      status: TurnStatus.cancelled,
+      updatedAt: runtime.clock.nowUtc(),
+    ));
   }
 
   // -------------------------------------------------------------- transcript
@@ -456,15 +541,17 @@ class StorySession {
     final List<NarrativeSegment> segments = SegmentParser(
       defaultSpeaker: characterId,
     ).parse(body).segments;
+    final String naturalBody = cleanNaturalProse(body);
     final Message message = Message(
       id: runtime.newId(),
       storyId: _story.id,
       branchId: current.id,
       seq: runtime.messages.nextSeq(current.id),
       role: characterId == null ? MessageRole.narrator : MessageRole.character,
-      content: segments.isEmpty ? body : segmentsToPlainText(segments),
+      content: naturalBody.isEmpty ? body : naturalBody,
       characterId: characterId,
       segments: segments,
+      meta: const <String, Object?>{'rawProseAvailable': true},
       version: current.headVersion,
       createdAt: now,
     );
@@ -491,8 +578,7 @@ class StorySession {
   ///
   /// This backs the "preview what will be sent" affordance the doc asks for; it
   /// runs the exact same compile path as [send], so the preview cannot drift.
-  CompiledPrompt preview(String input, {Character? speaker, String? directorNote}) =>
-      _prepare(
+  CompiledPrompt preview(String input, {Character? speaker, String? directorNote}) => _prepare(
         input,
         persistUser: false,
         audit: false,
@@ -518,7 +604,12 @@ class StorySession {
     String? excludeMessageId,
     bool inputAlreadyFiltered = false,
     ScenePlan? scenePlan,
+    TurnRunGuard? runGuard,
+    String? beatId,
+    bool deferPostCommit = false,
   }) async* {
+    final int operationEpoch = _activeEpoch;
+    bool isCancelled() => operationEpoch != _activeEpoch || (runGuard?.isCancelled ?? false);
     final DateTime now = runtime.clock.nowUtc();
     final DateTime turnStartedAt = now;
     final Turn turn;
@@ -540,8 +631,10 @@ class StorySession {
         storyId: _story.id,
         branchId: branch.id,
         baseVersion: prepped.baseVersion,
-        playerMessageId: prepped.userMessage?.id,
+        playerMessageId: prepped.userMessage?.id ?? (persistInput ? null : excludeMessageId),
         requestId: prepped.requestId,
+        beatId: beatId,
+        stateBeforeSnapshotId: _latestSnapshotIdForBranch(),
         traceId: runtime.newId(),
         traceJson: jsonEncode(<String, Object?>{
           ...prepped.prompt.trace.toJson(),
@@ -552,6 +645,7 @@ class StorySession {
         updatedAt: now,
       );
       runtime.turns.upsert(turn);
+      _activeTurn = turn;
     } on AppException catch (e) {
       yield TurnFailed(e);
       return;
@@ -646,12 +740,16 @@ class StorySession {
             'reason': lastStreamError?.kind.name ?? 'primary_failed',
           },
         };
-        log.info('session', 'fallback to ${fb.name}/${route.model} after ${lastStreamError?.kind.name}');
+        log.info(
+            'session', 'fallback to ${fb.name}/${route.model} after ${lastStreamError?.kind.name}');
         yield const TurnStageEvent(TurnStage.generating);
       }
       streamSettled = false;
       try {
         await for (final GenerationChunk chunk in adapter.stream(attemptRequest)) {
+          if (isCancelled()) {
+            throw AppException(FailureKind.cancelled, 'cancelled by user');
+          }
           if (chunk.delta.isNotEmpty) {
             prose.write(chunk.delta);
             final String visible = display.push(chunk.delta);
@@ -671,6 +769,16 @@ class StorySession {
         break;
       } on AppException catch (e) {
         streamSettled = true;
+        if (isCancelled() || e.kind == FailureKind.cancelled) {
+          _cancelTurn(turn);
+          yield TurnFailed(
+            e.kind == FailureKind.cancelled
+                ? e
+                : AppException(FailureKind.cancelled, 'cancelled by user'),
+            turn: turn.copyWith(status: TurnStatus.cancelled),
+          );
+          return;
+        }
         final bool canRetry = !isFallback &&
             e.kind != FailureKind.cancelled &&
             prose.isEmpty &&
@@ -685,6 +793,14 @@ class StorySession {
         return;
       } on Object catch (e, st) {
         streamSettled = true;
+        if (isCancelled()) {
+          _cancelTurn(turn);
+          yield TurnFailed(
+            AppException(FailureKind.cancelled, 'cancelled by user'),
+            turn: turn.copyWith(status: TurnStatus.cancelled),
+          );
+          return;
+        }
         // Anything that is not an AppException would otherwise escape as a raw
         // stream error and leave the turn stuck in `drafting` forever.
         final AppException wrapped = AppException(
@@ -692,10 +808,8 @@ class StorySession {
           '生成失败：$e',
           cause: st,
         );
-        final bool canRetry = !isFallback &&
-            prose.isEmpty &&
-            reasoning.isEmpty &&
-            attempt + 1 < maxAttempts;
+        final bool canRetry =
+            !isFallback && prose.isEmpty && reasoning.isEmpty && attempt + 1 < maxAttempts;
         if (canRetry) {
           lastStreamError = wrapped;
           continue;
@@ -706,12 +820,17 @@ class StorySession {
       } finally {
         if (!streamSettled) {
           adapter.cancelCurrent();
-          runtime.turns.upsert(turn.copyWith(
-            status: TurnStatus.cancelled,
-            updatedAt: runtime.clock.nowUtc(),
-          ));
+          _cancelTurn(turn);
         }
       }
+    }
+    if (isCancelled()) {
+      _cancelTurn(turn);
+      yield TurnFailed(
+        AppException(FailureKind.cancelled, 'cancelled by user'),
+        turn: turn.copyWith(status: TurnStatus.cancelled),
+      );
+      return;
     }
     if (lastStreamError != null && prose.isEmpty && reasoning.isEmpty) {
       // Fallback was configured but refused/never attempted; fail with the
@@ -736,14 +855,12 @@ class StorySession {
     final String? stateBlock = extractFencedBlock(raw, tag: 'state');
     final String? outlineBlock = extractFencedBlock(raw, tag: 'outline');
     final String? castBlock = extractFencedBlock(raw, tag: 'cast');
-    final String cleanProse = stripFencedBlock(
-      stripFencedBlock(stripFencedBlock(raw, tag: 'state'), tag: 'outline'),
-      tag: 'cast',
-    ).trim();
+    final String cleanProse = cleanNaturalProse(raw);
     final int ttftMs = firstVisibleAt == null
         ? 0
         : math.max(0, firstVisibleAt.difference(turnStartedAt).inMilliseconds);
-    final int totalMs = math.max(0, runtime.clock.nowUtc().difference(turnStartedAt).inMilliseconds);
+    final int totalMs =
+        math.max(0, runtime.clock.nowUtc().difference(turnStartedAt).inMilliseconds);
     final Map<String, Object?> actionTrace = <String, Object?>{};
     // Parsing lives inside the try below: a malformed block must fail the turn
     // instead of escaping as a raw error.
@@ -797,7 +914,8 @@ class StorySession {
         actionTrace['cast'] = <String, Object?>{
           'name': 'cast.propose',
           'ok': castParsed.accepted.isNotEmpty,
-          'accepted': castParsed.accepted.map((CastProposalDraft d) => d.name).toList(growable: false),
+          'accepted':
+              castParsed.accepted.map((CastProposalDraft d) => d.name).toList(growable: false),
           'rejected': castParsed.rejected,
           'reason': castParsed.accepted.isNotEmpty
               ? 'accepted'
@@ -810,10 +928,18 @@ class StorySession {
         ...?traceExtra,
         if (actionTrace.isNotEmpty) 'actions': actionTrace,
       };
+      if (isCancelled()) {
+        _cancelTurn(turn);
+        yield TurnFailed(
+          AppException(FailureKind.cancelled, 'cancelled by user'),
+          turn: turn.copyWith(status: TurnStatus.cancelled),
+        );
+        return;
+      }
       yield const TurnStageEvent(TurnStage.committing);
       final _CommitResult result = _commitReply(
         turn: turn,
-        prose: cleanProse,
+        prose: raw,
         patch: patch,
         userConfirmed: false,
         usage: usage,
@@ -824,6 +950,7 @@ class StorySession {
         ttftMs: ttftMs,
         totalMs: totalMs,
         traceExtra: traceExtraForCommit,
+        deferPostCommit: deferPostCommit,
       );
       final Map<String, Object?>? outlineAction =
           _applyOutlineReport(outlineBlock, result.reply.seq);
@@ -865,8 +992,7 @@ class StorySession {
       );
     } on _NeedsConfirmation catch (c) {
       // The prose already landed, so the outline report lands with it.
-      final Map<String, Object?>? outlineAction =
-          _applyOutlineReport(outlineBlock, c.reply.seq);
+      final Map<String, Object?>? outlineAction = _applyOutlineReport(outlineBlock, c.reply.seq);
       Map<String, Object?> fullActions = actionTrace;
       if (outlineAction != null) {
         fullActions = <String, Object?>{...actionTrace, 'outline': outlineAction};
@@ -927,37 +1053,233 @@ class StorySession {
     );
   }
 
-  /// Applies a patch that was held back by confirm mode.
-  Future<CommitOutcome> confirmPatch(Turn turn) async {
-    final Message? reply = turn.messageIds.isEmpty ? null : runtime.messages.byId(turn.messageIds.last);
+  /// Commits prose without applying the proposed state patch, then persists
+  /// `awaitingConfirmation` for restart-safe review.
+  CommitOutcome commitBody({
+    required Turn turn,
+    String? cleanProse,
+    String? prose,
+    StatePatch? patch,
+    TokenUsage? usage,
+    bool estimated = true,
+    Character? speaker,
+    String reasoning = '',
+    List<CastProposalDraft> castDrafts = const <CastProposalDraft>[],
+    int ttftMs = 0,
+    int totalMs = 0,
+  }) =>
+      _commitBodyOnlyAndHold(
+        turn: turn,
+        prose: cleanProse ?? prose ?? '',
+        patch: patch ?? turn.patch,
+        usage: usage,
+        estimated: estimated,
+        speaker: speaker,
+        reasoning: reasoning,
+        castDrafts: castDrafts,
+        ttftMs: ttftMs,
+        totalMs: totalMs,
+      );
+
+  /// Applies all or a subset of a held patch, without touching message prose or
+  /// inserting another assistant message.
+  Future<CommitOutcome> confirmPatch(
+    Turn turn, {
+    List<int>? selectedIndices,
+    List<Object>? selectedOps,
+  }) =>
+      resolvePatch(
+        turn,
+        selectedIndices: selectedIndices,
+        selectedOps: selectedOps,
+      );
+
+  Future<CommitOutcome> resolvePatch(
+    Object? turnOrId, {
+    Turn? turn,
+    String? turnId,
+    List<int>? selectedIndices,
+    List<Object>? selectedOps,
+  }) async {
+    final String id = turn?.id ?? turnId ?? (turnOrId is Turn ? turnOrId.id : turnOrId.toString());
+    final Turn? found = runtime.turns.byId(id);
+    if (found == null) {
+      throw AppException(FailureKind.storage, '待确认回合不存在');
+    }
+    load();
+    if (found.status == TurnStatus.committed) {
+      return _outcomeForStored(found);
+    }
+    if (found.status != TurnStatus.awaitingConfirmation) {
+      throw AppException(FailureKind.badRequest, '该回合补丁已处理，不能重复应用');
+    }
+    final Message? reply =
+        found.messageIds.isEmpty ? null : runtime.messages.byId(found.messageIds.last);
     if (reply == null) {
       throw AppException(FailureKind.storage, '这条回合的正文已不存在，无法应用状态变更');
     }
-    // The prose was already committed, so the branch head has moved on and the
-    // original request id is spent in the ledger. The follow-up commit therefore
-    // expects the *current* head and uses its own request id.
-    final Branch current = runtime.stories.branchById(branch.id) ?? branch;
-    final bool hadUsage = turn.promptTokens > 0 || turn.completionTokens > 0;
-    final _CommitResult result = _commitReply(
-      turn: turn,
-      prose: reply.content,
-      patch: turn.patch,
-      userConfirmed: true,
-      usage: hadUsage
-          ? TokenUsage(
-              promptTokens: turn.promptTokens,
-              completionTokens: turn.completionTokens,
-            )
-          : null,
-      estimated: hadUsage ? turn.estimated : true,
-      reuseReply: reply,
-      baseVersionOverride: current.headVersion,
-      requestIdOverride: '${turn.requestId ?? turn.id}:state',
-      speaker: reply.characterId == null ? null : runtime.worlds.characterById(reply.characterId!),
-      ttftMs: turn.ttftMs,
-      totalMs: turn.totalMs,
+
+    final List<PatchOp> chosen = <PatchOp>[];
+    final Set<int> seen = <int>{};
+    void addIndex(int i) {
+      if (i >= 0 && i < found.patch.ops.length && seen.add(i)) {
+        chosen.add(found.patch.ops[i]);
+      }
+    }
+
+    if (selectedOps != null) {
+      for (final Object item in selectedOps) {
+        if (item is int) addIndex(item);
+        if (item is PatchOp) chosen.add(item);
+      }
+    } else if (selectedIndices != null) {
+      for (final int i in selectedIndices) {
+        addIndex(i);
+      }
+    } else {
+      for (int i = 0; i < found.patch.ops.length; i += 1) {
+        addIndex(i);
+      }
+    }
+
+    if (chosen.isEmpty) {
+      final DateTime now = runtime.clock.nowUtc();
+      runtime.db.write(() {
+        runtime.turns.upsert(found.copyWith(
+          status: TurnStatus.committed,
+          appliedPatch: false,
+          updatedAt: now,
+        ));
+      });
+      return _outcomeForStored(runtime.turns.byId(id)!, state: _state);
+    }
+
+    final StatePatch subset = StatePatch(
+      ops: chosen,
+      baseRevision: _state.revision,
+      turnId: found.id,
+      source: found.patch.source,
     );
-    return result.outcome;
+    final Branch current = runtime.stories.branchById(branch.id) ?? branch;
+    final DateTime now = runtime.clock.nowUtc();
+    final String patchRecordId = runtime.newId();
+    final CommitRequest request = CommitRequest(
+      turnId: found.id,
+      storyId: _story.id,
+      branchId: branch.id,
+      expectedVersion: current.headVersion,
+      requestId: '${found.requestId ?? found.id}:resolve',
+      messages: const <Message>[],
+      state: _state,
+      patch: subset,
+      locked: runtime.states.lockedFacts(_story.id),
+      prose: reply.content,
+      allowModelStateWrites: true,
+      stateWriteMode: StateWriteMode.autoCommit,
+      userConfirmed: true,
+      payloadHash: _hash(<Object?>[
+        found.id,
+        reply.id,
+        current.headVersion,
+        for (final PatchOp op in chosen) op.toJson(),
+      ]),
+    );
+    final PrecheckResult checked = precheckCommit(
+      request,
+      PrecheckInputs(
+        branch: current,
+        story: runtime.stories.byId(_story.id),
+        existingRequestHash: runtime.turns.requestHash(request.requestId),
+      ),
+      engine: runtime.patchEngine,
+    );
+    switch (checked) {
+      case final PrecheckPass pass:
+        final StoryState next =
+            pass.applyPatch ? runtime.patchEngine.apply(_state, subset) : _state;
+        late final CommitOutcome outcome;
+        try {
+          outcome = runtime.turns.commit(
+            request: request,
+            pass: pass,
+            nextState: next,
+            snapshotId: runtime.newId(),
+            patchRecordId: patchRecordId,
+            now: now,
+            newSnapshotId: runtime.newId,
+          );
+        } on AppException catch (e) {
+          if (e.kind != FailureKind.versionConflict) rethrow;
+          final Turn? after = runtime.turns.byId(id);
+          if (after?.status == TurnStatus.committed) return _outcomeForStored(after!);
+          rethrow;
+        }
+        runtime.db.write(() {
+          runtime.db.db.execute(
+            'UPDATE state_snapshots SET seq = ? WHERE branch_id = ? AND version = ?',
+            <Object?>[reply.seq, branch.id, outcome.version],
+          );
+          runtime.db.db.execute(
+            'UPDATE message_swipes SET state_snapshot_id = ?, state_patch_id = ?, '
+            'patch_id = ?, state_snapshot_seq = ? WHERE message_id = ? AND swipe_index = 0',
+            <Object?>[
+              runtime.states.snapshotIdAt(branch.id, outcome.version),
+              patchRecordId,
+              patchRecordId,
+              reply.seq,
+              reply.id,
+            ],
+          );
+          runtime.turns.upsert(found.copyWith(
+            status: TurnStatus.committed,
+            messageIds: found.messageIds,
+            patch: found.patch,
+            appliedPatch: outcome.appliedPatch,
+            updatedAt: now,
+          ));
+        });
+        _state = runtime.states.latest(branch.id) ?? next;
+        _branch = runtime.stories.branchById(branch.id) ?? current;
+        return outcome;
+      case PrecheckReplay():
+        return _outcomeForStored(runtime.turns.byId(id) ?? found);
+      case final PrecheckBlock block:
+        throw AppException(
+          block.code == PrecheckCode.versionMismatch
+              ? FailureKind.versionConflict
+              : FailureKind.requestConflict,
+          block.message,
+        );
+    }
+  }
+
+  /// Persists a terminal `rejected` status so restart cannot resurrect the card.
+  Future<Turn> rejectPatch(Object? turnOrId, {Turn? turn, String? turnId}) async {
+    final String id = turn?.id ?? turnId ?? (turnOrId is Turn ? turnOrId.id : turnOrId.toString());
+    final Turn? stored = runtime.turns.byId(id);
+    if (stored == null) throw AppException(FailureKind.storage, '待确认回合不存在');
+    if (stored.status == TurnStatus.rejected) return stored;
+    if (stored.status != TurnStatus.awaitingConfirmation) {
+      throw AppException(FailureKind.badRequest, '该回合不在待确认状态');
+    }
+    final Turn rejected = stored.copyWith(
+      status: TurnStatus.rejected,
+      appliedPatch: false,
+      updatedAt: runtime.clock.nowUtc(),
+    );
+    runtime.turns.upsert(rejected);
+    _state = runtime.states.latest(branch.id) ?? _state;
+    return rejected;
+  }
+
+  CommitOutcome _outcomeForStored(Turn turn, {StoryState? state}) {
+    final Branch current = runtime.stories.branchById(branch.id) ?? branch;
+    return CommitOutcome(
+      version: current.headVersion,
+      appliedPatch: turn.appliedPatch,
+      state: state ?? runtime.states.latest(branch.id) ?? _state,
+      messageIds: turn.messageIds,
+    );
   }
 
   // ----------------------------------------------------------- cast intake
@@ -1002,9 +1324,8 @@ class StorySession {
       log.info('cast', 'proposal rejected (${issue.code}): ${issue.message}');
     }
     final Object? payload = proposal.validation.payload;
-    final List<CastProposalDraft> accepted = payload is List<CastProposalDraft>
-        ? payload
-        : const <CastProposalDraft>[];
+    final List<CastProposalDraft> accepted =
+        payload is List<CastProposalDraft> ? payload : const <CastProposalDraft>[];
     return (accepted: accepted, rejected: rejected);
   }
 
@@ -1106,9 +1427,8 @@ class StorySession {
     final Map<String, Object?> criticMap = latestDecoded['critic'] is Map
         ? (latestDecoded['critic']! as Map).map((Object? k, Object? v) => MapEntry(k.toString(), v))
         : <String, Object?>{};
-    final List<Object?> issues = criticMap['issues'] is List
-        ? List<Object?>.of(criticMap['issues']! as List)
-        : <Object?>[];
+    final List<Object?> issues =
+        criticMap['issues'] is List ? List<Object?>.of(criticMap['issues']! as List) : <Object?>[];
     for (final CriticIssue issue in extra) {
       final bool exists = issues.any((Object? e) =>
           e is Map &&
@@ -1175,9 +1495,8 @@ class StorySession {
     }
     final CastProposalDraft cleaned = check.accepted.first;
     final DateTime now = runtime.clock.nowUtc();
-    final int sortOrder = _cast.isEmpty
-        ? 0
-        : _cast.map((Character c) => c.sortOrder).reduce(math.max) + 1;
+    final int sortOrder =
+        _cast.isEmpty ? 0 : _cast.map((Character c) => c.sortOrder).reduce(math.max) + 1;
     final Character created = Character(
       id: runtime.newId(),
       worldId: _story.worldId,
@@ -1271,9 +1590,8 @@ class StorySession {
         final Character? c = runtime.worlds.characterById(p.characterId!);
         if (c == null) continue;
         final Object? intake = c.extra['aiIntake'];
-        final bool autoCreated = intake is Map &&
-            intake['auto'] == true &&
-            intake['sourceTurnId'] == turnId;
+        final bool autoCreated =
+            intake is Map && intake['auto'] == true && intake['sourceTurnId'] == turnId;
         if (!autoCreated) continue;
         final int messages = runtime.db.scalarInt(
           'SELECT count(*) FROM messages WHERE character_id = ? AND deleted = 0',
@@ -1300,6 +1618,11 @@ class StorySession {
   }
 
   void _fail(Turn turn, AppException e) {
+    final Turn? existing = runtime.turns.byId(turn.id);
+    if (existing?.status == TurnStatus.cancelled || e.kind == FailureKind.cancelled) {
+      _cancelTurn(turn);
+      return;
+    }
     runtime.turns.upsert(turn.copyWith(
       status: TurnStatus.failed,
       failureKind: e.kind.name,
@@ -1347,6 +1670,59 @@ class StorySession {
 
   // ----------------------------------------------------------------- commits
 
+  CommitOutcome _commitBodyOnlyAndHold({
+    required Turn turn,
+    required String prose,
+    required StatePatch patch,
+    TokenUsage? usage,
+    bool estimated = true,
+    Character? speaker,
+    String reasoning = '',
+    List<CastProposalDraft> castDrafts = const <CastProposalDraft>[],
+    int ttftMs = 0,
+    int totalMs = 0,
+    Map<String, Object?>? traceExtra,
+    bool deferPostCommit = false,
+  }) {
+    final String? beforeSnapshotId = turn.stateBeforeSnapshotId ?? _latestSnapshotIdForBranch();
+    final _CommitResult proseOnly = _commitReply(
+      turn: turn,
+      prose: prose,
+      patch: patch,
+      userConfirmed: false,
+      usage: usage,
+      estimated: estimated,
+      messagesOnly: true,
+      speaker: speaker,
+      reasoning: reasoning,
+      castDrafts: castDrafts,
+      ttftMs: ttftMs,
+      totalMs: totalMs,
+      traceExtra: traceExtra,
+      deferPostCommit: deferPostCommit,
+    );
+    final Turn waiting = turn.copyWith(
+      status: TurnStatus.awaitingConfirmation,
+      messageIds: <String>[proseOnly.reply.id],
+      patch: patch,
+      promptTokens: usage?.promptTokens ?? 0,
+      completionTokens: usage?.completionTokens ?? 0,
+      estimated: estimated,
+      ttftMs: ttftMs,
+      totalMs: totalMs,
+      traceJson: _mergeTraceJson(turn.traceJson, traceExtra),
+      stateBeforeSnapshotId: beforeSnapshotId,
+      updatedAt: runtime.clock.nowUtc(),
+    );
+    runtime.turns.upsert(waiting);
+    return CommitOutcome(
+      version: proseOnly.outcome.version,
+      appliedPatch: false,
+      state: proseOnly.outcome.state,
+      messageIds: <String>[proseOnly.reply.id],
+    );
+  }
+
   _CommitResult _commitReply({
     required Turn turn,
     required String prose,
@@ -1364,20 +1740,19 @@ class StorySession {
     int ttftMs = 0,
     int totalMs = 0,
     Map<String, Object?>? traceExtra,
+    bool deferPostCommit = false,
   }) {
     final DateTime now = runtime.clock.nowUtc();
-    // tidyProse normalises model whitespace (stray blank lines, trailing
-    // spaces) at commit time only; the streaming buffer is never reflowed.
-    final String cleaned = tidyProse(sanitizeProse(prose));
+    // History stores natural prose, never a UI segment rendering. Segments are
+    // display metadata only and are recomputed from that exact text on edit.
+    final String cleaned = cleanNaturalProse(prose);
     final String rendered = _applyRegex(cleaned, RegexStage.output);
     final int seq = runtime.messages.nextSeq(branch.id);
     final Branch current = runtime.stories.branchById(branch.id) ?? branch;
     final int expectedVersion = baseVersionOverride ?? turn.baseVersion;
 
-    final List<NarrativeSegment> segments = _segmentReply(rendered, speaker);
-    // The stored text is the reader-facing prose: segment tags are structure, not
-    // content, so bubble mode, search and export all see clean words.
-    final String content = segments.isEmpty ? rendered : segmentsToPlainText(segments);
+    final List<NarrativeSegment> segments = _segmentReply(sanitizeProse(prose), speaker);
+    final String content = rendered;
 
     final Message reply = reuseReply ??
         Message(
@@ -1394,6 +1769,7 @@ class StorySession {
           createdAt: now,
           segments: segments,
           reasoning: reasoning,
+          meta: const <String, Object?>{'rawProseAvailable': true},
         );
 
     final StorySettings s = _story.settings;
@@ -1432,7 +1808,7 @@ class StorySession {
       patch: effective,
       locked: runtime.states.lockedFacts(_story.id),
       prose: rendered,
-      allowModelStateWrites: s.allowModelStateWrites,
+      allowModelStateWrites: s.allowModelStateWrites && s.stateWriteMode != StateWriteMode.off,
       stateWriteMode: s.stateWriteMode,
       userConfirmed: userConfirmed || s.stateWriteMode == StateWriteMode.autoCommit,
       payloadHash: payloadHash,
@@ -1453,21 +1829,6 @@ class StorySession {
       case final PrecheckBlock block:
         if (block.code == PrecheckCode.patchNeedsConfirmation) {
           // Prose lands now; the state change waits for the user's tap.
-          final _CommitResult proseOnly = _commitReply(
-            turn: turn,
-            prose: prose,
-            patch: patch,
-            userConfirmed: false,
-            usage: usage,
-            estimated: estimated,
-            messagesOnly: true,
-            speaker: speaker,
-            reasoning: reasoning,
-            castDrafts: castDrafts,
-            ttftMs: ttftMs,
-            totalMs: totalMs,
-            traceExtra: traceExtra,
-          );
           final Map<String, Object?> confirmExtra = <String, Object?>{
             ...?traceExtra,
             if (block.issues.isNotEmpty)
@@ -1484,20 +1845,30 @@ class StorySession {
                 ],
               },
           };
-          final Turn waiting = turn.copyWith(
-            status: TurnStatus.awaitingConfirmation,
-            messageIds: <String>[proseOnly.reply.id],
+          final CommitOutcome outcome = _commitBodyOnlyAndHold(
+            turn: turn,
+            prose: prose,
             patch: patch,
-            promptTokens: usage?.promptTokens ?? 0,
-            completionTokens: usage?.completionTokens ?? 0,
+            usage: usage,
             estimated: estimated,
+            speaker: speaker,
+            reasoning: reasoning,
+            castDrafts: castDrafts,
             ttftMs: ttftMs,
             totalMs: totalMs,
-            traceJson: _mergeTraceJson(turn.traceJson, confirmExtra),
-            updatedAt: runtime.clock.nowUtc(),
+            traceExtra: confirmExtra,
+            deferPostCommit: deferPostCommit,
           );
-          runtime.turns.upsert(waiting);
-          throw _NeedsConfirmation(waiting, proseOnly.reply);
+          throw _NeedsConfirmation(
+            turn.copyWith(
+              status: TurnStatus.awaitingConfirmation,
+              messageIds: outcome.messageIds,
+              patch: patch,
+              traceJson: _mergeTraceJson(turn.traceJson, confirmExtra),
+              updatedAt: runtime.clock.nowUtc(),
+            ),
+            runtime.messages.byId(outcome.messageIds.single)!,
+          );
         }
         if (block.code == PrecheckCode.nothingToCommit) {
           return _CommitResult(
@@ -1522,7 +1893,8 @@ class StorySession {
           '该请求已提交（版本 ${replay.actualVersion}）',
         );
       case final PrecheckPass pass:
-        final StoryState next = pass.applyPatch ? runtime.patchEngine.apply(_state, effective) : _state;
+        final StoryState next =
+            pass.applyPatch ? runtime.patchEngine.apply(_state, effective) : _state;
         final CommitOutcome outcome = runtime.turns.commit(
           request: request,
           pass: pass,
@@ -1551,26 +1923,28 @@ class StorySession {
         if (proposals.isNotEmpty) {
           _afterProposalsCommitted(proposals);
         }
-        // Write the raw exchange into long-term memory immediately after the
-        // commit, idempotently per turn: retries / confirmPatch never duplicate
-        // it, and a memory failure must never fail a committed reply.
-        try {
-          final List<Message> exchange = <Message>[];
-          final String? playerId = turn.playerMessageId;
-          if (playerId != null) {
-            final Message? player = runtime.messages.byId(playerId);
-            if (player != null) exchange.add(player);
+        // Standalone sessions keep the historical immediate exchange behavior.
+        // Group speakers pass deferPostCommit so the whole-beat coordinator
+        // writes one combined exchange instead of one per speaker.
+        if (!deferPostCommit) {
+          try {
+            final List<Message> exchange = <Message>[];
+            final String? playerId = turn.playerMessageId;
+            if (playerId != null) {
+              final Message? player = runtime.messages.byId(playerId);
+              if (player != null) exchange.add(player);
+            }
+            if (reply.content.trim().isNotEmpty) exchange.add(reply);
+            if (exchange.isNotEmpty) {
+              MemoryService(runtime).noteExchange(
+                session: this,
+                messages: exchange,
+                turnId: turn.id,
+              );
+            }
+          } on Object catch (e) {
+            log.warn('memory', 'noteExchange failed after commit: $e');
           }
-          if (reply.content.trim().isNotEmpty) exchange.add(reply);
-          if (exchange.isNotEmpty) {
-            MemoryService(runtime).noteExchange(
-              session: this,
-              messages: exchange,
-              turnId: turn.id,
-            );
-          }
-        } on Object catch (e) {
-          log.warn('memory', 'noteExchange failed after commit: $e');
         }
         return _CommitResult(outcome: outcome, reply: reply, patch: effective);
     }
@@ -1604,8 +1978,9 @@ class StorySession {
   /// reader can offer `1 / N` on every assistant message. Kept outside the
   /// commit transaction on purpose: a crash in between costs a re-write of the
   /// mirror, never a half-committed turn.
-  void _recordFirstSwipe(Message reply, List<NarrativeSegment> segments, int? version, DateTime now) {
-    if (reply.isPlayer || reply.segments.isEmpty) return;
+  void _recordFirstSwipe(
+      Message reply, List<NarrativeSegment> segments, int? version, DateTime now) {
+    if (reply.isPlayer) return;
     runtime.db.write(() {
       if (runtime.swipes.count(reply.id) > 0) return;
       final String? snapshotId =
@@ -1620,6 +1995,9 @@ class StorySession {
           segments: segments,
           reasoning: reply.reasoning,
           stateSnapshotId: snapshotId,
+          stateSnapshotSeq: version == null ? null : reply.seq,
+          meta:
+              reply.meta.isEmpty ? const <String, Object?>{'rawProseAvailable': true} : reply.meta,
           turnId: reply.turnId,
           createdAt: now,
         ),
@@ -1652,6 +2030,8 @@ class StorySession {
   /// equal what the world is. The switch therefore bumps the branch head under
   /// CAS, writes a fresh snapshot for the new head (same seq, reason `swipe`),
   /// and marks every derived artifact after that seq stale.
+  Future<void> activateSwipe(String messageId, int index) => swipeTo(messageId, index);
+
   Future<void> swipeTo(String messageId, int index) async {
     load();
     final Message? message = runtime.messages.byId(messageId);
@@ -1702,6 +2082,19 @@ class StorySession {
         reasoning: target.reasoning,
         edited: message.edited,
       );
+      runtime.db.db.execute(
+        'UPDATE messages SET meta = ? WHERE id = ?',
+        <Object?>[
+          jsonEncode(<String, Object?>{
+            ...target.meta,
+            'rawProseAvailable': target.rawProseAvailable,
+          }),
+          messageId,
+        ],
+      );
+      final Map<String, Object?>? vars =
+          runtime.progress.variableSnapshotAt(branchId, message.seq - 1);
+      if (vars != null) runtime.progress.writeVariables(branchId, vars, now);
       runtime.castProposals.dismissInvalidEvidence(
         _story.id,
         branchId,
@@ -1777,7 +2170,15 @@ class StorySession {
   /// The candidate's state snapshot is written with version 0 so it can never be
   /// mistaken for the branch head by `states.latest()`; [swipeTo] re-stamps the
   /// revision when it actually promotes the variant.
-  Future<MessageSwipe> regenerateSwipe(String messageId, {String? directorNote}) async {
+  Future<MessageSwipe> regenerateSwipe(
+    String messageId, {
+    String? directorNote,
+    String? regenerateNote,
+    bool? stream,
+    TurnRunGuard? runGuard,
+    void Function(String delta)? onDelta,
+    bool? autoSwitch,
+  }) async {
     load();
     final Message? target = runtime.messages.byId(messageId);
     if (target == null) throw AppException(FailureKind.storage, '消息不存在');
@@ -1788,6 +2189,12 @@ class StorySession {
       throw AppException(FailureKind.badRequest, '只能对角色或旁白的回复再生成');
     }
     final DateTime now = runtime.clock.nowUtc();
+    final int swipeEpoch = _activeEpoch;
+    bool isCancelled() => swipeEpoch != _activeEpoch || (runGuard?.isCancelled ?? false);
+    final String effectiveDirectorNote = <String>[
+      if (directorNote != null && directorNote.trim().isNotEmpty) directorNote.trim(),
+      if (regenerateNote != null && regenerateNote.trim().isNotEmpty) regenerateNote.trim(),
+    ].join('\n');
     final ProviderProfile provider = runtime.requireTextProvider(_story.settings);
     runtime.auth.assertAllowed(
       storyId: _story.id,
@@ -1801,7 +2208,8 @@ class StorySession {
     );
     // Context is the branch as it stood right before this reply.
     final int baseSeq = target.seq - 1;
-    final StoryState baseState = (baseSeq >= 1 ? runtime.states.atSeq(branch.id, baseSeq) : null) ?? _state;
+    final StoryState baseState =
+        (baseSeq >= 1 ? runtime.states.atSeq(branch.id, baseSeq) : null) ?? _state;
     final List<Message> transcript = baseSeq < 1
         ? const <Message>[]
         : runtime.messages.between(
@@ -1823,12 +2231,10 @@ class StorySession {
     final StorySettings bounded = _story.settings.copyWith(
       maxContextTokens: effectiveBudget,
       reservedOutputTokens: SamplingPlan.effectiveReservedOutputTokens(_story.settings),
-      allowModelStateWrites: utilityProvider == null
-          ? _story.settings.allowModelStateWrites
-          : false,
-      characterIntakeMode: utilityProvider == null
-          ? _story.settings.characterIntakeMode
-          : CharacterIntakeMode.off,
+      allowModelStateWrites:
+          utilityProvider == null ? _story.settings.allowModelStateWrites : false,
+      characterIntakeMode:
+          utilityProvider == null ? _story.settings.characterIntakeMode : CharacterIntakeMode.off,
     );
     final SamplingPlan sampling = SamplingPlan.resolve(
       settings: _story.settings,
@@ -1837,8 +2243,11 @@ class StorySession {
     final Character? narrator = _story.settings.narratorCharacterId == null
         ? runtime.worlds.narrator(_story.worldId)
         : runtime.worlds.characterById(_story.settings.narratorCharacterId!);
-    final ({List<MemoryRecord> memories, List<MemoryRecord> shared, List<MemoryTraceCandidate> diagnostics})
-        gathered = _gatherMemories(
+    final ({
+      List<MemoryRecord> memories,
+      List<MemoryRecord> shared,
+      List<MemoryTraceCandidate> diagnostics
+    }) gathered = _gatherMemories(
       speaker: speaker,
       // Context is the branch *before* this reply, so memories that cover the
       // reply being replaced must not leak into its alternative.
@@ -1862,8 +2271,7 @@ class StorySession {
     final String? repetitionNote = _repetitionNote(transcript);
     final List<KnowledgeEntry> knowledge = _speakerKnowledge(speaker);
 
-    CompiledPrompt build(StorySettings settings) =>
-        runtime.compiler.compile(CompileRequest(
+    CompiledPrompt build(StorySettings settings) => runtime.compiler.compile(CompileRequest(
           story: _story.copyWith(settings: settings),
           world: world,
           characters: _cast,
@@ -1890,7 +2298,7 @@ class StorySession {
           knowledge: knowledge,
           awayCharacterIds: _story.settings.awayCharacterIds.toSet(),
           memoryDiagnostics: gathered.diagnostics,
-          directorNote: directorNote,
+          directorNote: effectiveDirectorNote.isEmpty ? null : effectiveDirectorNote,
           now: now,
         ));
 
@@ -1914,6 +2322,8 @@ class StorySession {
       at: now,
     );
 
+    final bool useStream =
+        (stream ?? _story.settings.streamingEnabled) && provider.capabilities.streaming;
     final GenerationRequest request = GenerationRequest(
       model: _story.settings.modelId ?? provider.defaultModel,
       messages: compiled.messages
@@ -1922,50 +2332,109 @@ class StorySession {
       temperature: sampling.temperature,
       topP: sampling.topP,
       maxTokens: sampling.maxTokens,
-      stream: false,
+      stream: useStream,
       stop: sampling.stopSequences,
       frequencyPenalty: sampling.frequencyPenalty,
       presencePenalty: sampling.presencePenalty,
       minP: sampling.minP,
     );
-    final TextAdapter adapter = runtime.textAdapter(provider);
-    _activeAdapter = adapter;
-    final GenerationResult result = await adapter.complete(request);
-    final String cleaned = tidyProse(sanitizeProse(result.text));
+    final Turn swipeTurn = Turn(
+      id: runtime.newId(),
+      storyId: _story.id,
+      branchId: branch.id,
+      baseVersion: branch.headVersion,
+      requestId: 'swipe:${runtime.newId()}',
+      status: TurnStatus.drafting,
+      stateBeforeSnapshotId: _latestSnapshotIdForBranch(),
+      traceJson: jsonEncode(<String, Object?>{
+        'generationKind': 'swipe',
+        'targetMessageId': target.id,
+      }),
+      createdAt: now,
+      updatedAt: now,
+    );
+    runtime.turns.upsert(swipeTurn);
+    _activeTurn = swipeTurn;
+
+    final String rawText;
+    final String reasoningText;
+    try {
+      final TextAdapter adapter = runtime.textAdapter(provider);
+      _activeAdapter = adapter;
+      final StringBuffer rawBuffer = StringBuffer();
+      final StringBuffer reasoningBuffer = StringBuffer();
+      if (useStream) {
+        final StreamSanitizer display = StreamSanitizer();
+        await for (final GenerationChunk chunk in adapter.stream(request)) {
+          if (isCancelled()) {
+            throw AppException(FailureKind.cancelled, 'swipe cancelled');
+          }
+          rawBuffer.write(chunk.delta);
+          reasoningBuffer.write(chunk.reasoningDelta);
+          final String visible = display.push(chunk.delta);
+          if (visible.isNotEmpty) onDelta?.call(visible);
+        }
+        final String tail = display.flush();
+        if (tail.isNotEmpty) onDelta?.call(tail);
+      } else {
+        final GenerationResult result = await adapter.complete(request);
+        rawBuffer.write(result.text);
+        onDelta?.call(result.text);
+      }
+      if (isCancelled()) throw AppException(FailureKind.cancelled, 'swipe cancelled');
+      rawText = rawBuffer.toString();
+      reasoningText = reasoningBuffer.toString();
+    } on Object catch (e) {
+      if (isCancelled() || (e is AppException && e.kind == FailureKind.cancelled)) {
+        _cancelTurn(swipeTurn);
+        throw AppException(FailureKind.cancelled, '重刷已取消', cause: e);
+      }
+      final AppException error =
+          e is AppException ? e : AppException(FailureKind.server, '重刷失败：$e', cause: e);
+      _fail(swipeTurn, error);
+      rethrow;
+    }
+
+    final String cleaned = cleanNaturalProse(rawText);
     if (cleaned.trim().isEmpty) {
-      throw AppException(FailureKind.invalidOutput, '模型这次没有返回正文，换个说法或重试');
+      final AppException error = AppException(FailureKind.invalidOutput, '模型这次没有返回正文，换个说法或重试');
+      _fail(swipeTurn, error);
+      throw error;
     }
     final String rendered = _applyRegex(cleaned, RegexStage.output);
-    final List<NarrativeSegment> segments = _segmentReply(rendered, speaker);
-    final String content = segments.isEmpty ? rendered : segmentsToPlainText(segments);
+    final List<NarrativeSegment> segments = _segmentReply(sanitizeProse(rawText), speaker);
+    final String content = rendered;
 
-    // The candidate's world state: only kept when the patch validates against
-    // the state this reply was written from.
     StatePatch patch = StatePatch.none;
     StoryState? candidateState;
     try {
-      // Read the patch from the raw completion: sanitizeProse's whole job is to
-      // remove the ```state fence, so extracting after it always finds nothing.
-      final String? block = extractFencedBlock(result.text, tag: 'state');
+      final String? block = extractFencedBlock(rawText, tag: 'state');
       patch = StatePatch.parseModelBlock(
         block,
         baseRevision: baseState.revision,
         turnId: target.turnId,
       );
       if (patch.ops.isNotEmpty) {
-        final PatchValidation check = runtime.patchEngine.validate(baseState, patch, prose: rendered);
+        final PatchValidation check =
+            runtime.patchEngine.validate(baseState, patch, prose: rendered);
         if (check.ok) {
           candidateState = runtime.patchEngine.apply(baseState, patch);
         } else {
-          log.warn('session', 'swipe patch rejected: ${check.errors.map((PatchIssue i) => i.code).join(',')}');
+          log.warn('session',
+              'swipe patch rejected: ${check.errors.map((PatchIssue i) => i.code).join(',')}');
         }
       }
     } on Object catch (e) {
       log.warn('session', 'swipe patch unparsable: $e');
     }
 
+    if (isCancelled()) {
+      _cancelTurn(swipeTurn);
+      throw AppException(FailureKind.cancelled, '重刷已取消');
+    }
     final String swipeId = runtime.newId();
     String? snapshotId;
+    late final MessageSwipe inserted;
     runtime.db.write(() {
       final StoryState? next = candidateState;
       if (next != null) {
@@ -1979,33 +2448,42 @@ class StorySession {
           state: next,
           reason: 'swipe-candidate',
           createdAt: now,
-          turnId: target.turnId,
+          turnId: swipeTurn.id,
         );
       }
-      runtime.swipes.insert(
-        MessageSwipe(
-          id: swipeId,
-          messageId: target.id,
-          branchId: branch.id,
-          swipeIndex: runtime.swipes.nextIndex(target.id),
-          content: content,
-          segments: segments,
-          reasoning: '',
-          stateSnapshotId: snapshotId,
-          turnId: target.turnId,
-          createdAt: now,
-        ),
+      inserted = MessageSwipe(
+        id: swipeId,
+        messageId: target.id,
+        branchId: branch.id,
+        swipeIndex: runtime.swipes.nextIndex(target.id),
+        content: content,
+        segments: segments,
+        reasoning: reasoningText,
+        stateSnapshotId: snapshotId,
+        stateSnapshotSeq: target.seq,
+        turnId: swipeTurn.id,
+        meta: const <String, Object?>{'rawProseAvailable': true},
+        createdAt: now,
       );
+      runtime.swipes.insert(inserted);
+      runtime.turns.upsert(swipeTurn.copyWith(
+        status: TurnStatus.committed,
+        messageIds: <String>[target.id],
+        updatedAt: now,
+      ));
     });
+    if (_activeTurn?.id == swipeTurn.id) _activeTurn = null;
+    if (autoSwitch ?? _story.settings.autoSwitchNewSwipe) {
+      await swipeTo(messageId, inserted.swipeIndex);
+    }
     log.info('session', 'regenerated swipe for seq ${target.seq}');
-    return runtime.swipes.forMessage(target.id).last;
+    return runtime.swipes.at(target.id, inserted.swipeIndex) ?? inserted;
   }
 
   // ---------------------------------------------------------------- editing
 
   /// Revision rows written for [messageId], newest first.
-  List<MessageRevision> revisions(String messageId) =>
-      runtime.messages.revisions(messageId);
+  List<MessageRevision> revisions(String messageId) => runtime.messages.revisions(messageId);
 
   /// Applies a user-authored edit to one state path (the in-chat status bar).
   ///
@@ -2022,8 +2500,7 @@ class StorySession {
     }
     // Character paths resolve through the stable id: an existing legacy
     // name/alias path is preserved, a new one is written canonically.
-    final String targetPath =
-        CharacterStateResolver.canonicalizePath(_state, normalized, _cast);
+    final String targetPath = CharacterStateResolver.canonicalizePath(_state, normalized, _cast);
     final bool remove = value == null || (value is String && value.trim().isEmpty);
     final StatePatch patch = StatePatch(
       ops: <PatchOp>[
@@ -2105,14 +2582,64 @@ class StorySession {
   /// Soft delete deliberately keeps the seq/version bookkeeping intact so the
   /// branch head, snapshots and later messages stay valid; [restoreMessage]
   /// puts it back exactly where it was.
-  void deleteMessage(String messageId) {
+  void deleteMessage(
+    String messageId, {
+    bool rollbackEffects = false,
+    bool includeFollowing = false,
+  }) {
     final Message? original = runtime.messages.byId(messageId);
     if (original == null) throw AppException(FailureKind.storage, '消息不存在');
     final DateTime now = runtime.clock.nowUtc();
+    final List<Message> targets = includeFollowing
+        ? runtime.db
+            .query(
+              'SELECT * FROM messages WHERE branch_id = ? AND seq >= ? AND deleted = 0 ORDER BY seq',
+              <Object?>[original.branchId, original.seq],
+            )
+            .map(Message.fromRow)
+            .toList(growable: false)
+        : <Message>[original];
+    final Map<String, Object?> undo = _buildEditUndoPayload(
+      operation: 'delete',
+      summary: 'delete seq ${original.seq}',
+      messages: targets,
+    );
     runtime.db.write(() {
-      runtime.messages.softDelete(messageId);
+      runtime.progress.saveEditUndo(
+        id: runtime.newId(),
+        branchId: original.branchId,
+        summary: 'delete seq ${original.seq}',
+        payload: undo,
+        createdAt: now,
+      );
+      for (final Message m in targets) {
+        runtime.messages.softDelete(m.id);
+      }
+      final Set<String> turnIds = targets.map((Message m) => m.turnId).whereType<String>().toSet();
+      for (final String tid in turnIds) {
+        final Turn? t = runtime.turns.byId(tid);
+        if (t == null) continue;
+        final List<String> surviving = t.messageIds
+            .where((String id) => !targets.any((Message m) => m.id == id))
+            .toList(growable: false);
+        runtime.turns.upsert(t.copyWith(
+          messageIds: surviving,
+          status: surviving.isEmpty && rollbackEffects ? TurnStatus.cancelled : t.status,
+          updatedAt: now,
+        ));
+      }
+      if (rollbackEffects && original.turnId != null) {
+        _rollbackTurnEffectsInTransaction(
+          original.turnId!,
+          replayLaterPatches: false,
+          anchorSeq: original.seq - 1,
+          now: now,
+        );
+      }
       runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
-      runtime.outlines.resetCompletedFrom(_story.id, original.seq);
+      if (includeFollowing) {
+        runtime.outlines.resetCompletedFrom(_story.id, original.seq);
+      }
       runtime.castProposals.dismissInvalidEvidence(
         _story.id,
         original.branchId,
@@ -2135,14 +2662,46 @@ class StorySession {
   }
 
   /// Edits a message and invalidates every derived artifact that covered it.
-  void editMessage(String messageId, String newText) {
+  void editMessage(
+    String messageId,
+    String newText, {
+    bool rollbackState = false,
+    bool replayLaterPatches = false,
+  }) {
     final Message? original = runtime.messages.byId(messageId);
     if (original == null) throw AppException(FailureKind.storage, '消息不存在');
     final DateTime now = runtime.clock.nowUtc();
+    final Map<String, Object?> undo = _buildEditUndoPayload(
+      operation: 'edit',
+      summary: 'edit seq ${original.seq}',
+      messages: <Message>[original],
+    );
     runtime.db.write(() {
+      runtime.progress.saveEditUndo(
+        id: runtime.newId(),
+        branchId: original.branchId,
+        summary: 'edit seq ${original.seq}',
+        payload: undo,
+        createdAt: now,
+      );
+      if (rollbackState && original.turnId != null) {
+        _rollbackTurnEffectsInTransaction(
+          original.turnId!,
+          replayLaterPatches: replayLaterPatches,
+          anchorSeq: original.seq - 1,
+          now: now,
+        );
+      }
+      final List<NarrativeSegment> nextSegments = _segmentReply(newText, _speakerFor(original));
+      final Map<String, Object?> nextMeta = <String, Object?>{
+        ...original.meta,
+        'rawProseAvailable': original.rawProseAvailable,
+      };
       runtime.messages.editContent(
         original,
         newText,
+        segments: nextSegments,
+        meta: nextMeta,
         revision: MessageRevision(
           id: runtime.newId(),
           messageId: messageId,
@@ -2151,6 +2710,17 @@ class StorySession {
           editedBy: RevisionAuthor.user,
           createdAt: now,
         ),
+      );
+      runtime.db.db.execute(
+        'UPDATE message_swipes SET content = ?, segments = ?, meta = ? '
+        'WHERE message_id = ? AND swipe_index = ?',
+        <Object?>[
+          newText,
+          segmentsToJson(nextSegments),
+          jsonEncode(nextMeta),
+          messageId,
+          original.activeSwipeIndex,
+        ],
       );
       runtime.memory.invalidateRangeInBranch(_story.id, original.branchId, original.seq);
       runtime.castProposals.dismissInvalidEvidence(
@@ -2161,95 +2731,536 @@ class StorySession {
         messageId: messageId,
       );
     });
+    load();
   }
 
-  /// Deletes the newest message and rolls the branch head back one version.
-  ///
-  /// Undo is a real rollback, not a soft flag: state and transcript must agree, or
-  /// the next generation will believe both versions at once.
-  void undoLastMessage() {
-    final List<Message> tail =
-        runtime.messages.visibleTail(branchId: branch.id, limit: 8);
-    if (tail.isEmpty) return;
+  Character? _speakerFor(Message m) =>
+      m.characterId == null ? null : runtime.worlds.characterById(m.characterId!);
 
-    // Undo reverts a whole reply: the narration plus the player line that
-    // produced it, so the player can retype instead of being left with an
-    // orphaned input whose reply was deleted.
+  MessageEditImpact editImpact(String messageId) {
+    final Message? m = runtime.messages.byId(messageId);
+    if (m == null) throw AppException(FailureKind.storage, '消息不存在');
+    final Turn? t = m.turnId == null ? null : runtime.turns.byId(m.turnId!);
+    final int appliedPatches = t == null || !t.appliedPatch ? 0 : t.patch.ops.length;
+    final int variableEvents = runtime.progress
+        .eventsAfter(m.branchId, m.seq - 1, turnId: m.turnId)
+        .where((Map<String, Object?> e) => e['kind'] == 'variable')
+        .length;
+    final int later = runtime.db.scalarInt(
+      'SELECT count(*) FROM messages WHERE branch_id = ? AND seq > ? AND deleted = 0',
+      <Object?>[m.branchId, m.seq],
+    );
+    return MessageEditImpact(
+      seq: m.seq,
+      appliedPatchOps: appliedPatches,
+      variableEvents: variableEvents,
+      laterMessages: later,
+      hasSideEffects: appliedPatches > 0 || variableEvents > 0,
+    );
+  }
+
+  /// M1 data-layer rollback API: restores the pre-turn state snapshot and
+  /// branch variables, optionally replaying later committed turns via PatchEngine.
+  Map<String, int> rollbackEffectsForTurn(
+    String turnId, {
+    bool replayLaterPatches = false,
+    bool restoreVariables = true,
+  }) {
+    final Turn? turn = runtime.turns.byId(turnId);
+    if (turn == null) throw AppException(FailureKind.storage, '回合不存在');
+    final Message? last =
+        turn.messageIds.isEmpty ? null : runtime.messages.byId(turn.messageIds.last);
+    final DateTime now = runtime.clock.nowUtc();
+    late int replayed;
+    runtime.db.write(() {
+      replayed = _rollbackTurnEffectsInTransaction(
+        turnId,
+        replayLaterPatches: replayLaterPatches,
+        anchorSeq: last == null ? 0 : math.max(0, last.seq - 1),
+        now: now,
+        restoreVariables: restoreVariables,
+      );
+    });
+    load();
+    return <String, int>{'replayedTurns': replayed};
+  }
+
+  int _rollbackTurnEffectsInTransaction(
+    String turnId, {
+    required int anchorSeq,
+    required DateTime now,
+    bool replayLaterPatches = false,
+    bool restoreVariables = true,
+  }) {
+    final Turn? target = runtime.turns.byId(turnId);
+    if (target == null) return 0;
+    final Branch current = runtime.stories.branchById(branch.id) ?? branch;
+    final StoryState? before = target.stateBeforeSnapshotId == null
+        ? null
+        : runtime.states.byId(target.stateBeforeSnapshotId!);
+    final StoryState restored = before ??
+        runtime.states.atOrBefore(branch.id, target.baseVersion) ??
+        runtime.states.atSeq(branch.id, anchorSeq) ??
+        StoryState.empty();
+    final int newHead = current.headVersion + 1;
+    runtime.db.db.execute(
+      'UPDATE branches SET head_version = head_version + 1 WHERE id = ? AND head_version = ?',
+      <Object?>[branch.id, current.headVersion],
+    );
+    if (runtime.db.db.updatedRows != 1) {
+      throw AppException(FailureKind.versionConflict, '回滚状态时分叉版本已变化');
+    }
+    runtime.states.insertSnapshot(
+      id: runtime.newId(),
+      storyId: _story.id,
+      branchId: branch.id,
+      version: newHead,
+      seq: anchorSeq,
+      state: restored,
+      reason: 'rollback',
+      turnId: target.id,
+      createdAt: now,
+    );
+    int replayed = 0;
+    StoryState working = restored;
+    if (replayLaterPatches) {
+      final List<Map<String, Object?>> laterRows = runtime.db.query(
+        'SELECT DISTINCT t.* FROM turns t JOIN messages m ON m.turn_id = t.id '
+        'WHERE t.branch_id = ? AND m.seq > ? AND m.deleted = 0 AND t.id <> ? '
+        'AND t.applied_patch = 1 ORDER BY m.seq ASC',
+        <Object?>[
+          branch.id,
+          target.messageIds.isEmpty
+              ? anchorSeq
+              : (runtime.messages.byId(target.messageIds.first)?.seq ?? anchorSeq),
+          target.id,
+        ],
+      );
+      for (final Map<String, Object?> row in laterRows) {
+        final Turn laterTurn = Turn.fromRow(row);
+        for (final Map<String, Object?> patchRow in runtime.states.patchesForTurn(laterTurn.id)) {
+          if ((patchRow['applied'] as int? ?? 0) != 1) continue;
+          final Object? decoded = jsonDecode(patchRow['ops_json'] as String? ?? '{}');
+          final StatePatch p = StatePatch.fromJson(
+            decoded is Map
+                ? decoded.map((Object? k, Object? v) => MapEntry('$k', v))
+                : <String, Object?>{},
+            defaultSource: PatchSource.model,
+          );
+          if (p.ops.isEmpty) continue;
+          // Re-validated through PatchEngine so historical model patches never
+          // bypass current path/type/lock limits during replay.
+          final StatePatch rebased = StatePatch(
+            ops: p.ops,
+            baseRevision: working.revision,
+            turnId: laterTurn.id,
+            source: p.source,
+          );
+          final PatchValidation v = runtime.patchEngine.validate(
+            working,
+            rebased,
+            source: rebased.source,
+          );
+          if (v.ok) {
+            working = runtime.patchEngine.apply(working, rebased);
+          }
+        }
+        replayed += 1;
+      }
+      if (replayed > 0) {
+        final int headAfterReplay = newHead + 1;
+        runtime.db.db.execute(
+          'UPDATE branches SET head_version = ? WHERE id = ?',
+          <Object?>[headAfterReplay, branch.id],
+        );
+        runtime.states.insertSnapshot(
+          id: runtime.newId(),
+          storyId: _story.id,
+          branchId: branch.id,
+          version: headAfterReplay,
+          seq: runtime.messages.nextSeq(branch.id) - 1,
+          state: working,
+          reason: 'rollback-replay',
+          turnId: target.id,
+          createdAt: now,
+        );
+      }
+    }
+    if (restoreVariables) {
+      _restoreVariablesAt(branch.id, anchorSeq, now);
+    }
+    return replayed;
+  }
+
+  /// Generic M1 rollback for `progress_events` inverse payloads after an
+  /// anchor. Variable events restore current branch values; outline events may
+  /// supply `inverse.nodes` rows to upsert and `inverse.removeIds` to remove.
+  Map<String, int> rollbackBranchProgress(
+    int seqAnchor, {
+    bool restoreVariables = true,
+  }) {
+    int appliedEvents = 0;
+    final DateTime now = runtime.clock.nowUtc();
+    runtime.db.write(() {
+      if (restoreVariables) _restoreVariablesAt(branch.id, seqAnchor, now);
+      final List<Map<String, Object?>> events =
+          runtime.progress.eventsAfter(branch.id, seqAnchor).reversed.toList(growable: false);
+      for (final Map<String, Object?> event in events) {
+        if (event['kind'] == 'variable') continue;
+        final Object? raw = event['inverse'];
+        if (raw is! Map) continue;
+        final Map<String, Object?> inverse = raw.map((Object? k, Object? v) => MapEntry('$k', v));
+        bool appliedOne = false;
+        if (inverse['nodes'] is List) {
+          for (final Object? node in inverse['nodes']! as List) {
+            if (node is! Map) continue;
+            _upsertRowMap('outline_nodes', node.map((Object? k, Object? v) => MapEntry('$k', v)));
+          }
+          appliedOne = true;
+        }
+        if (inverse['removeIds'] is List) {
+          for (final Object? id in inverse['removeIds']! as List) {
+            runtime.db.db.execute(
+              'DELETE FROM outline_nodes WHERE id = ? AND story_id = ?',
+              <Object?>['$id', _story.id],
+            );
+          }
+          appliedOne = true;
+        }
+        if (appliedOne) appliedEvents += 1;
+      }
+    });
+    load();
+    return <String, int>{'appliedInverseEvents': appliedEvents};
+  }
+
+  void _restoreVariablesAt(String branchId, int seqAnchor, DateTime now) {
+    final Map<String, Object?>? snap = runtime.progress.variableSnapshotAt(branchId, seqAnchor);
+    if (snap != null) {
+      runtime.progress.writeVariables(branchId, snap, now);
+      return;
+    }
+    final Map<String, Object?> values =
+        Map<String, Object?>.of(runtime.progress.variables(branchId));
+    final List<Map<String, Object?>> events =
+        runtime.progress.eventsAfter(branchId, seqAnchor, kind: 'variable').reversed.toList();
+    for (final Map<String, Object?> e in events) {
+      final Object? inverse = e['inverse'];
+      if (inverse is! Map) continue;
+      final Map<String, Object?> map =
+          inverse.map((Object? k, Object? v) => MapEntry<String, Object?>('$k', v));
+      if (map['values'] is Map) {
+        for (final MapEntry<Object?, Object?> entry in (map['values']! as Map).entries) {
+          values['${entry.key}'] = entry.value;
+        }
+      } else if (map['name'] != null) {
+        final String name = '${map['name']}';
+        if (map.containsKey('value')) {
+          values[name] = map['value'];
+        } else {
+          values.remove(name);
+        }
+      }
+    }
+    runtime.progress.writeVariables(branchId, values, now);
+  }
+
+  Map<String, Object?> _buildEditUndoPayload({
+    required String operation,
+    required String summary,
+    required List<Message> messages,
+  }) {
+    final Map<String, MessageSwipe> swipes = <String, MessageSwipe>{};
+    final Map<String, Turn> turns = <String, Turn>{};
+    for (final Message m in messages) {
+      for (final MessageSwipe s in runtime.swipes.forMessage(m.id)) {
+        swipes[s.id] = s;
+      }
+      final String? tid = m.turnId;
+      if (tid != null) {
+        final Turn? t = runtime.turns.byId(tid);
+        if (t != null) turns[t.id] = t;
+      }
+    }
+    return <String, Object?>{
+      'operation': operation,
+      'branchId': branch.id,
+      'baseHeadVersion': branch.headVersion,
+      'postHeadVersion': branch.headVersion,
+      'summary': summary,
+      'stateBefore': _state.toJson(),
+      'variablesBefore': runtime.progress.variables(branch.id),
+      'progressMaxRowId': runtime.db.scalarInt(
+        'SELECT COALESCE(MAX(rowid), 0) FROM progress_events WHERE branch_id = ?',
+        <Object?>[branch.id],
+      ),
+      'outline': runtime.outlines.outline(_story.id)?.toRow(),
+      'outlineNodes':
+          runtime.outlines.nodes(_story.id).map((n) => n.toRow()).toList(growable: false),
+      'messages': messages.map((Message m) => m.toRow()).toList(growable: false),
+      'swipes': swipes.values.map((MessageSwipe s) => s.toRow()).toList(growable: false),
+      'turns': turns.values.map((Turn t) => t.toRow()).toList(growable: false),
+    };
+  }
+
+  void _upsertRowMap(String table, Map<String, Object?> row) {
+    final List<String> columns = row.keys.toList(growable: false);
+    final List<String> nonId = columns.where((String c) => c != 'id').toList(growable: false);
+    if (row.containsKey('id')) {
+      runtime.db.db.execute(
+        'UPDATE $table SET ${nonId.map((String c) => '$c = ?').join(', ')} WHERE id = ?',
+        <Object?>[for (final String c in nonId) row[c], row['id']],
+      );
+      if (runtime.db.db.updatedRows > 0) return;
+    }
+    runtime.db.db.execute(
+      'INSERT INTO $table(${columns.join(', ')}) VALUES(${List<String>.filled(columns.length, '?').join(', ')})',
+      <Object?>[for (final String c in columns) row[c]],
+    );
+  }
+
+  /// Reverts the latest edit/delete/undo snapshot with a branch-head CAS guard.
+  bool undoLastEdit() {
+    load();
+    final Map<String, Object?>? entry = runtime.progress.latestEditUndo(branch.id);
+    if (entry == null) return false;
+    final Map<String, Object?> payload = entry['payload'] is Map
+        ? (entry['payload']! as Map).map((Object? k, Object? v) => MapEntry('$k', v))
+        : <String, Object?>{};
+    final int baseHead = (payload['baseHeadVersion'] as num?)?.toInt() ??
+        (payload['postHeadVersion'] as num?)?.toInt() ??
+        -1;
+    final int postHead = (payload['postHeadVersion'] as num?)?.toInt() ?? baseHead;
+    if (branch.headVersion != baseHead && branch.headVersion != postHead) {
+      throw AppException(FailureKind.versionConflict, '分支在上次改稿后又有新提交，无法直接撤销改稿');
+    }
+    final DateTime now = runtime.clock.nowUtc();
+    final int nextHead = branch.headVersion + 1;
+    runtime.db.write(() {
+      runtime.db.db.execute(
+        'UPDATE branches SET head_version = head_version + 1 WHERE id = ? AND head_version = ?',
+        <Object?>[branch.id, branch.headVersion],
+      );
+      if (runtime.db.db.updatedRows != 1) {
+        throw AppException(FailureKind.versionConflict, '撤销改稿发生冲突');
+      }
+      for (final Object? raw in (payload['turns'] as List? ?? const <Object?>[])) {
+        _upsertRowMap('turns', (raw as Map).map((Object? k, Object? v) => MapEntry('$k', v)));
+      }
+      for (final Object? raw in (payload['messages'] as List? ?? const <Object?>[])) {
+        _upsertRowMap('messages', (raw as Map).map((Object? k, Object? v) => MapEntry('$k', v)));
+      }
+      for (final Object? raw in (payload['swipes'] as List? ?? const <Object?>[])) {
+        _upsertRowMap(
+            'message_swipes', (raw as Map).map((Object? k, Object? v) => MapEntry('$k', v)));
+      }
+      final Object? outlineRaw = payload['outline'];
+      if (outlineRaw is Map) {
+        _upsertRowMap(
+            'story_outlines', outlineRaw.map((Object? k, Object? v) => MapEntry('$k', v)));
+      }
+      if (payload['outlineNodes'] is List) {
+        runtime.db.db.execute('DELETE FROM outline_nodes WHERE story_id = ?', <Object?>[_story.id]);
+        for (final Object? raw in payload['outlineNodes']! as List) {
+          _upsertRowMap(
+              'outline_nodes', (raw as Map).map((Object? k, Object? v) => MapEntry('$k', v)));
+        }
+      }
+      final Object? stateRaw = payload['stateBefore'];
+      if (stateRaw is Map) {
+        final StoryState state =
+            StoryState.fromJson(stateRaw.map((Object? k, Object? v) => MapEntry('$k', v)));
+        runtime.states.insertSnapshot(
+          id: runtime.newId(),
+          storyId: _story.id,
+          branchId: branch.id,
+          version: nextHead,
+          seq: runtime.messages.nextSeq(branch.id) - 1,
+          state: state,
+          reason: 'edit-undo',
+          createdAt: now,
+        );
+      }
+      if (payload['variablesBefore'] is Map) {
+        runtime.progress.writeVariables(
+          branch.id,
+          (payload['variablesBefore']! as Map).map((Object? k, Object? v) => MapEntry('$k', v)),
+          now,
+        );
+      }
+      final int maxEventRow = (payload['progressMaxRowId'] as num?)?.toInt() ?? 0;
+      runtime.db.db.execute(
+        'DELETE FROM progress_events WHERE branch_id = ? AND rowid > ?',
+        <Object?>[branch.id, maxEventRow],
+      );
+      runtime.db.db.execute('DELETE FROM edit_undo_snapshots WHERE id = ?', <Object?>[entry['id']]);
+    });
+    load();
+    return true;
+  }
+
+  /// Undoes the newest complete turn (or whole group beat) and rolls back its
+  /// applied state snapshot. Returns the removed player text for draft recovery.
+  String? undoLastMessage() {
+    final List<Message> tail = runtime.messages.visibleTail(branchId: branch.id, limit: 12);
+    if (tail.isEmpty) return null;
+
     final Message last = tail.first;
-    final List<Message> removed = <Message>[last];
-    if (last.role != MessageRole.user && tail.length > 1) {
-      final Message prev = tail[1];
-      final bool sameTurn = last.turnId == null ||
-          prev.turnId == null ||
-          prev.turnId == last.turnId;
-      if (prev.role == MessageRole.user && sameTurn) removed.add(prev);
+    final Map<String, Message> removedMap = <String, Message>{last.id: last};
+    final Set<String> beatIds = <String>{};
+    final Turn? lastTurn = last.turnId == null ? null : runtime.turns.byId(last.turnId!);
+    if (lastTurn?.beatId != null) {
+      final TurnBeat? beat = runtime.beats.byId(lastTurn!.beatId!);
+      for (final TurnBeatItem item in runtime.beats.items(lastTurn.beatId!)) {
+        if (item.messageId != null) {
+          final Message? m = runtime.messages.byId(item.messageId!);
+          if (m != null && !m.deleted) removedMap[m.id] = m;
+        }
+      }
+      if (beat?.userMessageId != null) {
+        final Message? m = runtime.messages.byId(beat!.userMessageId!);
+        if (m != null && !m.deleted) removedMap[m.id] = m;
+      }
+      beatIds.add(lastTurn.beatId!);
+    } else if (last.turnId != null) {
+      for (final Map<String, Object?> row in runtime.db.query(
+        'SELECT * FROM messages WHERE branch_id = ? AND turn_id = ? AND deleted = 0',
+        <Object?>[branch.id, last.turnId],
+      )) {
+        final Message m = Message.fromRow(row);
+        removedMap[m.id] = m;
+      }
+      if (lastTurn?.playerMessageId != null) {
+        final Message? player = runtime.messages.byId(lastTurn!.playerMessageId!);
+        if (player != null && !player.deleted) removedMap[player.id] = player;
+      }
+    } else if (last.kind != MessageKind.image &&
+        last.role != MessageRole.user &&
+        tail.length > 1 &&
+        tail[1].role == MessageRole.user) {
+      removedMap[tail[1].id] = tail[1];
     }
 
+    final List<Message> removed = removedMap.values.toList()
+      ..sort((Message a, Message b) => a.seq.compareTo(b.seq));
     final int firstSeq = removed.map((Message m) => m.seq).reduce(math.min);
-    final int target = firstSeq - 1;
-    final StoryState? previous = runtime.states.atSeq(branch.id, target);
-    final Set<String> turnIds = removed
-        .map((Message m) => m.turnId)
-        .whereType<String>()
-        .toSet();
-
-    // A turn record may only be dropped when every message it produced is going
-    // away. An illustration borrows the text turn's id, so blindly deleting the
-    // turn would erase the audit trail of a reply that is still on screen.
-    final List<String> droppableTurns = turnIds
-        .where((String turnId) {
-          final int survivors = runtime.db.scalarInt(
-            'SELECT count(*) FROM messages WHERE branch_id = ? AND turn_id = ? AND seq < ?',
-            <Object?>[branch.id, turnId, firstSeq],
-          );
-          return survivors == 0;
-        })
+    final int targetSeq = firstSeq - 1;
+    final List<Message> rowsFromFirst = runtime.db
+        .query(
+          'SELECT * FROM messages WHERE branch_id = ? AND seq >= ? ORDER BY seq',
+          <Object?>[branch.id, firstSeq],
+        )
+        .map(Message.fromRow)
         .toList(growable: false);
+    final Set<String> removeIds = rowsFromFirst.map((Message m) => m.id).toSet();
+    final Set<String> turnIds = <String>{
+      for (final Message m in rowsFromFirst)
+        if (m.turnId != null) m.turnId!,
+      for (final Map<String, Object?> row in runtime.db.query(
+        'SELECT id FROM turns WHERE branch_id = ? AND player_message_id IN (${List<String>.filled(removed.length, '?').join(',')})',
+        <Object?>[branch.id, for (final Message m in removed) m.id],
+      ))
+        '${row['id']}',
+    };
+    final List<Turn> candidateTurns =
+        turnIds.map(runtime.turns.byId).whereType<Turn>().toList(growable: false);
+    for (final Turn t in candidateTurns) {
+      if (t.beatId != null) beatIds.add(t.beatId!);
+    }
+    final List<String> droppableTurns = turnIds.where((String tid) {
+      final List<Map<String, Object?>> survivors = runtime.db.query(
+        'SELECT id FROM messages WHERE branch_id = ? AND turn_id = ?',
+        <Object?>[branch.id, tid],
+      );
+      return survivors.every((Map<String, Object?> r) => removeIds.contains('${r['id']}'));
+    }).toList(growable: false);
 
-    // head_version counts commits, revision counts applied patches; rolling the
-    // head back to the *version the earliest removed message was written at*
-    // keeps the counter monotonic in the way the CAS relies on.
-    final int newHead = removed.map((Message m) => m.version).reduce(math.min);
+    final List<int> baseVersions = <int>[
+      for (final Turn t in candidateTurns)
+        if (droppableTurns.contains(t.id)) t.baseVersion,
+    ];
+    final int newHead = baseVersions.isNotEmpty
+        ? baseVersions.reduce(math.min)
+        : removed.map((Message m) => m.version).reduce(math.min);
+    final Turn? earliestTurn = candidateTurns
+        .where((Turn t) => droppableTurns.contains(t.id) && t.baseVersion == newHead)
+        .firstOrNull;
+    final StoryState? beforeById = earliestTurn?.stateBeforeSnapshotId == null
+        ? null
+        : runtime.states.byId(earliestTurn!.stateBeforeSnapshotId!);
+    final StoryState? previous = beforeById ??
+        runtime.states.atOrBefore(branch.id, newHead) ??
+        runtime.states.atSeq(branch.id, math.max(0, targetSeq));
+    final Map<String, Object?> undo = _buildEditUndoPayload(
+      operation: 'undo',
+      summary: 'undo from seq $firstSeq',
+      messages: rowsFromFirst,
+    )..['postHeadVersion'] = newHead;
+
+    String? playerText = <Message?>[
+      for (final Message m in removed) m.role == MessageRole.user ? m : null,
+    ].whereType<Message>().firstOrNull?.content;
+    if (playerText == null) {
+      for (final Turn t in candidateTurns) {
+        if (t.playerMessageId != null) {
+          playerText = runtime.messages.byId(t.playerMessageId!)?.content;
+          if (playerText != null) break;
+        }
+      }
+    }
+
     final int expectedHead = branch.headVersion;
     final DateTime undoAt = runtime.clock.nowUtc();
-
     runtime.db.write(() {
-      for (final String turnId in droppableTurns) {
+      runtime.progress.saveEditUndo(
+        id: runtime.newId(),
+        branchId: branch.id,
+        summary: 'undo from seq $firstSeq',
+        payload: undo,
+        createdAt: undoAt,
+      );
+      runtime.db.db.execute(
+        'DELETE FROM messages WHERE branch_id = ? AND seq >= ?',
+        <Object?>[branch.id, firstSeq],
+      );
+      for (final String beatId in beatIds) {
+        runtime.db.db.execute('DELETE FROM turn_beats WHERE id = ?', <Object?>[beatId]);
+      }
+      for (final String tid in droppableTurns) {
         runtime.db.db.execute(
           'DELETE FROM state_patches WHERE branch_id = ? AND turn_id = ?',
-          <Object?>[branch.id, turnId],
+          <Object?>[branch.id, tid],
         );
-        runtime.db.db.execute('DELETE FROM turns WHERE id = ?', <Object?>[turnId]);
+        runtime.db.db.execute(
+          'DELETE FROM turn_post_commit_tasks WHERE turn_id = ?',
+          <Object?>[tid],
+        );
+        runtime.db.db.execute(
+          'DELETE FROM request_ledger WHERE turn_id = ?',
+          <Object?>[tid],
+        );
+        runtime.db.db.execute('DELETE FROM turns WHERE id = ?', <Object?>[tid]);
       }
       runtime.db.db.execute(
-        'DELETE FROM state_snapshots WHERE branch_id = ? AND seq > ?',
-        <Object?>[branch.id, target],
+        'DELETE FROM state_snapshots WHERE branch_id = ? AND version >= ?',
+        <Object?>[branch.id, newHead],
       );
       if (previous != null) {
         runtime.states.insertSnapshot(
           id: runtime.newId(),
           storyId: _story.id,
           branchId: branch.id,
-          version: previous.revision,
-          seq: target,
+          version: newHead,
+          seq: targetSeq,
           state: previous,
           reason: 'undo',
-          createdAt: runtime.clock.nowUtc(),
+          createdAt: undoAt,
         );
       }
-      runtime.db.db.execute(
-        'DELETE FROM messages WHERE branch_id = ? AND seq >= ?',
-        <Object?>[branch.id, firstSeq],
-      );
-      // Pending cast proposals from removed turns disappear with them; an
-      // auto-created character is removed only if nothing else references it.
       _cleanupCastForTurns(turnIds, undoAt);
-      // Outline completions ride on the replies that reported them: undo the
-      // reply, undo the progress.
       runtime.outlines.resetCompletedFrom(_story.id, firstSeq);
-      // Memory derived from the removed turns must never be recalled again
-      // (shared character memories stay global, but stale story rows drop out).
       runtime.memory.invalidateRangeInBranch(_story.id, branch.id, firstSeq);
+      _restoreVariablesAt(branch.id, targetSeq, undoAt);
       final Map<String, Object?>? head = runtime.db.queryOne(
         'SELECT id FROM messages WHERE branch_id = ? ORDER BY seq DESC LIMIT 1',
         <Object?>[branch.id],
@@ -2260,23 +3271,18 @@ class StorySession {
         <Object?>[newHead, head?['id'], branch.id, expectedHead],
       );
       if (runtime.db.db.updatedRows != 1) {
-        // Someone advanced the branch while we were undoing: refuse rather than
-        // silently writing a version that no longer matches the transcript.
-        throw AppException(
-          FailureKind.versionConflict,
-          '故事在上一次操作期间发生了变化，撤销已取消，请刷新后重试',
-        );
+        throw AppException(FailureKind.versionConflict, '撤销时分支版本已变化');
       }
       runtime.states.pruneSuperseded(branch.id);
     });
     load();
+    return playerText;
   }
 
   /// Creates a branch that diverges at [seq].
   Branch forkAt(int seq, String name) {
-    final Message? at = runtime.messages
-        .between(branchId: branch.id, fromSeq: seq, toSeq: seq)
-        .firstOrNull;
+    final Message? at =
+        runtime.messages.between(branchId: branch.id, fromSeq: seq, toSeq: seq).firstOrNull;
     if (at == null) throw AppException(FailureKind.storage, '分叉点不存在');
     final String fromBranchId = branch.id;
     final DateTime now = runtime.clock.nowUtc();
@@ -2348,6 +3354,7 @@ class StorySession {
         content: filtered,
         imagePaths: imagePaths,
         version: branch.headVersion,
+        meta: const <String, Object?>{'rawProseAvailable': true},
         createdAt: now,
       );
     }
@@ -2390,12 +3397,10 @@ class StorySession {
     final StorySettings bounded = _story.settings.copyWith(
       maxContextTokens: effectiveBudget,
       reservedOutputTokens: SamplingPlan.effectiveReservedOutputTokens(_story.settings),
-      allowModelStateWrites: utilityProvider == null
-          ? _story.settings.allowModelStateWrites
-          : false,
-      characterIntakeMode: utilityProvider == null
-          ? _story.settings.characterIntakeMode
-          : CharacterIntakeMode.off,
+      allowModelStateWrites:
+          utilityProvider == null ? _story.settings.allowModelStateWrites : false,
+      characterIntakeMode:
+          utilityProvider == null ? _story.settings.characterIntakeMode : CharacterIntakeMode.off,
     );
     final SamplingPlan sampling = SamplingPlan.resolve(
       settings: _story.settings,
@@ -2682,9 +3687,8 @@ class StorySession {
     for (final StyleProfile p in candidates) {
       if (p.isDefault) return p;
     }
-    final List<StyleProfile> scoped = candidates
-        .where((StyleProfile p) => p.storyId == _story.id)
-        .toList(growable: false);
+    final List<StyleProfile> scoped =
+        candidates.where((StyleProfile p) => p.storyId == _story.id).toList(growable: false);
     if (scoped.isNotEmpty) return scoped.first;
     return candidates.length == 1 ? candidates.first : null;
   }
@@ -2783,7 +3787,22 @@ class StorySession {
     // Plugin blocks are injected separately as attributed [PromptNote]s.
     return notes;
   }
+}
 
+class MessageEditImpact {
+  const MessageEditImpact({
+    required this.seq,
+    required this.appliedPatchOps,
+    required this.variableEvents,
+    required this.laterMessages,
+    required this.hasSideEffects,
+  });
+
+  final int seq;
+  final int appliedPatchOps;
+  final int variableEvents;
+  final int laterMessages;
+  final bool hasSideEffects;
 }
 
 class _Prepared {

@@ -37,8 +37,8 @@ class SwipeDao {
     return row == null ? null : MessageSwipe.fromRow(row);
   }
 
-  int count(String messageId) =>
-      db.scalarInt('SELECT COUNT(*) FROM message_swipes WHERE message_id = ?', <Object?>[messageId]);
+  int count(String messageId) => db
+      .scalarInt('SELECT COUNT(*) FROM message_swipes WHERE message_id = ?', <Object?>[messageId]);
 
   int nextIndex(String messageId) {
     final int max = db.scalarInt(
@@ -52,8 +52,8 @@ class SwipeDao {
     final Row r = swipe.toRow();
     db.db.execute(
       'INSERT INTO message_swipes(id, message_id, branch_id, swipe_index, content, segments, reasoning, '
-      'state_patch_id, state_snapshot_id, turn_id, created_at) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'state_patch_id, state_snapshot_id, turn_id, patch_id, state_snapshot_seq, meta, created_at) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       <Object?>[
         r['id'],
         r['message_id'],
@@ -65,6 +65,9 @@ class SwipeDao {
         r['state_patch_id'],
         r['state_snapshot_id'],
         r['turn_id'],
+        r['patch_id'],
+        r['state_snapshot_seq'],
+        r['meta'],
         r['created_at'],
       ],
     );

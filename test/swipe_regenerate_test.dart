@@ -124,7 +124,12 @@ _Ctx _build(AppDatabase db, {String completeText = _secondProse}) {
       createdAt: _t0,
       updatedAt: _t0,
       lastPlayedAt: _t0,
-      settings: const StorySettings(maxContextTokens: 4000),
+      settings: const StorySettings(
+        maxContextTokens: 4000,
+        // 本组旧用例显式验证「不自动激活 + complete」分支；新默认由新测试覆盖。
+        streamingEnabled: false,
+        autoSwitchNewSwipe: false,
+      ),
     ),
     Branch(
       id: branchId,
@@ -233,14 +238,11 @@ void main() {
     final List<MessageSwipe> swipes = session.swipesOf(reply.id);
     expect(swipes.map((MessageSwipe s) => s.swipeIndex), <int>[0, 1, 2],
         reason: '每再生成一次只追加一个槽，槽号必须连续递增，界面才能按 1 / N 翻页');
-    expect(swipes.last.content, contains('第三版'),
-        reason: '最后一个槽必须保存最近一次生成的正文，不能被前一次覆盖');
-    expect(ctx.rt.messages.byId(reply.id)!.activeSwipeIndex, 0,
-        reason: '连续再生成也不能擅自切换当前显示的版本');
+    expect(swipes.last.content, contains('第三版'), reason: '最后一个槽必须保存最近一次生成的正文，不能被前一次覆盖');
+    expect(ctx.rt.messages.byId(reply.id)!.activeSwipeIndex, 0, reason: '连续再生成也不能擅自切换当前显示的版本');
     expect(ctx.rt.messages.byId(reply.id)!.content, contains('第一版'),
         reason: '候选只进槽，正文保持不变，直到读者显式切换');
-    expect(session.headVersion, headBefore,
-        reason: '再生成是候选生产，不是分支提交，不能推进 head_version');
+    expect(session.headVersion, headBefore, reason: '再生成是候选生产，不是分支提交，不能推进 head_version');
   });
 
   test('再生成的上下文是「这条回复之前」的转录：不含它自己，也不含它之后的玩家消息', () async {
@@ -273,14 +275,13 @@ void main() {
   test('玩家消息没有候选版本：再生成抛 badRequest', () async {
     final List<TurnEvent> events = await session.send(_playerInput).toList();
     expect(events.last, isA<TurnCommitted>(), reason: '前置：需要一条已提交的玩家消息');
-    final Message player = session
-        .recent(limit: 10)
-        .firstWhere((Message m) => m.role == MessageRole.user);
+    final Message player =
+        session.recent(limit: 10).firstWhere((Message m) => m.role == MessageRole.user);
 
     expect(
       () => session.regenerateSwipe(player.id),
-      throwsA(isA<AppException>()
-          .having((AppException e) => e.kind, 'kind', FailureKind.badRequest)),
+      throwsA(
+          isA<AppException>().having((AppException e) => e.kind, 'kind', FailureKind.badRequest)),
       reason: '玩家自己写的话不能被模型重写，否则读者输入会被悄悄改掉',
     );
   });
@@ -302,8 +303,7 @@ void main() {
   test('合法 state 补丁：候选快照用 version 0 与 reason swipe-candidate，latest 不受影响', () async {
     final Message reply = await _sendOnce(session);
     final int revisionBefore = session.state.revision;
-    ctx.adapter.completeText =
-        '第二版：她先熄了灯，才把账本推过来。\n```state\n{"set":{"scene.weather":"晴"}}\n```';
+    ctx.adapter.completeText = '第二版：她先熄了灯，才把账本推过来。\n```state\n{"set":{"scene.weather":"晴"}}\n```';
 
     final MessageSwipe added = await session.regenerateSwipe(reply.id);
 
@@ -311,13 +311,12 @@ void main() {
     final StoryState? candidate = ctx.rt.states.byId(added.stateSnapshotId!);
     expect(candidate, isNotNull, reason: '候选快照必须能按 id 读回');
     expect(candidate!.readString('scene.weather'), '晴', reason: '候选快照必须装着候选版本演算出的世界状态');
-    expect(candidate.revision, revisionBefore + 1,
-        reason: '补丁应用一次，候选状态的 revision 应相对基线 +1');
+    expect(candidate.revision, revisionBefore + 1, reason: '补丁应用一次，候选状态的 revision 应相对基线 +1');
 
     final List<Map<String, Object?>> snapshots = ctx.rt.states.snapshots(ctx.branchId);
     expect(
-      snapshots.any((Map<String, Object?> r) =>
-          r['version'] == 0 && r['reason'] == 'swipe-candidate'),
+      snapshots
+          .any((Map<String, Object?> r) => r['version'] == 0 && r['reason'] == 'swipe-candidate'),
       isTrue,
       reason: '候选快照必须标记 reason=swipe-candidate 且 version=0，才能与提交快照区分开',
     );

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -16,6 +17,7 @@ import '../../core/domain/sampling.dart';
 import '../../core/domain/state_patch.dart';
 import '../../core/domain/story.dart';
 import '../../core/domain/turn.dart';
+import '../../core/domain/turn_beat.dart';
 import '../../core/domain/world.dart';
 import '../../core/failures.dart';
 import '../../core/services/app_runtime.dart';
@@ -23,8 +25,21 @@ import '../../core/services/auto_image_prompt_service.dart';
 import '../../core/services/group_chat.dart';
 import '../../core/services/story_session.dart';
 import '../../core/services/turn_orchestrator.dart';
+import '../../core/services/turn_post_commit_coordinator.dart';
+import '../../core/services/turn_run_guard.dart';
 import '../../data/adapters/text_generation.dart';
 import '../../l10n/strings.dart';
+
+enum PlayRunPhase {
+  idle,
+  preparing,
+  generating,
+  awaitingConfirmation,
+  committing,
+  finalizingBackground,
+  cancelling,
+  failed,
+}
 
 /// Mutable view of one story play session.
 class PlayState {
@@ -51,6 +66,11 @@ class PlayState {
     this.stage,
     this.castProposals = const <CastProposal>[],
     this.lastTurn,
+    this.phase = PlayRunPhase.idle,
+    this.resumableBeatId,
+    this.restoredDraft,
+    this.draftVersion = 0,
+    this.swipingMessageId,
   });
 
   final StorySession? session;
@@ -97,6 +117,18 @@ class PlayState {
 
   /// Most recent turn, kept for the read-only diagnostics panel.
   final Turn? lastTurn;
+  final PlayRunPhase phase;
+  final String? resumableBeatId;
+  final String? restoredDraft;
+  final int draftVersion;
+  final String? swipingMessageId;
+
+  bool get canRetryGeneration {
+    if (busy) return false;
+    if (messages.isNotEmpty && messages.last.role == MessageRole.user) return true;
+    if (resumableBeatId != null) return true;
+    return error != null && lastTurn?.status == TurnStatus.failed;
+  }
 
   PlayState copyWith({
     StorySession? session,
@@ -129,6 +161,13 @@ class PlayState {
     bool clearStage = false,
     List<CastProposal>? castProposals,
     Turn? lastTurn,
+    PlayRunPhase? phase,
+    String? resumableBeatId,
+    bool clearResumableBeat = false,
+    String? restoredDraft,
+    int? draftVersion,
+    String? swipingMessageId,
+    bool clearSwipeTarget = false,
   }) {
     return PlayState(
       session: session ?? this.session,
@@ -141,8 +180,7 @@ class PlayState {
       suggestions: suggestions ?? this.suggestions,
       trace: trace ?? this.trace,
       pending: clearPending ? null : (pending ?? this.pending),
-      pendingProposal:
-          clearProposal ? null : (pendingProposal ?? this.pendingProposal),
+      pendingProposal: clearProposal ? null : (pendingProposal ?? this.pendingProposal),
       hasOlder: hasOlder ?? this.hasOlder,
       groupMode: groupMode ?? this.groupMode,
       anchorSeq: clearAnchor ? null : (anchorSeq ?? this.anchorSeq),
@@ -154,19 +192,36 @@ class PlayState {
       stage: clearStage ? null : (stage ?? this.stage),
       castProposals: castProposals ?? this.castProposals,
       lastTurn: lastTurn ?? this.lastTurn,
+      phase: phase ?? this.phase,
+      resumableBeatId: clearResumableBeat ? null : (resumableBeatId ?? this.resumableBeatId),
+      restoredDraft: restoredDraft ?? this.restoredDraft,
+      draftVersion: draftVersion ?? this.draftVersion,
+      swipingMessageId: clearSwipeTarget ? null : (swipingMessageId ?? this.swipingMessageId),
     );
   }
 }
 
 class PlayController extends StateNotifier<PlayState> {
-  PlayController(this.ref, this.storyId) : super(const PlayState());
+  PlayController(
+    this.ref,
+    this.storyId, {
+    TurnPostCommitCoordinator? postCommitCoordinator,
+  })  : _injectedCoordinator = postCommitCoordinator,
+        super(const PlayState());
 
   final Ref ref;
   final String storyId;
+  final TurnPostCommitCoordinator? _injectedCoordinator;
+  late final TurnPostCommitCoordinator _coordinator =
+      _injectedCoordinator ?? TurnPostCommitCoordinator(ref.read(runtimeProvider));
 
   StreamSubscription<Object?>? _sub;
+  TurnRunGuard? _activeRun;
+  TurnRunGuard? _swipeRun;
+  String? _activeBeatId;
+  String _activeInput = '';
+  final Set<String> _coordinatedTurns = <String>{};
   bool _disposed = false;
-  bool _rolling = false;
   final Set<String> _criticInFlight = <String>{};
 
   // Streaming deltas are coalesced into ~30fps state updates. Rebuilding the
@@ -177,7 +232,7 @@ class PlayController extends StateNotifier<PlayState> {
   Timer? _flushTimer;
 
   void _scheduleFlush() {
-    _flushTimer ??= Timer(const Duration(milliseconds: 33), _flushStreaming);
+    _flushTimer ??= Timer(const Duration(milliseconds: 100), _flushStreaming);
   }
 
   void _flushStreaming() {
@@ -212,21 +267,38 @@ class PlayController extends StateNotifier<PlayState> {
       return;
     }
     final StorySession session = StorySession(ref.read(runtimeProvider), story: story)..load();
-    ref.read(runtimeProvider).stories.touchPlayed(storyId, ref.read(runtimeProvider).clock.nowUtc());
-    // Surface the dead end up front: without a text provider every send fails
-    // with notConfigured, but only after the user has typed a whole message.
+    ref.read(runtimeProvider).stories.touchPlayed(
+          storyId,
+          ref.read(runtimeProvider).clock.nowUtc(),
+        );
     final bool needsSetup = ref
         .read(runtimeProvider)
         .providers
         .all(enabledOnly: true)
         .every((ProviderProfile p) => !p.kind.isTextKind || !p.capabilities.text);
     final List<Message> initial = session.recent(limit: 80);
+    final Turn? pending = session.pendingConfirmation();
+    final String? lastUserId =
+        initial.lastWhereOrNull((Message m) => m.role == MessageRole.user)?.id;
+    final latestBeat = ref.read(runtimeProvider).beats.latestForBranch(session.branch.id);
+    final String? resumableBeatId = latestBeat != null &&
+            (latestBeat.status == 'failed' || latestBeat.status == 'interrupted') &&
+            (latestBeat.userMessageId == null || latestBeat.userMessageId == lastUserId)
+        ? latestBeat.id
+        : null;
     state = state.copyWith(
       session: session,
       messages: initial,
       hasOlder: initial.length >= 80,
       needsSetup: needsSetup,
-      // Presence is persisted per story; the pinned speaker is not.
+      busy: false,
+      phase: PlayRunPhase.idle,
+      pending: pending,
+      clearPending: pending == null,
+      pendingProposal: pending == null ? null : _proposalText(pending),
+      clearProposal: pending == null,
+      resumableBeatId: resumableBeatId,
+      clearResumableBeat: resumableBeatId == null,
       awayCharacterIds: story.settings.awayCharacterIds.toSet(),
       castProposals: session.pendingCastProposals(),
       clearNextSpeaker: true,
@@ -334,8 +406,15 @@ class PlayController extends StateNotifier<PlayState> {
     final Character? speaker = state.nextSpeaker;
     final Set<String> away = Set<String>.of(state.awayCharacterIds);
     _discardStreaming();
+    unawaited(_sub?.cancel());
+    _sub = null;
+    final TurnRunGuard guard = _newGuard(session);
+    _activeRun = guard;
+    _activeInput = text;
+    _activeBeatId = null;
     state = state.copyWith(
       busy: true,
+      phase: PlayRunPhase.preparing,
       streaming: '',
       streamingReasoning: '',
       clearError: true,
@@ -343,6 +422,8 @@ class PlayController extends StateNotifier<PlayState> {
       suggestions: const <String>[],
       clearSpeaker: true,
       clearNextSpeaker: true,
+      clearResumableBeat: true,
+      clearSwipeTarget: true,
       stage: TurnStage.preparing,
     );
 
@@ -354,10 +435,18 @@ class PlayController extends StateNotifier<PlayState> {
         speaker: speaker,
         directorNote: directorNote,
         awayCharacterIds: away,
+        guard: guard,
       );
       return true;
     }
-    _runSingle(session, text, imagePaths, speaker: speaker, directorNote: directorNote);
+    _runSingle(
+      session,
+      text,
+      imagePaths,
+      speaker: speaker,
+      directorNote: directorNote,
+      guard: guard,
+    );
     return true;
   }
 
@@ -368,8 +457,72 @@ class PlayController extends StateNotifier<PlayState> {
     if (session == null || state.busy) return false;
     if (state.anchorSeq != null) returnToLatest();
     _discardStreaming();
+    final AppRuntime runtime = ref.read(runtimeProvider);
+    String? beatId = state.resumableBeatId;
+    final TurnBeat? candidate = runtime.beats.latestResumable(session.branch.id);
+    if (candidate != null) {
+      final List<Message> visible = session.recent(limit: 40);
+      final String? lastUserId =
+          visible.lastWhereOrNull((Message m) => m.role == MessageRole.user)?.id;
+      final bool sameBeat = candidate.userMessageId == null ||
+          candidate.userMessageId == lastUserId ||
+          candidate.id == beatId;
+      final latest = runtime.beats.latestForBranch(session.branch.id);
+      if (sameBeat &&
+          latest?.id == candidate.id &&
+          (latest?.status == 'failed' || latest?.status == 'interrupted')) {
+        beatId = candidate.id;
+      }
+    }
+    final String? resumeId =
+        beatId != null && _beatBelongsToSession(runtime, beatId) ? beatId : null;
+    {
+      if (resumeId != null) {
+        final TurnBeat? beat = runtime.beats.byId(resumeId);
+        _activeInput = beat?.userMessageId == null
+            ? ''
+            : (runtime.messages.byId(beat!.userMessageId!)?.content ?? '');
+        final TurnRunGuard guard = _newGuard(session, beatId: resumeId);
+        _activeRun = guard;
+        _activeBeatId = resumeId;
+        state = state.copyWith(
+          busy: true,
+          groupMode: true,
+          phase: PlayRunPhase.preparing,
+          streaming: '',
+          streamingReasoning: '',
+          clearError: true,
+          clearInfo: true,
+          suggestions: const <String>[],
+          clearSpeaker: true,
+          clearNextSpeaker: true,
+          stage: TurnStage.preparing,
+        );
+        _listenGroup(
+          GroupChatRunner(session).resumeBeat(
+            resumeId,
+            runGuard: guard,
+          ),
+          session,
+          guard,
+        );
+        return true;
+      }
+    }
+    final List<Message> tail = session.recent(limit: 8);
+    final Message? lastUser = tail.lastWhereOrNull((Message m) => m.role == MessageRole.user);
+    if (tail.isEmpty || tail.last.role != MessageRole.user || lastUser == null) {
+      state = state.copyWith(
+        error: AppException(FailureKind.badRequest, '没有可重试的发言'),
+      );
+      return false;
+    }
+    _activeInput = lastUser.content;
+    final TurnRunGuard guard = _newGuard(session);
+    _activeRun = guard;
     state = state.copyWith(
       busy: true,
+      phase: PlayRunPhase.preparing,
       streaming: '',
       streamingReasoning: '',
       clearError: true,
@@ -380,13 +533,41 @@ class PlayController extends StateNotifier<PlayState> {
       stage: TurnStage.preparing,
     );
     _sub = session.retryLastTurn().listen(
-          _onEvent,
-          onError: (Object e) => _onError(e),
-          onDone: _onDone,
-          cancelOnError: false,
-        );
+      (TurnEvent e) {
+        if (_isActiveRun(guard)) _onEvent(e, runGuard: guard);
+      },
+      onError: (Object e) {
+        if (_isActiveRun(guard)) _onError(e);
+      },
+      onDone: () {
+        if (_isActiveRun(guard)) _onDone();
+      },
+      cancelOnError: false,
+    );
     return true;
   }
+
+  bool _beatBelongsToSession(AppRuntime runtime, String? beatId) {
+    if (beatId == null) return false;
+    final TurnBeat? beat = runtime.beats.byId(beatId);
+    return beat != null && state.session != null && beat.branchId == state.session!.branch.id;
+  }
+
+  TurnRunGuard _newGuard(StorySession session, {String? beatId}) => TurnRunGuard(
+        token: TurnRunToken(
+          storyId: storyId,
+          branchId: session.branch.id,
+          branchHeadVersion: session.headVersion,
+          beatId: beatId,
+        ),
+      );
+
+  bool _isActiveRun(TurnRunGuard guard) =>
+      !_disposed &&
+      !guard.isCancelled &&
+      identical(_activeRun, guard) &&
+      state.session != null &&
+      state.session!.branch.id == guard.token.branchId;
 
   void _runSingle(
     StorySession session,
@@ -394,20 +575,28 @@ class PlayController extends StateNotifier<PlayState> {
     List<String> imagePaths, {
     Character? speaker,
     String? directorNote,
+    required TurnRunGuard guard,
   }) {
     _sub = TurnOrchestrator(session)
         .send(
-          text,
-          imagePaths: imagePaths,
-          speaker: speaker,
-          directorNote: directorNote,
-        )
+      text,
+      imagePaths: imagePaths,
+      speaker: speaker,
+      directorNote: directorNote,
+      runGuard: guard,
+    )
         .listen(
-          _onEvent,
-          onError: (Object e) => _onError(e),
-          onDone: _onDone,
-          cancelOnError: false,
-        );
+      (TurnEvent e) {
+        if (_isActiveRun(guard)) _onEvent(e, runGuard: guard);
+      },
+      onError: (Object e) {
+        if (_isActiveRun(guard)) _onError(e);
+      },
+      onDone: () {
+        if (_isActiveRun(guard)) _onDone();
+      },
+      cancelOnError: false,
+    );
   }
 
   void _runGroup(
@@ -417,76 +606,158 @@ class PlayController extends StateNotifier<PlayState> {
     Character? speaker,
     String? directorNote,
     Set<String> awayCharacterIds = const <String>{},
+    required TurnRunGuard guard,
   }) {
-    _sub = GroupChatRunner(session)
-        .run(
-          text,
-          imagePaths: imagePaths,
-          directorNote: directorNote,
-          awayCharacterIds: awayCharacterIds,
-          preferredSpeakerId: speaker?.id,
-        )
-        .listen(
+    _listenGroup(
+      GroupChatRunner(session).run(
+        text,
+        imagePaths: imagePaths,
+        directorNote: directorNote,
+        awayCharacterIds: awayCharacterIds,
+        preferredSpeakerId: speaker?.id,
+        runGuard: guard,
+      ),
+      session,
+      guard,
+    );
+  }
+
+  void _listenGroup(
+    Stream<GroupChatEvent> stream,
+    StorySession session,
+    TurnRunGuard guard,
+  ) {
+    bool finishedEventSeen = false;
+    _sub = stream.listen(
       (GroupChatEvent event) {
+        if (!_isActiveRun(guard)) return;
         switch (event) {
           case final GroupPlanEvent event:
+            if (event.beatId != null) _activeBeatId = event.beatId;
             final SpeakerPlan plan = event.plan;
             final String speakers = plan.speakers.map((Character c) => c.name).join(' → ');
             final String goal = event.scenePlan?.goal.trim() ?? '';
             state = state.copyWith(
+              busy: true,
+              phase: PlayRunPhase.generating,
               speakers: plan.speakers.map((Character c) => c.name).toList(growable: false),
               info: goal.isEmpty ? speakers : '$speakers · $goal',
             );
           case final GroupTurnEvent turn:
-            _onEvent(turn.event, speaker: turn.speaker);
+            if (turn.beatId != null) _activeBeatId = turn.beatId;
+            _onEvent(
+              turn.event,
+              speaker: turn.speaker,
+              inGroup: true,
+              runGuard: guard,
+              beatId: turn.beatId ?? _activeBeatId,
+            );
           case final GroupFinishedEvent done:
-            _onDone(spoken: done.spoken);
+            finishedEventSeen = true;
+            _finishGroupBeat(done, session, guard);
         }
       },
-      onError: (Object e) => _onError(e),
+      onError: (Object e) {
+        if (_isActiveRun(guard)) _onError(e, keepBusy: true);
+      },
       onDone: () {
-        if (state.busy) _onDone(spoken: 0);
+        if (_isActiveRun(guard) && !finishedEventSeen && state.busy) {
+          _finishGroupBeat(
+            GroupFinishedEvent(
+              spoken: 0,
+              stoppedByFailure: true,
+              beatId: _activeBeatId,
+            ),
+            session,
+            guard,
+          );
+        }
       },
       cancelOnError: false,
     );
   }
 
-  void _onEvent(TurnEvent event, {Character? speaker}) {
+  void _onEvent(
+    TurnEvent event, {
+    Character? speaker,
+    bool inGroup = false,
+    TurnRunGuard? runGuard,
+    String? beatId,
+  }) {
+    if (runGuard != null && !_isActiveRun(runGuard)) return;
     switch (event) {
       case final TurnStarted started:
         _discardStreaming();
         final List<Message> messages = <Message>[
           ...state.messages,
-          if (started.userMessage != null) started.userMessage!,
+          if (started.userMessage != null &&
+              !state.messages.any((Message m) => m.id == started.userMessage!.id))
+            started.userMessage!,
         ];
         state = state.copyWith(
           messages: messages,
           trace: started.trace,
+          busy: true,
+          phase: inGroup ? PlayRunPhase.generating : PlayRunPhase.preparing,
           streaming: '',
           streamingReasoning: '',
           streamingSpeaker: speaker ?? state.streamingSpeaker,
+          lastTurn: started.turn,
         );
       case final TurnDelta delta:
-        _pendingProse.write(delta.text);
-        _scheduleFlush();
+        if (!inGroup || state.busy) {
+          _pendingProse.write(delta.text);
+          _scheduleFlush();
+        }
       case final TurnReasoningDelta delta:
         _pendingReasoning.write(delta.text);
         _scheduleFlush();
       case final TurnStageEvent stage:
-        state = state.copyWith(stage: stage.stage);
+        state = state.copyWith(
+          stage: stage.stage,
+          phase: stageToPhase(stage.stage),
+        );
       case final TurnCommitted committed:
-        _finishTurn(committed.reply, pending: null, turn: committed.turn);
+        _finishTurn(
+          committed.reply,
+          pending: null,
+          turn: committed.turn,
+          inGroup: inGroup,
+        );
       case final TurnAwaitingConfirmation awaiting:
-        _finishTurn(awaiting.reply, pending: awaiting.turn, turn: awaiting.turn);
+        _finishTurn(
+          awaiting.reply,
+          pending: awaiting.turn,
+          turn: awaiting.turn,
+          inGroup: inGroup,
+        );
       case final TurnFailed failed:
-        state = state.copyWith(clearStage: true);
-        _onError(failed.error);
+        if (inGroup) {
+          state = state.copyWith(
+            lastTurn: failed.turn ?? state.lastTurn,
+            resumableBeatId: beatId ?? _activeBeatId,
+          );
+          _onError(failed.error, keepBusy: true);
+        } else {
+          state = state.copyWith(clearStage: true, lastTurn: failed.turn);
+          _onError(failed.error);
+        }
     }
   }
 
-  void _finishTurn(Message reply, {Turn? pending, Turn? turn}) {
+  PlayRunPhase stageToPhase(TurnStage stage) => switch (stage) {
+        TurnStage.preparing || TurnStage.recalling => PlayRunPhase.preparing,
+        TurnStage.generating || TurnStage.validating => PlayRunPhase.generating,
+        TurnStage.committing => PlayRunPhase.committing,
+      };
+
+  void _finishTurn(
+    Message reply, {
+    Turn? pending,
+    Turn? turn,
+    bool inGroup = false,
+  }) {
     final StorySession? session = state.session;
-    // Plugins observe the reply after it is committed; they cannot rewrite it.
     try {
       ref.read(runtimeProvider).pluginManager.afterReply(
             text: reply.content,
@@ -497,8 +768,6 @@ class PlayController extends StateNotifier<PlayState> {
       // A broken plugin must never break the reading screen.
     }
     _discardStreaming();
-    // Append the committed reply instead of re-reading 120 rows after every
-    // turn; only a search window (anchor) needs a full reload.
     List<Message> messages = state.messages;
     bool trimmed = false;
     if (session != null) {
@@ -520,36 +789,94 @@ class PlayController extends StateNotifier<PlayState> {
       clearSpeaker: true,
       clearStage: true,
       pending: pending,
-      clearPending: pending == null,
+      clearPending: pending == null && !inGroup,
       pendingProposal: pending == null ? null : _proposalText(pending),
-      clearProposal: pending == null,
+      clearProposal: pending == null && !inGroup,
       clearAnchor: true,
       lastTurn: turn,
-      busy: false,
+      busy: inGroup,
+      phase: inGroup
+          ? (pending != null ? PlayRunPhase.awaitingConfirmation : PlayRunPhase.generating)
+          : (pending != null
+              ? PlayRunPhase.awaitingConfirmation
+              : PlayRunPhase.finalizingBackground),
+      clearResumableBeat: !inGroup,
     );
     _refreshCastProposals();
-    if (pending != null) return;
-    // Auto-intake: surface a lightweight confirmation instead of a pending card.
-    if (turn != null) {
-      try {
-        final List<CastProposal> resolved =
-            ref.read(runtimeProvider).castProposals.forTurn(turn.id);
-        final List<CastProposal> accepted = resolved
-            .where((CastProposal p) =>
-                p.status == CastProposalStatus.accepted &&
-                p.characterId != null)
-            .toList(growable: false);
-        if (accepted.isNotEmpty) {
-          final String names = accepted.map((CastProposal p) => p.draft.name).join('、');
-          state = state.copyWith(
-            info: ref.read(stringsProvider).t('play.castAccepted', <String, Object?>{'name': names}),
-          );
+    if (!inGroup && pending != null) return;
+    if (!inGroup && turn != null) {
+      _reportAcceptedCast(turn);
+      unawaited(_runSinglePostCommit(turn, session));
+    }
+  }
+
+  void _reportAcceptedCast(Turn turn) {
+    try {
+      final List<CastProposal> resolved = ref.read(runtimeProvider).castProposals.forTurn(turn.id);
+      final List<CastProposal> accepted = resolved
+          .where(
+              (CastProposal p) => p.status == CastProposalStatus.accepted && p.characterId != null)
+          .toList(growable: false);
+      if (accepted.isNotEmpty) {
+        final String names = accepted.map((CastProposal p) => p.draft.name).join('、');
+        state = state.copyWith(
+          info: ref.read(stringsProvider).t(
+            'play.castAccepted',
+            <String, Object?>{'name': names},
+          ),
+        );
+      }
+    } on Object {
+      // Best-effort feedback only.
+    }
+  }
+
+  void _finishGroupBeat(
+    GroupFinishedEvent done,
+    StorySession session,
+    TurnRunGuard guard,
+  ) {
+    if (!_isActiveRun(guard)) return;
+    final String? beatId = done.beatId ?? _activeBeatId;
+    final Map<String, Turn> turnsById = <String, Turn>{};
+    if (beatId != null) {
+      for (final TurnBeatItem item in ref.read(runtimeProvider).beats.items(beatId)) {
+        final String? tid = item.turnId;
+        if (tid == null) continue;
+        final Turn? t = ref.read(runtimeProvider).turns.byId(tid);
+        if (t != null && t.status != TurnStatus.failed && t.status != TurnStatus.cancelled) {
+          turnsById[t.id] = t;
         }
-      } on Object {
-        // Best-effort feedback only.
       }
     }
-    unawaited(_afterCommit());
+    final List<Turn> turns = turnsById.values.toList();
+    final bool hasPendingPatches =
+        turns.any((Turn t) => t.status == TurnStatus.awaitingConfirmation);
+    _activeBeatId = null;
+    _discardStreaming();
+    state = state.copyWith(
+      messages: session.recent(limit: 120),
+      streaming: '',
+      streamingReasoning: '',
+      busy: false,
+      phase: hasPendingPatches
+          ? PlayRunPhase.awaitingConfirmation
+          : (turns.isEmpty || done.stoppedByFailure
+              ? (done.cancelled ? PlayRunPhase.idle : PlayRunPhase.failed)
+              : PlayRunPhase.finalizingBackground),
+      clearStage: true,
+      clearSpeaker: true,
+      clearAnchor: true,
+      resumableBeatId: done.stoppedByFailure ? beatId : null,
+      clearResumableBeat: !done.stoppedByFailure,
+      clearInfo: done.cancelled,
+    );
+    _refreshCastProposals();
+    if (!done.stoppedByFailure && turns.isNotEmpty && !hasPendingPatches) {
+      unawaited(_runBeatPostCommit(session, turns, beatId));
+    } else if (state.phase == PlayRunPhase.failed && state.error == null) {
+      state = state.copyWith(phase: PlayRunPhase.idle);
+    }
   }
 
   void _refreshCastProposals() {
@@ -571,7 +898,9 @@ class PlayController extends StateNotifier<PlayState> {
       _refreshCastProposals();
       ref.read(dataRevisionProvider.notifier).state++;
       state = state.copyWith(
-        info: ref.read(stringsProvider).t('play.castAccepted', <String, Object?>{'name': created.name}),
+        info: ref
+            .read(stringsProvider)
+            .t('play.castAccepted', <String, Object?>{'name': created.name}),
       );
     } on AppException catch (e) {
       state = state.copyWith(error: e);
@@ -626,64 +955,85 @@ class PlayController extends StateNotifier<PlayState> {
     _refreshCastProposals();
   }
 
-  Future<void> _afterCommit() async {
-    final StorySession? session = state.session;
-    if (session == null) return;
-    // Suggestions and the memory roll are independent: run them concurrently
-    // and never let a summary failure or a slow summary delay the follow-up
-    // chips. Every failure is swallowed because the turn already committed.
-    Future<void> roll() async {
-      if (_rolling) return;
-      _rolling = true;
-      try {
-        await ref.read(memoryServiceProvider).maybeRoll(
-              session: session,
-              uptoSeq: session.nextSeq,
-            );
-      } on Object catch (e) {
-        ref.read(runtimeProvider).log.warn('memory', 'roll after commit failed: $e');
-      } finally {
-        _rolling = false;
-      }
-    }
+  PostCommitHooks _postCommitHooks(StorySession session) => PostCommitHooks(
+        summaryRoll: (Turn _) async {
+          await ref.read(memoryServiceProvider).maybeRoll(
+                session: session,
+                uptoSeq: session.nextSeq,
+              );
+        },
+        suggestions: (Turn _) => _refreshSuggestions(
+          expectedBranchId: session.branch.id,
+          expectedHeadVersion: session.headVersion,
+        ),
+        critic: (Turn turn) => _runOptionalCritic(session, turn: turn),
+        autoImage: (Turn _) => _maybeAutoIllustrate(session),
+      );
 
-    // Optional LLM critic: only when the reader explicitly enabled it, only
-    // after the turn already committed, and never blocking the transcript or
-    // suggestions. The result is appended to the stored turn trace so the
-    // read-only diagnostics panel never needs to call a model.
-    unawaited(_runOptionalCritic(session));
-
+  Future<void> _runSinglePostCommit(Turn turn, StorySession? session) async {
+    if (session == null || !_coordinatedTurns.add(turn.id)) return;
+    final String branchId = session.branch.id;
     try {
-      await Future.wait<void>(<Future<void>>[
-        roll(),
-        _refreshSuggestions(),
-      ]);
-      await _maybeAutoIllustrate(session);
-    } on Object {
-      // Optional post-commit work must never break play.
+      final Turn current = ref.read(runtimeProvider).turns.byId(turn.id) ?? turn;
+      await _coordinator.runForTurn(
+        session,
+        current,
+        hooks: _postCommitHooks(session),
+      );
+    } on Object catch (e) {
+      ref.read(runtimeProvider).log.warn('turn', 'post-commit coordinator failed: $e');
     } finally {
-      if (!_disposed) state = state.copyWith(busy: false);
+      if (!_disposed &&
+          session.branch.id == branchId &&
+          !state.busy &&
+          state.phase == PlayRunPhase.finalizingBackground) {
+        state = state.copyWith(phase: PlayRunPhase.idle);
+      }
     }
   }
 
-  Future<void> _runOptionalCritic(StorySession session) async {
-    final Turn? turn = state.lastTurn;
-    if (turn == null || !session.story.settings.enableCritic) return;
-    if (!_criticInFlight.add(turn.id)) return;
+  Future<void> _runBeatPostCommit(
+    StorySession session,
+    List<Turn> turns,
+    String? beatId,
+  ) async {
+    final String branchId = session.branch.id;
+    try {
+      await _coordinator.runForTurns(
+        session,
+        turns,
+        scopeKey: beatId == null ? null : 'beat:$beatId',
+        hooks: _postCommitHooks(session),
+      );
+    } on Object catch (e) {
+      ref.read(runtimeProvider).log.warn('turn', 'beat coordinator failed: $e');
+    } finally {
+      if (!_disposed &&
+          session.branch.id == branchId &&
+          !state.busy &&
+          state.phase == PlayRunPhase.finalizingBackground) {
+        state = state.copyWith(phase: PlayRunPhase.idle);
+      }
+    }
+  }
+
+  Future<void> _runOptionalCritic(StorySession session, {Turn? turn}) async {
+    final Turn? resolvedTurn = turn ?? state.lastTurn;
+    if (resolvedTurn == null || !session.story.settings.enableCritic) return;
+    final Turn activeTurn = resolvedTurn;
+    if (!_criticInFlight.add(activeTurn.id)) return;
     try {
       final AppRuntime runtime = ref.read(runtimeProvider);
-      final Message? reply = turn.messageIds.isEmpty
-          ? null
-          : runtime.messages.byId(turn.messageIds.last);
+      final Message? reply =
+          activeTurn.messageIds.isEmpty ? null : runtime.messages.byId(activeTurn.messageIds.last);
       if (reply == null) return;
-      final Character? speaker = reply.characterId == null
-          ? null
-          : runtime.worlds.characterById(reply.characterId!);
-      await session.reviewOptionalCritic(turn: turn, reply: reply, speaker: speaker);
+      final Character? speaker =
+          reply.characterId == null ? null : runtime.worlds.characterById(reply.characterId!);
+      await session.reviewOptionalCritic(turn: activeTurn, reply: reply, speaker: speaker);
     } on Object catch (e) {
       ref.read(runtimeProvider).log.warn('critic', 'post-commit critic skipped: $e');
     } finally {
-      _criticInFlight.remove(turn.id);
+      _criticInFlight.remove(activeTurn.id);
     }
   }
 
@@ -710,10 +1060,9 @@ class PlayController extends StateNotifier<PlayState> {
       if (imageProviders.isEmpty) return;
       final String? remembered = runtime.settings.get('image.provider.${session.story.id}') ??
           runtime.settings.get('image.providerId');
-      final ProviderProfile? provider = imageProviders
-              .where((ProviderProfile p) => p.id == remembered)
-              .firstOrNull ??
-          imageProviders.firstOrNull;
+      final ProviderProfile? provider =
+          imageProviders.where((ProviderProfile p) => p.id == remembered).firstOrNull ??
+              imageProviders.firstOrNull;
       if (provider == null) return;
 
       // The draft is a text call, so it needs the chat grant; the picture itself
@@ -723,8 +1072,7 @@ class PlayController extends StateNotifier<PlayState> {
         return;
       }
 
-      final AutoImageDraft draft =
-          await runtime.autoImagePromptService.draft(session: session);
+      final AutoImageDraft draft = await runtime.autoImagePromptService.draft(session: session);
       if (_disposed) return;
 
       final ImageRequest request = ImageRequest(
@@ -762,26 +1110,39 @@ class PlayController extends StateNotifier<PlayState> {
     }
   }
 
-  Future<void> _refreshSuggestions() async {
+  Future<void> _refreshSuggestions({
+    String? expectedBranchId,
+    int? expectedHeadVersion,
+  }) async {
     final StorySession? session = state.session;
     if (session == null || !session.story.settings.suggestionsEnabled) return;
+    final String branchId = expectedBranchId ?? session.branch.id;
+    final int head = expectedHeadVersion ?? session.headVersion;
     try {
       final List<String> items = await ref.read(suggestionServiceProvider).suggest(
             session: session,
             count: session.story.settings.suggestionCount,
           );
-      if (!_disposed && items.isNotEmpty) {
+      if (!_disposed &&
+          items.isNotEmpty &&
+          state.session?.branch.id == branchId &&
+          session.headVersion == head &&
+          !state.busy) {
         state = state.copyWith(suggestions: items);
+      } else if (!_disposed && items.isNotEmpty) {
+        ref.read(runtimeProvider).log.info(
+              'suggestions',
+              'discarded superseded suggestion result for $branchId',
+            );
       }
     } on Object {
       // Suggestions are optional.
     }
   }
 
-  void _onError(Object error) {
-    final AppException e = error is AppException
-        ? error
-        : AppException(FailureKind.server, error.toString());
+  void _onError(Object error, {bool keepBusy = false}) {
+    final AppException e =
+        error is AppException ? error : AppException(FailureKind.server, error.toString());
     _discardStreaming();
     if (e.kind == FailureKind.cancelled) {
       // The user pressed stop (or the adapter aborted): not an error worth a
@@ -789,9 +1150,10 @@ class PlayController extends StateNotifier<PlayState> {
       state = state.copyWith(
         streaming: '',
         streamingReasoning: '',
-        busy: false,
-        clearStage: true,
-        clearSpeaker: true,
+        busy: keepBusy,
+        phase: keepBusy ? state.phase : PlayRunPhase.idle,
+        clearStage: !keepBusy,
+        clearSpeaker: !keepBusy,
       );
       return;
     }
@@ -804,10 +1166,11 @@ class PlayController extends StateNotifier<PlayState> {
           error: e,
           streaming: '',
           streamingReasoning: '',
-          busy: false,
-          clearStage: true,
+          busy: keepBusy,
+          clearStage: !keepBusy,
           clearAnchor: true,
-          clearSpeaker: true,
+          clearSpeaker: !keepBusy,
+          phase: keepBusy ? state.phase : PlayRunPhase.failed,
         );
         _refreshCastProposals();
         return;
@@ -816,114 +1179,279 @@ class PlayController extends StateNotifier<PlayState> {
     state = state.copyWith(
       streaming: '',
       streamingReasoning: '',
-      busy: false,
+      busy: keepBusy,
+      phase: keepBusy ? state.phase : PlayRunPhase.failed,
       error: e,
-      clearStage: true,
-      clearSpeaker: true,
+      clearStage: !keepBusy,
+      clearSpeaker: !keepBusy,
+      lastTurn: state.lastTurn,
     );
   }
 
-  void _onDone({int spoken = 0}) {
+  void _onDone() {
     if (_disposed) return;
     _discardStreaming();
     _sub = null;
     final StorySession? session = state.session;
     state = state.copyWith(
-      // _finishTurn already appended each committed reply; only a stale search
-      // window needs a re-read here.
-      messages: session != null && state.anchorSeq != null
-          ? session.recent(limit: 120)
-          : state.messages,
+      messages:
+          session != null && state.anchorSeq != null ? session.recent(limit: 120) : state.messages,
       streaming: '',
       streamingReasoning: '',
       busy: false,
+      phase: state.pending != null ? PlayRunPhase.awaitingConfirmation : PlayRunPhase.idle,
       clearStage: true,
       clearAnchor: true,
       clearSpeaker: true,
     );
-    if (spoken > 0) unawaited(_afterCommit());
   }
 
-  void stop() {
-    // Abort the HTTP call itself, not just the Dart listener: a stopped turn
-    // must stop consuming provider tokens.
-    state.session?.cancelActiveGeneration();
-    _sub?.cancel();
+  /// Always reachable during preparing, streaming, swipe regeneration and group
+  /// beats. Partial prose goes to the composer draft; swipe previews are dropped.
+  void stop() => unawaited(cancelActiveRun());
+
+  Future<void> cancelActiveRun() async {
+    final bool wasSwipe = _swipeRun != null;
+    final String partial = '${state.streaming}${_pendingProse.toString()}';
+    final TurnRunGuard? activeGuard = _activeRun;
+    final TurnRunGuard? swipeGuard = _swipeRun;
+    final String? beatId = _activeBeatId;
+    final String originalInput = _activeInput;
+    _activeRun = null;
+    _swipeRun = null;
+    _activeBeatId = null;
+    final StreamSubscription<Object?>? subscription = _sub;
     _sub = null;
+
+    activeGuard?.cancel();
+    swipeGuard?.cancel();
+    final StorySession? session = state.session;
+    session?.cancelActiveGeneration();
+    if (beatId != null && session != null) {
+      session.cancelActiveBeat(beatId);
+    }
     _discardStreaming();
     state = state.copyWith(
       busy: false,
+      phase: PlayRunPhase.cancelling,
+      clearStage: true,
+      clearSpeaker: true,
+    );
+    if (subscription != null) {
+      // Never make the stop button wait on a stalled Dart generator: HTTP
+      // cancellation and DB terminal status were already issued synchronously,
+      // and run-token checks reject any late callbacks.
+      unawaited(subscription.cancel().then<void>((_) {}, onError: (Object _) {}));
+    }
+
+    String? restored;
+    if (!wasSwipe && session != null) {
+      final String existingDraft = draftText();
+      final bool lastIsUser = session.recent(limit: 1).lastOrNull?.role == MessageRole.user;
+      if (partial.trim().isNotEmpty && existingDraft.trim().isEmpty) {
+        restored = partial;
+      } else if (partial.trim().isEmpty &&
+          !lastIsUser &&
+          originalInput.trim().isNotEmpty &&
+          existingDraft.trim().isEmpty) {
+        restored = originalInput;
+      }
+      if (restored != null) {
+        saveDraft(text: restored, director: directorDraftText());
+      }
+    }
+    if (_disposed) return;
+    final AppStrings s = ref.read(stringsProvider);
+    state = state.copyWith(
+      busy: false,
+      phase: PlayRunPhase.idle,
       streaming: '',
       streamingReasoning: '',
       clearStage: true,
       clearSpeaker: true,
+      clearError: true,
+      clearSwipeTarget: true,
+      restoredDraft: restored,
+      draftVersion: restored == null ? state.draftVersion : state.draftVersion + 1,
+      info: restored != null ? s['play.cancelledDraft'] : null,
     );
   }
 
-  Future<void> applyPending() async {
+  Future<void> applyPending({List<int>? selectedIndices}) async {
     final StorySession? session = state.session;
-    final Turn? pending = state.pending;
-    if (session == null || pending == null) return;
-    state = state.copyWith(busy: true, clearError: true);
+    final Turn? pending = state.pending ?? session?.pendingConfirmation();
+    if (session == null || pending == null || state.busy) return;
+    state = state.copyWith(
+      busy: true,
+      phase: PlayRunPhase.committing,
+      clearError: true,
+    );
     try {
-      await session.confirmPatch(pending);
-      final Turn? applied = ref.read(runtimeProvider).turns.byId(pending.id);
+      await session.resolvePatch(pending, selectedIndices: selectedIndices);
+      final Turn applied = ref.read(runtimeProvider).turns.byId(pending.id) ?? pending;
+      final Turn? nextPending = session.pendingConfirmation();
       state = state.copyWith(
         messages: session.recent(limit: 120),
-        clearPending: true,
-        clearProposal: true,
-        lastTurn: applied ?? state.lastTurn,
+        pending: nextPending,
+        clearPending: nextPending == null,
+        pendingProposal: nextPending == null ? null : _proposalText(nextPending),
+        clearProposal: nextPending == null,
+        lastTurn: applied,
         busy: false,
+        phase: nextPending == null
+            ? PlayRunPhase.finalizingBackground
+            : PlayRunPhase.awaitingConfirmation,
         info: ref.read(stringsProvider)['play.stateUpdated'],
       );
       _refreshCastProposals();
+      ref.read(dataRevisionProvider.notifier).state++;
+      _schedulePostCommitAfterPatchResolution(session, applied);
     } on AppException catch (e) {
-      // Keep the proposal: the patch may still be applicable after the user
-      // resolves whatever blocked it, and discarding it loses their turn.
-      state = state.copyWith(busy: false, error: e);
+      state = state.copyWith(busy: false, phase: PlayRunPhase.failed, error: e);
     }
   }
 
-  void discardPending() {
-    state = state.copyWith(
-      clearPending: true,
-      clearProposal: true,
-      info: ref.read(stringsProvider)['play.stateDiscarded'],
-    );
+  void _schedulePostCommitAfterPatchResolution(
+    StorySession session,
+    Turn resolvedTurn,
+  ) {
+    final String? beatId = resolvedTurn.beatId;
+    if (beatId == null) {
+      unawaited(_runSinglePostCommit(resolvedTurn, session));
+      return;
+    }
+    unawaited(() async {
+      final int stillPending = ref.read(runtimeProvider).db.scalarInt(
+        "SELECT count(*) FROM turns WHERE beat_id = ? AND status = 'awaitingConfirmation'",
+        <Object?>[beatId],
+      );
+      if (stillPending > 0) return;
+      final List<Turn> beatTurns = ref
+          .read(runtimeProvider)
+          .db
+          .query('SELECT * FROM turns WHERE beat_id = ?', <Object?>[beatId])
+          .map(Turn.fromRow)
+          .toList(growable: false);
+      await _runBeatPostCommit(session, beatTurns, beatId);
+    }());
   }
 
-  void dismissError() => state = state.copyWith(clearError: true);
+  Future<void> rejectPending() => discardPending();
+
+  Future<void> discardPending() async {
+    final StorySession? session = state.session;
+    final Turn? pending = state.pending ?? session?.pendingConfirmation();
+    if (session == null || pending == null || state.busy) return;
+    state = state.copyWith(
+      busy: true,
+      phase: PlayRunPhase.committing,
+      clearError: true,
+    );
+    try {
+      final Turn rejected = await session.rejectPatch(pending.id);
+      final Turn? nextPending = session.pendingConfirmation();
+      state = state.copyWith(
+        messages: session.recent(limit: 120),
+        pending: nextPending,
+        clearPending: nextPending == null,
+        pendingProposal: nextPending == null ? null : _proposalText(nextPending),
+        clearProposal: nextPending == null,
+        lastTurn: rejected,
+        busy: false,
+        phase: nextPending == null
+            ? PlayRunPhase.finalizingBackground
+            : PlayRunPhase.awaitingConfirmation,
+        info: ref.read(stringsProvider)['play.stateDiscarded'],
+      );
+      _refreshCastProposals();
+      _schedulePostCommitAfterPatchResolution(session, rejected);
+    } on AppException catch (e) {
+      state = state.copyWith(busy: false, phase: PlayRunPhase.failed, error: e);
+    }
+  }
+
+  void dismissError() => state = state.copyWith(
+      clearError: true,
+      phase: state.phase == PlayRunPhase.failed ? PlayRunPhase.idle : state.phase);
 
   void dismissInfo() => state = state.copyWith(clearInfo: true);
 
   Future<void> undo() async {
     final StorySession? session = state.session;
     if (session == null || state.busy) return;
-    state = state.copyWith(busy: true);
+    state = state.copyWith(busy: true, phase: PlayRunPhase.committing);
     try {
-      session.undoLastMessage();
+      final String? playerText = session.undoLastMessage();
+      final String existingDraft = draftText();
+      String? restoredDraft;
+      if (playerText != null && playerText.trim().isNotEmpty && existingDraft.trim().isEmpty) {
+        restoredDraft = playerText;
+        saveDraft(text: playerText, director: directorDraftText());
+      }
+      final Turn? pending = session.pendingConfirmation();
       state = state.copyWith(
         messages: session.recent(limit: 120),
+        pending: pending,
+        clearPending: pending == null,
+        pendingProposal: pending == null ? null : _proposalText(pending),
+        clearProposal: pending == null,
         info: ref.read(stringsProvider)['play.undone'],
         clearAnchor: true,
         suggestions: const <String>[],
+        phase: PlayRunPhase.idle,
+        restoredDraft: restoredDraft,
+        draftVersion: restoredDraft == null ? state.draftVersion : state.draftVersion + 1,
       );
+      ref.read(dataRevisionProvider.notifier).state++;
       _refreshCastProposals();
     } on AppException catch (e) {
-      state = state.copyWith(error: e);
+      state = state.copyWith(error: e, phase: PlayRunPhase.failed);
     } finally {
-      // A failed undo must never leave the composer locked forever.
       if (!_disposed) state = state.copyWith(busy: false);
     }
   }
 
-  Future<void> editMessage(String id, String text) async {
+  Future<bool> undoLastEdit() async {
+    final StorySession? session = state.session;
+    if (session == null || state.busy) return false;
+    state = state.copyWith(busy: true, phase: PlayRunPhase.committing);
+    try {
+      final bool ok = session.undoLastEdit();
+      if (ok) {
+        state = state.copyWith(
+          messages: _windowFor(session),
+          info: ref.read(stringsProvider)['play.undone'],
+          phase: PlayRunPhase.idle,
+        );
+        ref.read(dataRevisionProvider.notifier).state++;
+      }
+      return ok;
+    } on AppException catch (e) {
+      state = state.copyWith(error: e, phase: PlayRunPhase.failed);
+      return false;
+    } finally {
+      if (!_disposed) state = state.copyWith(busy: false);
+    }
+  }
+
+  Future<void> editMessage(
+    String id,
+    String text, {
+    bool rollbackState = false,
+    bool replayLaterPatches = false,
+  }) async {
     final StorySession? session = state.session;
     if (session == null || state.busy) return;
     state = state.copyWith(busy: true, clearError: true);
     try {
-      session.editMessage(id, text);
+      session.editMessage(
+        id,
+        text,
+        rollbackState: rollbackState,
+        replayLaterPatches: replayLaterPatches,
+      );
       state = state.copyWith(messages: _windowFor(session));
+      ref.read(dataRevisionProvider.notifier).state++;
       _refreshCastProposals();
     } on AppException catch (e) {
       state = state.copyWith(error: e);
@@ -1007,8 +1535,7 @@ class PlayController extends StateNotifier<PlayState> {
     }
   }
 
-  List<MessageRevision> revisionsOf(String id) =>
-      ref.read(runtimeProvider).messages.revisions(id);
+  List<MessageRevision> revisionsOf(String id) => ref.read(runtimeProvider).messages.revisions(id);
 
   /// Soft-deleted messages in the active branch, for the restore sheet.
   List<Message> hiddenMessages() {
@@ -1067,22 +1594,28 @@ class PlayController extends StateNotifier<PlayState> {
       );
       return;
     }
-    if (state.busy) return;
-    state = state.copyWith(busy: true, clearError: true);
+    if (state.busy) await cancelActiveRun();
+    state = state.copyWith(busy: true, phase: PlayRunPhase.preparing, clearError: true);
     try {
       runtime.stories.setActiveBranch(storyId, branchId);
       session.load();
       final List<Message> tail = session.recent(limit: 120);
+      final Turn? pending = session.pendingConfirmation();
       state = state.copyWith(
         messages: tail,
         hasOlder: tail.length >= 120,
         clearAnchor: true,
-        clearPending: true,
-        clearProposal: true,
+        pending: pending,
+        clearPending: pending == null,
+        pendingProposal: pending == null ? null : _proposalText(pending),
+        clearProposal: pending == null,
         clearSpeaker: true,
         clearNextSpeaker: true,
+        clearResumableBeat: true,
+        phase: PlayRunPhase.idle,
         suggestions: const <String>[],
-        awayCharacterIds: const <String>{},
+        awayCharacterIds:
+            runtime.stories.byId(storyId)?.settings.awayCharacterIds.toSet() ?? const <String>{},
         info: s.t('branch.switched', <String, Object?>{'name': branch.name}),
       );
       _refreshCastProposals();
@@ -1126,19 +1659,66 @@ class PlayController extends StateNotifier<PlayState> {
 
   /// Asks for one more candidate and leaves the active slot untouched, so the
   /// reader can compare before committing. Returns the new candidate count.
-  Future<int?> regenerateSwipe(String messageId) async {
+  Future<int?> regenerateSwipe(
+    String messageId, {
+    String? directorNote,
+    String? regenerateNote,
+  }) async {
     final StorySession? session = state.session;
     if (session == null || state.busy) return null;
-    state = state.copyWith(busy: true, clearError: true);
+    _discardStreaming();
+    final TurnRunGuard guard = _newGuard(session);
+    _swipeRun = guard;
+    state = state.copyWith(
+      busy: true,
+      phase: PlayRunPhase.generating,
+      streaming: '',
+      streamingReasoning: '',
+      clearError: true,
+      clearInfo: true,
+      swipingMessageId: messageId,
+    );
     try {
-      await session.regenerateSwipe(messageId);
+      await session.regenerateSwipe(
+        messageId,
+        directorNote: directorNote,
+        regenerateNote: regenerateNote,
+        runGuard: guard,
+        onDelta: (String delta) {
+          if (!_disposed && identical(_swipeRun, guard)) {
+            _pendingProse.write(delta);
+            _scheduleFlush();
+          }
+        },
+      );
+      if (_disposed || !identical(_swipeRun, guard)) return null;
+      state = state.copyWith(messages: session.recent(limit: 120));
+      ref.read(dataRevisionProvider.notifier).state++;
       return session.swipesOf(messageId).length;
     } on AppException catch (e) {
-      // A user-cancelled regeneration is not a failure worth a banner.
-      if (e.kind != FailureKind.cancelled) state = state.copyWith(error: e);
+      if (identical(_swipeRun, guard) && e.kind != FailureKind.cancelled && !_disposed) {
+        state = state.copyWith(error: e);
+      }
+      return null;
+    } on Object catch (e) {
+      if (identical(_swipeRun, guard) && !_disposed) {
+        state = state.copyWith(error: AppException(FailureKind.server, '$e'));
+      }
       return null;
     } finally {
-      if (!_disposed) state = state.copyWith(busy: false);
+      if (!_disposed && identical(_swipeRun, guard)) {
+        _swipeRun = null;
+        _discardStreaming();
+        state = state.copyWith(
+          busy: false,
+          phase: PlayRunPhase.idle,
+          streaming: '',
+          streamingReasoning: '',
+          clearStage: true,
+          clearSpeaker: true,
+          clearSwipeTarget: true,
+        );
+      }
     }
   }
 
@@ -1174,7 +1754,7 @@ class PlayController extends StateNotifier<PlayState> {
       }
       session.updateActiveSwipe(
         messageId: messageId,
-        content: segmentsToPlainText(segments),
+        content: message?.content ?? '',
         segments: segments,
       );
       state = state.copyWith(messages: session.recent(limit: 120));
@@ -1288,7 +1868,17 @@ class PlayController extends StateNotifier<PlayState> {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
+    _activeRun?.cancel();
+    _swipeRun?.cancel();
+    _activeRun = null;
+    _swipeRun = null;
+    if (_activeBeatId != null) {
+      state.session?.cancelActiveBeat(_activeBeatId!);
+    } else {
+      state.session?.cancelActiveGeneration();
+    }
     _flushTimer?.cancel();
     _sub?.cancel();
     super.dispose();

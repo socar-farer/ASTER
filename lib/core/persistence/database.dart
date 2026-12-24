@@ -72,9 +72,8 @@ class AppDatabase {
 
   void migrate() {
     final int current = db.userVersion;
-    final List<Migration> pending =
-        kMigrations.where((Migration m) => m.version > current).toList()
-          ..sort((Migration a, Migration b) => a.version.compareTo(b.version));
+    final List<Migration> pending = kMigrations.where((Migration m) => m.version > current).toList()
+      ..sort((Migration a, Migration b) => a.version.compareTo(b.version));
     if (pending.isEmpty) {
       _ensureFts();
       return;
@@ -158,7 +157,8 @@ class AppDatabase {
   List<Map<String, Object?>> query(String sqlText, [List<Object?> params = const <Object?>[]]) {
     final sql.ResultSet rs = db.select(sqlText, params);
     return <Map<String, Object?>>[
-      for (final sql.Row row in rs) <String, Object?>{for (final String c in rs.columnNames) c: row[c]},
+      for (final sql.Row row in rs)
+        <String, Object?>{for (final String c in rs.columnNames) c: row[c]},
     ];
   }
 
@@ -241,7 +241,8 @@ class AppDatabase {
   }
 
   String? meta(String key) {
-    final Map<String, Object?>? row = queryOne('SELECT value FROM app_meta WHERE key = ?', <Object?>[key]);
+    final Map<String, Object?>? row =
+        queryOne('SELECT value FROM app_meta WHERE key = ?', <Object?>[key]);
     return row?['value'] as String?;
   }
 
@@ -257,6 +258,17 @@ class AppDatabase {
   void resetContent() {
     write(() {
       for (final String table in <String>[
+        // v11 tables first (children before parents, all before branches/stories).
+        'turn_beat_items',
+        'turn_beats',
+        'progress_events',
+        'branch_variables',
+        'branch_variable_snapshots',
+        'edit_undo_snapshots',
+        'banned_phrases',
+        'turn_post_commit_tasks',
+        'fact_candidates',
+        'outline_suggestions',
         'state_patches',
         'state_snapshots',
         'locked_facts',
@@ -284,6 +296,9 @@ class AppDatabase {
       ]) {
         db.execute('DELETE FROM $table');
       }
+      // Story-scoped presets/regex rules have no story FK; keep library globals.
+      db.execute('DELETE FROM presets WHERE story_id IS NOT NULL');
+      db.execute('DELETE FROM regex_rules WHERE story_id IS NOT NULL');
       // Rebuild inside the same transaction so a crash cannot leave the index
       // pointing at rows that no longer exist. Skipped when FTS is unavailable.
       final int fts = db

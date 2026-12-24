@@ -341,24 +341,19 @@ void main() {
 
     final String? payload = extractCharaPayload(cardPng);
     expect(payload, isNotNull, reason: '导入链路的第一步是能读出 chara 的 Base64 载荷');
-    expect(payload, contains('chara_card_v2'),
-        reason: '载荷必须原样保留 V2 规范标记，否则解析器会按 V1 读而丢字段');
+    expect(payload, contains('chara_card_v2'), reason: '载荷必须原样保留 V2 规范标记，否则解析器会按 V1 读而丢字段');
 
     final CharacterCard card = parseCharacterCardPng(cardPng);
     expect(card.name, '林合', reason: '角色名是导入的锚点，错了整张卡都会绑错人');
     expect(card.specVersion, 2, reason: 'spec 标记必须被识别为 V2');
-    expect(card.firstMessage, contains('雨还在下'),
-        reason: 'first_mes 必须成为默认开场白，否则新故事会从空白开始');
-    expect(card.alternateGreetings.length, 2,
-        reason: 'alternate_greetings 必须全部保留，读者才能换开场');
+    expect(card.firstMessage, contains('雨还在下'), reason: 'first_mes 必须成为默认开场白，否则新故事会从空白开始');
+    expect(card.alternateGreetings.length, 2, reason: 'alternate_greetings 必须全部保留，读者才能换开场');
     expect(card.alternateGreetings.every((String s) => s.trim().isNotEmpty), isTrue,
         reason: '备选开场白不能是空串，否则界面会出现一个点不动的选项');
     expect(splitSpeechExamples(card.messageExample), isNotEmpty,
         reason: 'mes_example 必须能拆出示例对白，供角色口癖提取使用');
-    expect(card.embeddedBook?.entries, isNotEmpty,
-        reason: '角色卡内置的世界书条目不能丢，否则设定会断档');
-    expect(card.embeddedBook!.entries.first.keys, contains('账本'),
-        reason: '世界书的关键词必须保留，否则检索永远命中不了');
+    expect(card.embeddedBook?.entries, isNotEmpty, reason: '角色卡内置的世界书条目不能丢，否则设定会断档');
+    expect(card.embeddedBook!.entries.first.keys, contains('账本'), reason: '世界书的关键词必须保留，否则检索永远命中不了');
   });
 
   test('建世界/故事/多开场白 + 绑文风：DAO 往返一致，会话能解析到该文风', () {
@@ -366,26 +361,19 @@ void main() {
     addTearDown(h.dispose);
 
     final Story story = h.rt.stories.byId(h.storyId)!;
-    expect(story.settings.greetings.length, 3,
-        reason: '三条开场白必须一起落库，读者才能在新建故事时选择');
-    expect(story.settings.greetings.first, '雨还在下。',
-        reason: '开场白顺序必须稳定，第一条仍是角色卡默认开场');
-    expect(story.settings.styleProfileId, h.styleId,
-        reason: '故事必须记住绑定的文风，否则重启后会回退到默认写法');
+    expect(story.settings.greetings.length, 3, reason: '三条开场白必须一起落库，读者才能在新建故事时选择');
+    expect(story.settings.greetings.first, '雨还在下。', reason: '开场白顺序必须稳定，第一条仍是角色卡默认开场');
+    expect(story.settings.styleProfileId, h.styleId, reason: '故事必须记住绑定的文风，否则重启后会回退到默认写法');
 
-    final Character character = h.rt.worlds.characters(h.worldId)
-        .firstWhere((Character c) => c.id == h.characterId);
-    expect(character.speechExamples.length, 2,
-        reason: '角色口癖示例必须落库，否则对白风格无从注入');
-    expect(character.themeColor, 0xFF223344,
-        reason: '主题色必须原样往返，界面气泡才不会被换成默认色');
+    final Character character =
+        h.rt.worlds.characters(h.worldId).firstWhere((Character c) => c.id == h.characterId);
+    expect(character.speechExamples.length, 2, reason: '角色口癖示例必须落库，否则对白风格无从注入');
+    expect(character.themeColor, 0xFF223344, reason: '主题色必须原样往返，界面气泡才不会被换成默认色');
 
     final StyleProfile? style = h.rt.styles.byId(h.styleId);
     expect(style, isNotNull, reason: '文风必须能被 DAO 读回');
-    expect(style!.bannedPhrases, contains('不禁'),
-        reason: '禁用词必须落库，否则生成时无从过滤');
-    expect(style.samples.single.isComposite, isTrue,
-        reason: '复合样例必须保留 kind 列表，否则无法优先展示');
+    expect(style!.bannedPhrases, contains('不禁'), reason: '禁用词必须落库，否则生成时无从过滤');
+    expect(style.samples.single.isComposite, isTrue, reason: '复合样例必须保留 kind 列表，否则无法优先展示');
 
     expect(h.session.style, isNotNull, reason: '会话必须解析出文风，写作约束才会进入系统文本');
     expect(h.session.style!.id, h.styleId, reason: '会话解析到的必须是故事绑定的那一条');
@@ -395,10 +383,8 @@ void main() {
     final _Harness h = _buildHarness(script: <String>[_replyOne()]);
     addTearDown(h.dispose);
 
-    final List<TurnEvent> events =
-        await h.session.send('我推门进去', directorNote: _ooc).toList();
-    final String deltas =
-        events.whereType<TurnDelta>().map((TurnDelta d) => d.text).join();
+    final List<TurnEvent> events = await h.session.send('我推门进去', directorNote: _ooc).toList();
+    final String deltas = events.whereType<TurnDelta>().map((TurnDelta d) => d.text).join();
     final TurnCommitted committed = events.whereType<TurnCommitted>().single;
 
     // 机器语法绝不能滚到读者眼前：```state 与 <seg ...> 都必须在流式层被裁掉。
@@ -407,32 +393,24 @@ void main() {
     expect(deltas, isNot(contains('<seg')), reason: '分段标签是机器语法，不能显示给读者');
 
     final Message reply = h.rt.messages.byId(committed.reply.id)!;
-    expect(reply.segments.length, 2,
-        reason: '一段旁白 + 一句台词必须被拆成两个 segment，界面才能分开排版');
-    expect(reply.segments.first.kind, SegmentKind.narration,
-        reason: '第一段应是旁白');
-    expect(reply.segments[1].kind, SegmentKind.dialogue,
-        reason: '第二段应是台词');
-    expect(reply.segments[1].speakerName, '林合',
-        reason: '台词必须带上说话人，否则读者不知道是谁在说');
-    expect(reply.segments[1].text, _dialogueFirst,
-        reason: '台词的正文必须与模型输出一致，不能被标签污染');
-    expect(reply.content, contains('林合：「你迟到了。」'),
-        reason: '持久化正文应是纯文本形式，供搜索与导出使用');
-    expect(reply.content, isNot(contains('<seg')),
-        reason: '落库的正文不能残留分段标签');
+    expect(reply.segments.length, 2, reason: '一段旁白 + 一句台词必须被拆成两个 segment，界面才能分开排版');
+    expect(reply.segments.first.kind, SegmentKind.narration, reason: '第一段应是旁白');
+    expect(reply.segments[1].kind, SegmentKind.dialogue, reason: '第二段应是台词');
+    expect(reply.segments[1].speakerName, '林合', reason: '台词必须带上说话人，否则读者不知道是谁在说');
+    expect(reply.segments[1].text, _dialogueFirst, reason: '台词的正文必须与模型输出一致，不能被标签污染');
+    expect(reply.content, contains(_narrationFirst));
+    expect(reply.content, contains(_dialogueFirst));
+    expect(reply.content, isNot(contains('林合：「')), reason: 'P-07 原文入史：持久化正文是自然原文，不再拼接姓名+「」包装');
+    expect(reply.content, isNot(contains('<seg')), reason: '落库的正文不能残留分段标签');
 
     final GenerationRequest request = h.adapter.requests.single;
-    final Iterable<ChatMessage> oocLines = request.messages
-        .where((ChatMessage m) => m.content.contains(_ooc));
+    final Iterable<ChatMessage> oocLines =
+        request.messages.where((ChatMessage m) => m.content.contains(_ooc));
     expect(oocLines.length, 1, reason: '导演备注只能注入一次，重复会让模型过度执行');
-    expect(request.messages.last.content, contains(_ooc),
-        reason: '导演备注必须排在最后，才能压过前面的历史指令');
-    expect(_systemText(request), contains('硬冷黑白'),
-        reason: '绑定的文风必须真的进入系统文本，否则绑定只是存了个 id');
+    expect(request.messages.last.content, contains(_ooc), reason: '导演备注必须排在最后，才能压过前面的历史指令');
+    expect(_systemText(request), contains('硬冷黑白'), reason: '绑定的文风必须真的进入系统文本，否则绑定只是存了个 id');
 
-    expect(h.session.state.readString('scene.weather'), '大雨',
-        reason: '状态补丁必须真的落到世界状态上');
+    expect(h.session.state.readString('scene.weather'), '大雨', reason: '状态补丁必须真的落到世界状态上');
     expect(h.session.state.revision, 1, reason: '一轮提交后 revision 应为 1');
     expect(h.session.headVersion, 1, reason: '一轮提交后 head_version 应为 1');
   });
@@ -441,10 +419,16 @@ void main() {
     final _Harness h = _buildHarness(
       script: <String>[_replyOne(), _candidateTwo(), _candidateThree()],
     );
+    // 本用例手动刷卡验证槽位切换；新默认自动激活由 m1_state_machine_test 覆盖。
+    final Story s0 = h.rt.stories.byId(h.storyId)!;
+    h.rt.stories.updateSettings(
+      h.storyId,
+      s0.settings.copyWith(autoSwitchNewSwipe: false),
+    );
+    h.session.load();
     addTearDown(h.dispose);
 
-    final List<TurnEvent> events =
-        await h.session.send('我推门进去', directorNote: _ooc).toList();
+    final List<TurnEvent> events = await h.session.send('我推门进去', directorNote: _ooc).toList();
     final TurnCommitted committed = events.whereType<TurnCommitted>().single;
     final String replyId = committed.reply.id;
 
@@ -462,30 +446,34 @@ void main() {
     h.rt.db.db.execute(
       'INSERT INTO derived_artifacts(id, story_id, branch_id, kind, from_seq, to_seq, stale, payload, created_at) '
       'VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)',
-      <Object?>['art_1', h.storyId, h.branchId, 'summary', 1, 100, '{}', _t0.millisecondsSinceEpoch],
+      <Object?>[
+        'art_1',
+        h.storyId,
+        h.branchId,
+        'summary',
+        1,
+        100,
+        '{}',
+        _t0.millisecondsSinceEpoch
+      ],
     );
 
     // ---- 第一次再生成 + 刷卡 ----
     final MessageSwipe candidateOne = await h.session.regenerateSwipe(replyId);
     expect(candidateOne.swipeIndex, 1, reason: '第一个候选必须落在 slot 1');
-    expect(candidateOne.stateSnapshotId, isNotNull,
-        reason: '带补丁的候选必须保存自己的状态快照，切过去才能还原');
-    expect(h.rt.messages.byId(replyId)!.activeSwipeIndex, 0,
-        reason: '再生成不自动激活，必须等读者刷卡');
+    expect(candidateOne.stateSnapshotId, isNotNull, reason: '带补丁的候选必须保存自己的状态快照，切过去才能还原');
+    expect(h.rt.messages.byId(replyId)!.activeSwipeIndex, 0, reason: '再生成不自动激活，必须等读者刷卡');
 
     await h.session.swipeTo(replyId, 1);
-    expect(h.rt.messages.byId(replyId)!.activeSwipeIndex, 1,
-        reason: '刷卡后激活槽必须指向刚选中的候选');
+    expect(h.rt.messages.byId(replyId)!.activeSwipeIndex, 1, reason: '刷卡后激活槽必须指向刚选中的候选');
     expect(h.session.headVersion, 2, reason: '每次刷卡必须推进一次分支版本');
     final StoryState afterFirst = h.rt.states.latest(h.branchId)!;
-    expect(afterFirst.revision, 2,
-        reason: '刷卡后最新快照的 revision 必须等于新的 head_version');
-    expect(afterFirst.readString('scene.light'), '灭',
-        reason: '第一个候选的补丁必须体现在最新状态里');
-    expect(h.rt.memory.byId('mem_1')!.stale, isTrue,
-        reason: '刷卡改变了后续剧情，覆盖该区间的派生记忆必须标脏');
+    expect(afterFirst.revision, 2, reason: '刷卡后最新快照的 revision 必须等于新的 head_version');
+    expect(afterFirst.readString('scene.light'), '灭', reason: '第一个候选的补丁必须体现在最新状态里');
+    expect(h.rt.memory.byId('mem_1')!.stale, isTrue, reason: '刷卡改变了后续剧情，覆盖该区间的派生记忆必须标脏');
     expect(
-      h.rt.db.queryOne('SELECT stale FROM derived_artifacts WHERE id = ?', <Object?>['art_1'])!['stale'],
+      h.rt.db.queryOne(
+          'SELECT stale FROM derived_artifacts WHERE id = ?', <Object?>['art_1'])!['stale'],
       1,
       reason: '派生摘要同样必须标脏，否则会拿旧总结继续生成',
     );
@@ -494,18 +482,13 @@ void main() {
     final MessageSwipe candidateTwo = await h.session.regenerateSwipe(replyId);
     expect(candidateTwo.swipeIndex, 2, reason: '第二次再生成必须继续追加到 slot 2');
     await h.session.swipeTo(replyId, 2);
-    expect(h.rt.messages.byId(replyId)!.activeSwipeIndex, 2,
-        reason: '第二次刷卡后激活槽必须是 2');
+    expect(h.rt.messages.byId(replyId)!.activeSwipeIndex, 2, reason: '第二次刷卡后激活槽必须是 2');
     expect(h.session.headVersion, 3, reason: '第二次刷卡也必须推进分支版本');
     final StoryState afterSecond = h.rt.states.latest(h.branchId)!;
-    expect(afterSecond.revision, 3,
-        reason: '最新快照的 revision 必须继续跟随 head_version');
-    expect(afterSecond.readInt('flags.rainLevel'), 3,
-        reason: '第二个候选的补丁必须生效（基线 1 + 2）');
-    expect(afterSecond.readString('scene.light'), isNull,
-        reason: '第一个候选独有的字段必须回到基线，候选之间不能互相叠加');
-    expect(afterSecond.readString('scene.weather'), '小雨',
-        reason: '候选是从该回复之前的状态演算的，不能把上一版的天气带进来');
+    expect(afterSecond.revision, 3, reason: '最新快照的 revision 必须继续跟随 head_version');
+    expect(afterSecond.readInt('flags.rainLevel'), 3, reason: '第二个候选的补丁必须生效（基线 1 + 2）');
+    expect(afterSecond.readString('scene.light'), isNull, reason: '第一个候选独有的字段必须回到基线，候选之间不能互相叠加');
+    expect(afterSecond.readString('scene.weather'), '小雨', reason: '候选是从该回复之前的状态演算的，不能把上一版的天气带进来');
 
     // ---- 单块编辑 ----
     final String beforeEdit = h.rt.messages.byId(replyId)!.content;
@@ -517,22 +500,17 @@ void main() {
       ],
     );
     final Message edited = h.rt.messages.byId(replyId)!;
-    expect(edited.content, '她把账本合上，推到灯影外面。',
-        reason: '人工改写必须真的替换当前槽的正文');
+    expect(edited.content, '她把账本合上，推到灯影外面。', reason: '人工改写必须真的替换当前槽的正文');
     expect(edited.segments.length, 1, reason: '分段也要跟着改写，不能留下旧台词');
     expect(edited.edited, isTrue, reason: '编辑标记必须置位，界面才会显示「已修改」');
-    expect(h.rt.memory.byId('mem_1')!.stale, isTrue,
-        reason: '编辑后覆盖该区间的派生记忆必须继续保持标脏');
+    expect(h.rt.memory.byId('mem_1')!.stale, isTrue, reason: '编辑后覆盖该区间的派生记忆必须继续保持标脏');
 
     // 修订记录必须留痕：内容、原因、作者，且保存的是「改之前」的正文。
     final List<MessageRevision> revisions = h.rt.messages.revisions(replyId);
     expect(revisions.length, 1, reason: '一次人工编辑必须恰好留下一条修订记录');
-    expect(revisions.single.reason, 'segment edit',
-        reason: '修订原因要能让界面区分「按块编辑」与模型重写');
-    expect(revisions.single.editedBy, RevisionAuthor.user,
-        reason: '这条修订是读者手动改的，作者必须是 user');
-    expect(revisions.single.content, beforeEdit,
-        reason: '修订保存的是被替换掉的旧正文，才能据此还原');
+    expect(revisions.single.reason, 'segment edit', reason: '修订原因要能让界面区分「按块编辑」与模型重写');
+    expect(revisions.single.editedBy, RevisionAuthor.user, reason: '这条修订是读者手动改的，作者必须是 user');
+    expect(revisions.single.content, beforeEdit, reason: '修订保存的是被替换掉的旧正文，才能据此还原');
 
     final List<MessageSwipe> swipes = h.rt.swipes.forMessage(replyId);
     expect(swipes.length, 3, reason: '三次生成应留下三个候选槽');

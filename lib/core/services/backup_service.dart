@@ -16,6 +16,7 @@ import '../domain/narrative.dart';
 import '../domain/narrative_segments.dart';
 import '../domain/outline.dart';
 import '../domain/plugin.dart';
+import '../domain/preset.dart';
 import '../domain/story.dart';
 import '../domain/story_state.dart';
 import '../domain/world.dart';
@@ -70,6 +71,11 @@ class StoryExport {
     this.swipesByMessage = const <String, List<Map<String, Object?>>>{},
     this.revisionsByMessage = const <String, List<Map<String, Object?>>>{},
     this.castProposals = const <CastProposal>[],
+    this.presets = const <Map<String, Object?>>[],
+    this.regexRules = const <Map<String, Object?>>[],
+    this.branchVariables = const <String, Map<String, Object?>>{},
+    this.progressEvents = const <Map<String, Object?>>[],
+    this.bannedPhrases = const <Map<String, Object?>>[],
   });
 
   final Story story;
@@ -126,6 +132,21 @@ class StoryExport {
   /// keeps pending cards and accepted provenance.
   final List<CastProposal> castProposals;
 
+  /// Presets available to this story (`Preset.toRow()` maps plus decoded fields).
+  final List<Map<String, Object?>> presets;
+
+  /// Global + story regex rules (`RegexRule.toRow()` maps).
+  final List<Map<String, Object?>> regexRules;
+
+  /// Per-branch variables keyed by the exported (old) branch id.
+  final Map<String, Map<String, Object?>> branchVariables;
+
+  /// Story progress events with decoded `payload` / `inverse` JSON objects.
+  final List<Map<String, Object?>> progressEvents;
+
+  /// Story-scoped banned phrases.
+  final List<Map<String, Object?>> bannedPhrases;
+
   final DateTime exportedAt;
   final String appVersion;
 
@@ -175,8 +196,7 @@ class StoryExport {
         'revisions': revisionsByMessage[m.id] ?? const <Object?>[],
       };
 
-  Map<String, Object?> _memoryJson(MemoryRecord m, {bool shared = false}) =>
-      <String, Object?>{
+  Map<String, Object?> _memoryJson(MemoryRecord m, {bool shared = false}) => <String, Object?>{
         'id': m.id,
         'branchId': m.branchId,
         'layer': m.layer.name,
@@ -229,26 +249,29 @@ class StoryExport {
           'status': world.status.name,
           'coverPath': world.coverPath,
           'extra': world.extra,
-          'characters': cast.map((Character c) => <String, Object?>{
-                'name': c.name,
-                'role': c.role,
-                'persona': c.persona,
-                'speechStyle': c.speechStyle,
-                'appearance': c.appearance,
-                'background': c.background,
-                'goals': c.goals,
-                'forbidden': c.forbidden,
-                'speechExamples': c.speechExamples,
-                'importance': c.importance,
-                'aliases': c.aliases,
-                'sortOrder': c.sortOrder,
-                'isNarrator': c.isNarrator,
-                'status': c.status.name,
-                'avatarPath': c.avatarPath,
-                'themeColor': c.themeColor,
-                'identityId': c.identityId,
-                'extra': c.extra,
-              }).toList(growable: false),
+          'characters': cast
+              .map((Character c) => <String, Object?>{
+                    'name': c.name,
+                    'role': c.role,
+                    'persona': c.persona,
+                    'speechStyle': c.speechStyle,
+                    'appearance': c.appearance,
+                    'background': c.background,
+                    'goals': c.goals,
+                    'forbidden': c.forbidden,
+                    'speechExamples': c.speechExamples,
+                    'importance': c.importance,
+                    'aliases': c.aliases,
+                    'sortOrder': c.sortOrder,
+                    'isNarrator': c.isNarrator,
+                    'status': c.status.name,
+                    'avatarPath': c.avatarPath,
+                    'themeColor': c.themeColor,
+                    'identityId': c.identityId,
+                    'extra': c.extra,
+                    'cardJson': c.cardJson,
+                  })
+              .toList(growable: false),
           'lore': worldLore
               .map((LoreEntry e) => <String, Object?>{
                     'title': e.title,
@@ -272,6 +295,9 @@ class StoryExport {
                     'worldview': e.id == WorldDao.worldviewId(world.id),
                     'sourceKind': e.sourceKind,
                     'sourceRef': e.sourceRef,
+                    'useRegex': e.useRegex,
+                    'injectionRole': e.injectionRole,
+                    'budgetProtected': e.budgetProtected,
                   })
               .toList(growable: false),
           'persona': persona == null
@@ -301,9 +327,7 @@ class StoryExport {
               'messages': entry.messages.map(_messageJson).toList(growable: false),
             },
         ],
-        'memories': memories
-            .map((MemoryRecord m) => _memoryJson(m))
-            .toList(growable: false),
+        'memories': memories.map((MemoryRecord m) => _memoryJson(m)).toList(growable: false),
         'sharedMemories': <Object?>[
           for (final MemoryRecord m in sharedMemories) _memoryJson(m, shared: true),
         ],
@@ -427,6 +451,12 @@ class StoryExport {
               'resolvedAt': p.resolvedAt?.toIso8601String(),
             },
         ],
+        'activePresetId': (settings ?? story.settings).activePresetId,
+        'presets': presets,
+        'regexRules': regexRules,
+        'branchVariables': branchVariables,
+        'progressEvents': progressEvents,
+        'bannedPhrases': bannedPhrases,
       };
 
   /// Markdown meant for reading or pasting, not re-importing.
@@ -494,7 +524,8 @@ class StoryExport {
       }
     }
     final List<NarrativeThread> open = threads
-        .where((NarrativeThread t) => t.status == ThreadStatus.active || t.status == ThreadStatus.simmering)
+        .where((NarrativeThread t) =>
+            t.status == ThreadStatus.active || t.status == ThreadStatus.simmering)
         .toList(growable: false);
     if (open.isNotEmpty) {
       out
@@ -573,9 +604,8 @@ class BackupService {
       for (final Branch b in allBranches)
         BranchExport(
           branch: b,
-          messages: b.id == branch.id
-              ? messages
-              : _allMessages(b.id, includeDeleted: includeDeleted),
+          messages:
+              b.id == branch.id ? messages : _allMessages(b.id, includeDeleted: includeDeleted),
           state: runtime.states.latest(b.id) ?? StoryState(<String, Object?>{}),
           isActive: b.id == branch.id,
         ),
@@ -586,16 +616,26 @@ class BackupService {
         <String, List<Map<String, Object?>>>{};
     for (final BranchExport entry in branchExports) {
       for (final Message m in entry.messages) {
-        swipesByMessage[m.id] = <Map<String, Object?>>[
-          for (final MessageSwipe s in runtime.swipes.forMessage(m.id))
-            <String, Object?>{
-              'swipeIndex': s.swipeIndex,
-              'content': s.content,
-              'segments': segmentsToJson(s.segments),
-              'reasoning': s.reasoning,
-              'createdAt': s.createdAt.toIso8601String(),
-            },
-        ];
+        final List<Map<String, Object?>> swipeJsons = <Map<String, Object?>>[];
+        for (final MessageSwipe s in runtime.swipes.forMessage(m.id)) {
+          final Map<String, Object?>? snap =
+              s.stateSnapshotId == null ? null : _snapshotJson(s.stateSnapshotId!);
+          swipeJsons.add(<String, Object?>{
+            'swipeIndex': s.swipeIndex,
+            'content': s.content,
+            'segments': segmentsToJson(s.segments),
+            'reasoning': s.reasoning,
+            'statePatchId': s.statePatchId,
+            'patchId': s.patchId,
+            'stateSnapshotSeq': s.stateSnapshotSeq,
+            'stateSnapshotId': s.stateSnapshotId,
+            'turnId': s.turnId,
+            'meta': s.meta,
+            if (snap != null) 'stateSnapshot': snap,
+            'createdAt': s.createdAt.toIso8601String(),
+          });
+        }
+        swipesByMessage[m.id] = swipeJsons;
         revisionsByMessage[m.id] = <Map<String, Object?>>[
           for (final MessageRevision r in runtime.messages.revisions(m.id))
             <String, Object?>{
@@ -626,8 +666,7 @@ class BackupService {
       limit: 1000,
     );
     final List<NarrativeBeat> beats = <NarrativeBeat>[
-      for (final NarrativeThread t in allThreads)
-        ...runtime.narrative.beats(t.id, limit: 500),
+      for (final NarrativeThread t in allThreads) ...runtime.narrative.beats(t.id, limit: 500),
     ];
 
     return StoryExport(
@@ -659,9 +698,98 @@ class BackupService {
       swipesByMessage: swipesByMessage,
       revisionsByMessage: revisionsByMessage,
       castProposals: runtime.castProposals.allForStory(story.id),
+      presets: <Map<String, Object?>>[
+        for (final Preset p in runtime.presets.all(storyId: story.id))
+          <String, Object?>{
+            ...p.toRow(),
+            'promptOrder': p.promptOrder,
+            'promptOrderGroups': p.promptOrderGroups,
+            'samplingJson': p.samplingJson,
+            'rawExtensions': p.rawExtensions,
+          },
+      ],
+      regexRules: <Map<String, Object?>>[
+        for (final rule in runtime.regexes.forStory(story.id)) rule.toRow(),
+      ],
+      branchVariables: <String, Map<String, Object?>>{
+        for (final Branch b in allBranches) b.id: runtime.progress.variables(b.id),
+      },
+      progressEvents: _progressEventsJson(story.id),
+      bannedPhrases: _bannedPhrasesJson(story.id),
       exportedAt: runtime.clock.nowUtc(),
       appVersion: appVersion,
     );
+  }
+
+  Map<String, Object?>? _snapshotJson(String snapshotId) {
+    final Map<String, Object?>? row = runtime.db.queryOne(
+      'SELECT state_json FROM state_snapshots WHERE id = ?',
+      <Object?>[snapshotId],
+    );
+    if (row == null) return null;
+    return StoryState.fromString(row['state_json'] as String?).toJson();
+  }
+
+  List<Map<String, Object?>> _progressEventsJson(String storyId) {
+    final List<Map<String, Object?>> rows = runtime.db.query(
+      'SELECT * FROM progress_events WHERE story_id = ? '
+      'ORDER BY seq_anchor ASC, created_at ASC, rowid ASC',
+      <Object?>[storyId],
+    );
+    return <Map<String, Object?>>[
+      for (final Map<String, Object?> r in rows)
+        <String, Object?>{
+          'id': r['id'],
+          'storyId': r['story_id'],
+          'branchId': r['branch_id'],
+          'seqAnchor': r['seq_anchor'],
+          'versionAnchor': r['version_anchor'],
+          'turnId': r['turn_id'],
+          'kind': r['kind'],
+          'payload': _decodeJsonMap(r['payload_json']),
+          'inverse': _decodeJsonMap(r['inverse_json']),
+          'createdAt': DateTime.fromMillisecondsSinceEpoch(
+            r['created_at'] is int ? r['created_at']! as int : 0,
+            isUtc: true,
+          ).toIso8601String(),
+        },
+    ];
+  }
+
+  List<Map<String, Object?>> _bannedPhrasesJson(String storyId) {
+    final List<Map<String, Object?>> out = <Map<String, Object?>>[];
+    for (final Map<String, Object?> r in runtime.auxiliary.bannedPhrases(enabledOnly: false)) {
+      final Object? scope = r['scope'];
+      final Object? scopeId = r['scope_id'];
+      final Object? rowStoryId = r['story_id'];
+      final bool matches =
+          (scope == 'story' && (rowStoryId == storyId || scopeId == storyId)) || scopeId == storyId;
+      if (!matches) continue;
+      out.add(<String, Object?>{
+        'id': r['id'],
+        'scope': r['scope'],
+        'scope_id': r['scope_id'],
+        'story_id': r['story_id'],
+        'phrase': r['phrase'],
+        'note': r['note'],
+        'enabled': r['enabled'],
+        'created_at': r['created_at'],
+      });
+    }
+    return out;
+  }
+
+  static Map<String, Object?> _decodeJsonMap(Object? raw) {
+    if (raw is! String || raw.trim().isEmpty) return <String, Object?>{};
+    try {
+      final Object? v = jsonDecode(raw);
+      if (v is Map) {
+        return v.map((Object? k, Object? val) => MapEntry<String, Object?>('$k', val));
+      }
+    } on FormatException {
+      // fall through
+    }
+    return <String, Object?>{};
   }
 
   World _placeholderWorld(Story story) => World(
@@ -685,7 +813,8 @@ class BackupService {
     final Directory dir = Directory(directory);
     if (!dir.existsSync()) dir.createSync(recursive: true);
     final String slug = _slug(bundle.story.title);
-    final String stamp = bundle.exportedAt.toUtc().toIso8601String().split('.').first.replaceAll(':', '-');
+    final String stamp =
+        bundle.exportedAt.toUtc().toIso8601String().split('.').first.replaceAll(':', '-');
     switch (format) {
       case ExportFormat.markdown:
         final File f = File(p.join(dir.path, '$slug-$stamp.md'));

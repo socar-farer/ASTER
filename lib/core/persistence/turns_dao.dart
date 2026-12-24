@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../domain/cast_proposal.dart';
 import '../domain/common.dart';
 import '../domain/message.dart';
@@ -41,7 +43,8 @@ class TurnDao {
   final StateTransactionWriter _states;
 
   Turn? byId(String id) {
-    final Map<String, Object?>? row = db.queryOne('SELECT * FROM turns WHERE id = ?', <Object?>[id]);
+    final Map<String, Object?>? row =
+        db.queryOne('SELECT * FROM turns WHERE id = ?', <Object?>[id]);
     return row == null ? null : Turn.fromRow(row);
   }
 
@@ -58,15 +61,19 @@ class TurnDao {
     db.db.execute(
       'INSERT INTO turns(id, story_id, branch_id, base_version, status, player_message_id, message_ids, '
       'request_id, prompt_tokens, completion_tokens, ttft_ms, total_ms, estimated, trace_id, trace_json, '
-      'patch, applied_patch, failure_kind, failure_message, created_at, updated_at) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'patch, applied_patch, failure_kind, failure_message, beat_id, directive_note, '
+      'state_before_snapshot_id, meta, created_at, updated_at) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(id) DO UPDATE SET status = excluded.status, message_ids = excluded.message_ids, '
       'prompt_tokens = excluded.prompt_tokens, completion_tokens = excluded.completion_tokens, '
       'ttft_ms = excluded.ttft_ms, total_ms = excluded.total_ms, '
       'estimated = excluded.estimated, trace_id = excluded.trace_id, trace_json = excluded.trace_json, '
       'patch = excluded.patch, '
       'applied_patch = excluded.applied_patch, failure_kind = excluded.failure_kind, '
-      'failure_message = excluded.failure_message, updated_at = excluded.updated_at',
+      'failure_message = excluded.failure_message, beat_id = excluded.beat_id, '
+      'directive_note = excluded.directive_note, '
+      'state_before_snapshot_id = excluded.state_before_snapshot_id, meta = excluded.meta, '
+      'updated_at = excluded.updated_at',
       <Object?>[
         r['id'],
         r['story_id'],
@@ -87,6 +94,10 @@ class TurnDao {
         r['applied_patch'],
         r['failure_kind'],
         r['failure_message'],
+        r['beat_id'],
+        r['directive_note'],
+        r['state_before_snapshot_id'],
+        r['meta'],
         r['created_at'],
         r['updated_at'],
       ],
@@ -135,7 +146,11 @@ class TurnDao {
         'UPDATE branches SET head_version = head_version + 1, '
         'head_message_id = COALESCE(?, head_message_id) '
         'WHERE id = ? AND head_version = ?',
-        <Object?>[request.messages.isEmpty ? null : request.messages.last.id, request.branchId, request.expectedVersion],
+        <Object?>[
+          request.messages.isEmpty ? null : request.messages.last.id,
+          request.branchId,
+          request.expectedVersion
+        ],
       );
       if (db.db.updatedRows != 1) {
         throw AppException(
@@ -203,7 +218,13 @@ class TurnDao {
       db.db.execute(
         'INSERT INTO request_ledger(request_id, story_id, payload_hash, turn_id, created_at) '
         'VALUES(?, ?, ?, ?, ?)',
-        <Object?>[request.requestId, request.storyId, request.payloadHash, request.turnId, msOf(now)],
+        <Object?>[
+          request.requestId,
+          request.storyId,
+          request.payloadHash,
+          request.turnId,
+          msOf(now)
+        ],
       );
 
       // 6. Mark the turn committed inside the same transaction. Doing it in a
@@ -251,7 +272,15 @@ class TurnDao {
       db.db.execute(
         'INSERT INTO branches(id, story_id, name, parent_branch_id, fork_message_id, head_version, '
         'head_message_id, is_main, archived, created_at) VALUES(?, ?, ?, ?, ?, 0, ?, 0, 0, ?)',
-        <Object?>[created.id, source.storyId, name, source.id, fromMessageId, fromMessageId, msOf(now)],
+        <Object?>[
+          created.id,
+          source.storyId,
+          name,
+          source.id,
+          fromMessageId,
+          fromMessageId,
+          msOf(now)
+        ],
       );
 
       // Copy transcript rows, remapping seq to stay dense in the new branch.
@@ -303,6 +332,82 @@ class TurnDao {
           createdAt: now,
         );
       }
+      // Restore variables as they stood at fromSeq (not later head state).
+      Map<String, Object?> initialForkVars = <String, Object?>{
+        for (final Map<String, Object?> v in db.query(
+          'SELECT name, value_json FROM branch_variables WHERE branch_id = ?',
+          <Object?>[source.id],
+        ))
+          v['name']! as String: _decodeVar(v['value_json']),
+      };
+      final Map<String, Object?>? anchorVarSnap = db.queryOne(
+        'SELECT variables_json FROM branch_variable_snapshots '
+        'WHERE branch_id = ? AND seq_anchor <= ? '
+        'ORDER BY seq_anchor DESC, created_at DESC, rowid DESC LIMIT 1',
+        <Object?>[source.id, fromSeq],
+      );
+      if (anchorVarSnap?['variables_json'] is String) {
+        initialForkVars = _decodeVarMap(anchorVarSnap!['variables_json']! as String);
+      }
+      db.db.execute(
+        'DELETE FROM branch_variables WHERE branch_id = ?',
+        <Object?>[created.id],
+      );
+      for (final MapEntry<String, Object?> e in initialForkVars.entries) {
+        db.db.execute(
+          'INSERT INTO branch_variables(branch_id, name, value_json, updated_at) '
+          'VALUES(?, ?, ?, ?)',
+          <Object?>[created.id, e.key, jsonEncode(e.value), msOf(now)],
+        );
+      }
+      for (final Map<String, Object?> event in db.query(
+        'SELECT * FROM progress_events WHERE branch_id = ? AND seq_anchor <= ? '
+        'ORDER BY seq_anchor ASC, created_at ASC',
+        <Object?>[source.id, fromSeq],
+      )) {
+        db.db.execute(
+          'INSERT INTO progress_events(id, story_id, branch_id, seq_anchor, version_anchor, turn_id, '
+          'kind, payload_json, inverse_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          <Object?>[
+            newId(),
+            created.storyId,
+            created.id,
+            event['seq_anchor'],
+            event['version_anchor'],
+            event['turn_id'],
+            event['kind'],
+            event['payload_json'],
+            event['inverse_json'],
+            event['created_at'],
+          ],
+        );
+      }
+      for (final Map<String, Object?> snap in db.query(
+        'SELECT * FROM branch_variable_snapshots WHERE branch_id = ? AND seq_anchor <= ? '
+        'ORDER BY seq_anchor ASC, created_at ASC',
+        <Object?>[source.id, fromSeq],
+      )) {
+        db.db.execute(
+          'INSERT INTO branch_variable_snapshots(id, branch_id, seq_anchor, version_anchor, turn_id, '
+          'variables_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)',
+          <Object?>[
+            newId(),
+            created.id,
+            snap['seq_anchor'],
+            snap['version_anchor'],
+            snap['turn_id'],
+            snap['variables_json'],
+            snap['created_at'],
+          ],
+        );
+      }
+      final Map<String, Object?> forkVars = initialForkVars;
+      db.db.execute(
+        'INSERT INTO branch_variable_snapshots(id, branch_id, seq_anchor, version_anchor, turn_id, '
+        'variables_json, created_at) VALUES(?, ?, ?, ?, NULL, ?, ?)',
+        <Object?>[newId(), created.id, seq, seq, jsonEncode(forkVars), msOf(now)],
+      );
+
       db.db.execute(
         'UPDATE branches SET head_version = ?, head_message_id = ? WHERE id = ?',
         <Object?>[seq, lastCopiedId, created.id],
@@ -317,6 +422,27 @@ class TurnDao {
 
 /// Narrow write interfaces so the commit path cannot accidentally read state
 /// through a different connection.
+Object? _decodeVar(Object? raw) {
+  if (raw is! String) return null;
+  try {
+    return jsonDecode(raw);
+  } on FormatException {
+    return null;
+  }
+}
+
+Map<String, Object?> _decodeVarMap(String raw) {
+  try {
+    final Object? decoded = jsonDecode(raw);
+    if (decoded is Map) {
+      return decoded.map((Object? k, Object? v) => MapEntry('$k', v));
+    }
+  } on FormatException {
+    // Fall through to empty variables.
+  }
+  return <String, Object?>{};
+}
+
 abstract class MessageTransactionWriter {
   void writeMessages(List<Message> messages);
 }

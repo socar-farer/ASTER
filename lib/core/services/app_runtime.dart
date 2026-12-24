@@ -13,6 +13,8 @@ import '../failures.dart';
 import '../ids.dart' as ids;
 import '../logger.dart';
 import '../persistence/art_dao.dart';
+import '../persistence/auxiliary_dao.dart';
+import '../persistence/beat_dao.dart';
 import '../persistence/character_proposals_dao.dart';
 import '../persistence/database.dart';
 import '../persistence/image_tasks_dao.dart';
@@ -24,6 +26,7 @@ import '../persistence/narrative_dao.dart';
 import '../persistence/outline_dao.dart';
 import '../persistence/plugins_dao.dart';
 import '../persistence/presets_dao.dart';
+import '../persistence/progress_dao.dart';
 import '../persistence/providers_dao.dart';
 import '../persistence/state_dao.dart';
 import '../persistence/stories_dao.dart';
@@ -79,6 +82,9 @@ class AppRuntime {
     required this.plugins,
     required this.imageTasks,
     required this.derived,
+    required this.beats,
+    required this.progress,
+    required this.auxiliary,
     required this.settings,
     required this.auth,
     required this.compiler,
@@ -120,6 +126,9 @@ class AppRuntime {
   final PluginDao plugins;
   final ImageTaskDao imageTasks;
   final DerivedDao derived;
+  final BeatDao beats;
+  final ProgressDao progress;
+  final AuxiliaryDao auxiliary;
   final SettingsDao settings;
   final AuthorizationService auth;
   final ContextCompiler compiler;
@@ -134,8 +143,7 @@ class AppRuntime {
 
   late final ArtService artService = ArtService(this);
   late final ImageTaskService imageTaskService = ImageTaskService(this);
-  late final AutoImagePromptService autoImagePromptService =
-      AutoImagePromptService(this);
+  late final AutoImagePromptService autoImagePromptService = AutoImagePromptService(this);
   late final PluginManager pluginManager = PluginManager(this, rootDir: pluginRoot);
   late final OutlineService outlineService = OutlineService(this);
   late final ModelRouter modelRouter = ModelRouter(this);
@@ -221,14 +229,17 @@ class AppRuntime {
       plugins: PluginDao(db),
       imageTasks: ImageTaskDao(db),
       derived: DerivedDao(db),
+      beats: BeatDao(db),
+      progress: ProgressDao(db),
+      auxiliary: AuxiliaryDao(db),
       settings: SettingsDao(db),
       auth: AuthorizationService(
         providerDao,
         // "Advanced privacy" opt-in: when on, nothing leaves the device without
         // an explicit per-category grant.
         strictByDefault: () =>
-            db.queryOne('SELECT value FROM app_meta WHERE key = ?', <Object?>['privacy.strict'])
-                ?['value'] ==
+            db.queryOne('SELECT value FROM app_meta WHERE key = ?', <Object?>['privacy.strict'])?[
+                'value'] ==
             '1',
       ),
       compiler: compiler,
@@ -329,10 +340,7 @@ class AppRuntime {
       final ProviderProfile? bound = providers.byId(settings.providerId!);
       // A disabled or image-only binding must fall back like an unset one,
       // instead of sending the turn to a provider the player switched off.
-      if (bound != null &&
-          bound.enabled &&
-          bound.kind.isTextKind &&
-          bound.capabilities.text) {
+      if (bound != null && bound.enabled && bound.kind.isTextKind && bound.capabilities.text) {
         chosen = bound;
       }
     }

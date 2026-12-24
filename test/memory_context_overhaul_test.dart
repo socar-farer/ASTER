@@ -24,6 +24,7 @@ import 'package:aster_rp/core/domain/turn.dart';
 import 'package:aster_rp/core/domain/world.dart';
 import 'package:aster_rp/core/persistence/database.dart';
 import 'package:aster_rp/core/persistence/memory_dao.dart';
+import 'package:aster_rp/core/persistence/schema.dart';
 import 'package:aster_rp/core/services/app_runtime.dart';
 import 'package:aster_rp/core/services/backup_restore_service.dart';
 import 'package:aster_rp/core/services/backup_service.dart';
@@ -78,8 +79,7 @@ class _Adapter implements TextAdapter {
   @override
   Future<GenerationResult> complete(GenerationRequest request) async {
     completeCalls += 1;
-    final bool isSummary =
-        request.messages.any((ChatMessage m) => m.content.contains('记忆整理员'));
+    final bool isSummary = request.messages.any((ChatMessage m) => m.content.contains('记忆整理员'));
     return GenerationResult(
       text: isSummary ? summaryJson : narrative,
       usage: const TokenUsage(promptTokens: 100, completionTokens: 50),
@@ -99,8 +99,8 @@ class _Adapter implements TextAdapter {
 final DateTime _t0 = DateTime.utc(2026, 12, 1, 9);
 
 class _H {
-  _H(this.db, this.rt, this.adapter, this.storyId, this.branchId, this.worldId,
-      this.characterId, this.providerId);
+  _H(this.db, this.rt, this.adapter, this.storyId, this.branchId, this.worldId, this.characterId,
+      this.providerId);
 
   final AppDatabase db;
   final AppRuntime rt;
@@ -211,7 +211,7 @@ void main() {
   test('schema v9 是 additive 迁移：新增列与索引存在，旧数据仍可读', () {
     final AppDatabase db = AppDatabase.inMemory();
     addTearDown(db.close);
-    expect(db.schemaVersion, 10);
+    expect(db.schemaVersion, kSchemaVersion);
     Set<String> columns(String table) => db
         .query('PRAGMA table_info($table)')
         .map<String>((Map<String, Object?> r) => r['name']! as String)
@@ -232,9 +232,8 @@ void main() {
     final StorySession s = h.session();
     final Character linhe = h.rt.worlds.characters(h.worldId).first;
     await s.send('我推门进去。', speaker: linhe).drain<void>();
-    final List<MemoryRecord> immediates = h.rt.memory
-        .all(h.storyId, layer: MemoryLayer.immediate)
-        .toList();
+    final List<MemoryRecord> immediates =
+        h.rt.memory.all(h.storyId, layer: MemoryLayer.immediate).toList();
     expect(immediates.length, 1);
     expect(immediates.first.content, contains('沈默：我推门进去。'));
     expect(immediates.first.content, contains('林合：'));
@@ -242,7 +241,8 @@ void main() {
     expect(immediates.first.fromSeq, 1);
     expect(immediates.first.toSeq, 2);
 
-    final Message reply = s.recent(limit: 10).firstWhere((Message m) => m.role == MessageRole.character);
+    final Message reply =
+        s.recent(limit: 10).firstWhere((Message m) => m.role == MessageRole.character);
     final Message user = s.recent(limit: 10).firstWhere((Message m) => m.role == MessageRole.user);
     final MemoryService service = MemoryService(h.rt);
     for (int i = 0; i < 3; i += 1) {
@@ -345,8 +345,8 @@ void main() {
     );
     expect(result.selected.map((MemoryRecord m) => m.id), contains(relevant.id));
     expect(result.selected.map((MemoryRecord m) => m.id), isNot(contains(irrelevant.id)));
-    final RecallDiagnostic skipped = result.diagnostics
-        .firstWhere((RecallDiagnostic d) => d.record.id == irrelevant.id);
+    final RecallDiagnostic skipped =
+        result.diagnostics.firstWhere((RecallDiagnostic d) => d.record.id == irrelevant.id);
     expect(skipped.selected, isFalse);
     expect(skipped.reason, 'below_relevance_threshold');
   });
@@ -571,14 +571,15 @@ void main() {
     expect(systems.last.content, contains('仓库门锁刚被换过'));
     expect(systems.last.content, contains('场景摘要'));
     // transcript 与 player input 仍在摘要之前/之后正确排列
-    final int playerIndex = compiled.messages.lastIndexWhere((PromptMessage m) =>
-        m.role == 'user' && m.content.contains('我盯着门锁看'));
-    final int tailIndex = compiled.messages.lastIndexWhere((PromptMessage m) =>
-        m.role == 'system' && m.content.contains('仓库门锁刚被换过'));
+    final int playerIndex = compiled.messages
+        .lastIndexWhere((PromptMessage m) => m.role == 'user' && m.content.contains('我盯着门锁看'));
+    final int tailIndex = compiled.messages
+        .lastIndexWhere((PromptMessage m) => m.role == 'system' && m.content.contains('仓库门锁刚被换过'));
     expect(tailIndex, lessThan(playerIndex));
     expect(compiled.trace.entries.any((TraceEntry e) => e.source == 'mem.canon'), isTrue);
     expect(
-      compiled.trace.entries.any((TraceEntry e) => e.source == 'mem.scene' && e.decision == BlockDecision.kept),
+      compiled.trace.entries
+          .any((TraceEntry e) => e.source == 'mem.scene' && e.decision == BlockDecision.kept),
       isTrue,
     );
   });
@@ -615,10 +616,11 @@ void main() {
     final GenerationTrace trace =
         GenerationTrace.fromJson((jsonDecode(turn.traceJson) as Map).cast<String, Object?>());
     expect(trace.budgetTokens, greaterThan(6000), reason: 'auto 模式应跟随 32000 窗口而非 6000 默认值');
-    expect(trace.entries.any((TraceEntry e) => e.candidateKind == 'memory' && e.reason != null), isTrue);
+    expect(trace.entries.any((TraceEntry e) => e.candidateKind == 'memory' && e.reason != null),
+        isTrue);
     expect(
-      trace.entries.any((TraceEntry e) =>
-          e.source.startsWith('lore.scan:') && e.reason == 'probability_miss'),
+      trace.entries.any(
+          (TraceEntry e) => e.source.startsWith('lore.scan:') && e.reason == 'probability_miss'),
       isTrue,
     );
   });
@@ -761,8 +763,7 @@ void main() {
     expect(restoredShared.first.sourceStoryId, restored.id);
     expect(shared.meta['why'], '旧案');
 
-    final List<KnowledgeEntry> knowledge =
-        rt2.knowledge.forCharacter(restored.id, restoredChar.id);
+    final List<KnowledgeEntry> knowledge = rt2.knowledge.forCharacter(restored.id, restoredChar.id);
     expect(knowledge.length, 1);
     expect(knowledge.first.secret, isTrue);
     final List<NarrativeThread> threads = rt2.narrative.threads(

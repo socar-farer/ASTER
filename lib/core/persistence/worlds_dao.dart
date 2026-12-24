@@ -12,7 +12,8 @@ class WorldDao {
   // ------------------------------------------------------------------ worlds
 
   World? byId(String id) {
-    final Map<String, Object?>? row = db.queryOne('SELECT * FROM worlds WHERE id = ?', <Object?>[id]);
+    final Map<String, Object?>? row =
+        db.queryOne('SELECT * FROM worlds WHERE id = ?', <Object?>[id]);
     return row == null ? null : World.fromRow(row);
   }
 
@@ -99,6 +100,16 @@ class WorldDao {
         db.db.execute('DELETE FROM art_refs WHERE owner_id IN ($marks) OR owner_id LIKE ?',
             <Object?>[...storyIds, '$worldId%']);
         db.db.execute('DELETE FROM lore_entries WHERE story_id IN ($marks)', storyIds);
+        db.db.execute(
+          'DELETE FROM turn_post_commit_tasks WHERE turn_id IN '
+          '(SELECT id FROM turns WHERE story_id IN ($marks)) OR turn_id IN '
+          '(SELECT id FROM turn_beats WHERE story_id IN ($marks))',
+          <Object?>[...storyIds, ...storyIds],
+        );
+        db.db.execute(
+          'DELETE FROM banned_phrases WHERE story_id IN ($marks) OR scope_id IN ($marks)',
+          <Object?>[...storyIds, ...storyIds],
+        );
         if (db.scalarInt("SELECT count(*) FROM sqlite_master WHERE name = 'messages_fts'") > 0) {
           db.db.execute('DELETE FROM messages_fts WHERE story_id IN ($marks)', storyIds);
         }
@@ -110,8 +121,8 @@ class WorldDao {
       )) {
         db.db.execute('DELETE FROM art_refs WHERE owner_id = ?', <Object?>[row['id']]);
       }
-      db.db.execute('DELETE FROM art_refs WHERE kind = ? AND owner_id = ?',
-          <Object?>['worldCover', worldId]);
+      db.db.execute(
+          'DELETE FROM art_refs WHERE kind = ? AND owner_id = ?', <Object?>['worldCover', worldId]);
       db.db.execute('DELETE FROM worlds WHERE id = ?', <Object?>[worldId]);
     });
   }
@@ -188,7 +199,8 @@ class WorldDao {
   }
 
   Character? characterById(String id) {
-    final Map<String, Object?>? row = db.queryOne('SELECT * FROM characters WHERE id = ?', <Object?>[id]);
+    final Map<String, Object?>? row =
+        db.queryOne('SELECT * FROM characters WHERE id = ?', <Object?>[id]);
     return row == null ? null : Character.fromRow(row);
   }
 
@@ -197,8 +209,8 @@ class WorldDao {
     db.db.execute(
       'INSERT INTO characters(id, world_id, name, role, persona, speech_style, appearance, background, '
       'goals, forbidden, sort_order, is_narrator, status, avatar_path, speech_examples, theme_color, '
-      'identity_id, importance, aliases, extra) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'identity_id, importance, aliases, extra, card_json) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(id) DO UPDATE SET name = excluded.name, role = excluded.role, '
       'persona = excluded.persona, speech_style = excluded.speech_style, '
       'appearance = excluded.appearance, background = excluded.background, goals = excluded.goals, '
@@ -206,7 +218,8 @@ class WorldDao {
       'is_narrator = excluded.is_narrator, status = excluded.status, '
       'avatar_path = excluded.avatar_path, speech_examples = excluded.speech_examples, '
       'theme_color = excluded.theme_color, identity_id = excluded.identity_id, '
-      'importance = excluded.importance, aliases = excluded.aliases, extra = excluded.extra',
+      'importance = excluded.importance, aliases = excluded.aliases, extra = excluded.extra, '
+      'card_json = excluded.card_json',
       <Object?>[
         r['id'],
         r['world_id'],
@@ -228,6 +241,7 @@ class WorldDao {
         r['importance'],
         r['aliases'],
         r['extra'],
+        r['card_json'],
       ],
     );
   }
@@ -262,7 +276,8 @@ class WorldDao {
 
   void unlinkIdentity(String characterId) {
     db.db.execute('UPDATE characters SET identity_id = NULL WHERE id = ?', <Object?>[characterId]);
-    db.db.execute('DELETE FROM character_links WHERE source_character_id = ?', <Object?>[characterId]);
+    db.db.execute(
+        'DELETE FROM character_links WHERE source_character_id = ?', <Object?>[characterId]);
   }
 
   /// All characters that share [memoryKey] (a character id or a linked global
@@ -351,7 +366,8 @@ class WorldDao {
   }
 
   Persona? personaById(String id) {
-    final Map<String, Object?>? row = db.queryOne('SELECT * FROM personas WHERE id = ?', <Object?>[id]);
+    final Map<String, Object?>? row =
+        db.queryOne('SELECT * FROM personas WHERE id = ?', <Object?>[id]);
     return row == null ? null : Persona.fromRow(row);
   }
 
@@ -434,8 +450,8 @@ class WorldDao {
       'INSERT INTO lore_entries(id, world_id, story_id, title, content, keys, secondary_keys, '
       'priority, enabled, constant, case_sensitive, probability, position, depth, recursive, '
       'insertion_order, selective, selective_logic, match_whole_words, character_id, '
-      'source_kind, source_ref) '
-      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'source_kind, source_ref, use_regex, injection_role, budget_protected) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(id) DO UPDATE SET world_id = excluded.world_id, story_id = excluded.story_id, '
       'title = excluded.title, content = excluded.content, keys = excluded.keys, '
       'secondary_keys = excluded.secondary_keys, '
@@ -445,7 +461,8 @@ class WorldDao {
       'insertion_order = excluded.insertion_order, selective = excluded.selective, '
       'selective_logic = excluded.selective_logic, match_whole_words = excluded.match_whole_words, '
       'character_id = excluded.character_id, source_kind = excluded.source_kind, '
-      'source_ref = excluded.source_ref',
+      'source_ref = excluded.source_ref, use_regex = excluded.use_regex, '
+      'injection_role = excluded.injection_role, budget_protected = excluded.budget_protected',
       <Object?>[
         r['id'],
         r['world_id'],
@@ -469,6 +486,9 @@ class WorldDao {
         r['character_id'],
         r['source_kind'],
         r['source_ref'],
+        r['use_regex'],
+        r['injection_role'],
+        r['budget_protected'],
       ],
     );
   }

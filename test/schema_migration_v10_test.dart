@@ -51,29 +51,33 @@ void main() {
     if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
   });
 
-  test('v9 老库升级到 v10：旧行保留、新表/列存在且默认值正确', () {
+  test('v9 老库沿迁移链经过 v10 升到最新：旧行保留、v10 表/列存在且默认值正确', () {
     final String path = _createV9Database(tempDir);
     final AppDatabase db = AppDatabase.open(path);
     addTearDown(db.close);
-    expect(db.schemaVersion, 10);
-    expect(db.db.userVersion, 10);
+    // AppDatabase.open 会连续执行 v10 及后续迁移；此处验证完整升级链包含 v10，
+    // 且当前版本为最新 kSchemaVersion，v10 引入的结构与数据仍在。
+    expect(db.schemaVersion, kSchemaVersion);
+    expect(db.db.userVersion, kSchemaVersion);
 
     Set<String> columns(String table) => db
         .query('PRAGMA table_info($table)')
         .map<String>((Map<String, Object?> r) => r['name']! as String)
         .toSet();
-    expect(columns('character_proposals'), containsAll(<String>[
-      'id',
-      'story_id',
-      'branch_id',
-      'turn_id',
-      'message_id',
-      'payload_json',
-      'status',
-      'character_id',
-      'created_at',
-      'resolved_at',
-    ]));
+    expect(
+        columns('character_proposals'),
+        containsAll(<String>[
+          'id',
+          'story_id',
+          'branch_id',
+          'turn_id',
+          'message_id',
+          'payload_json',
+          'status',
+          'character_id',
+          'created_at',
+          'resolved_at',
+        ]));
     expect(columns('outline_nodes'), containsAll(<String>['world_ref', 'source']));
     expect(columns('turns'), containsAll(<String>['ttft_ms', 'total_ms']));
 
@@ -102,7 +106,8 @@ void main() {
     );
     db.db.execute('DELETE FROM stories WHERE id = ?', <Object?>['story-1']);
     expect(
-      db.scalarInt('SELECT count(*) FROM character_proposals WHERE story_id = ?', <Object?>['story-1']),
+      db.scalarInt(
+          'SELECT count(*) FROM character_proposals WHERE story_id = ?', <Object?>['story-1']),
       0,
     );
   });

@@ -109,7 +109,8 @@ class StatusBarItem {
     // after substituting a placeholder so templates survive a JSON round-trip.
     final String probe = normalizePath(path.replaceAll('{characterId}', 'placeholder'));
     if (validatePath(probe) != null) return null;
-    double? optNum(Object? v) => v is num ? v.toDouble() : (v is String ? double.tryParse(v) : null);
+    double? optNum(Object? v) =>
+        v is num ? v.toDouble() : (v is String ? double.tryParse(v) : null);
     final List<String> options = raw['options'] is List
         ? (raw['options']! as List)
             .map((Object? e) => e?.toString().trim() ?? '')
@@ -233,6 +234,29 @@ class StorySettings {
     this.fallbackProviderId,
     this.fallbackModelId,
     this.dailyTokenBudget = 0,
+    this.promptMode = PromptMode.asterEnhanced,
+    this.activePresetId,
+    this.autoSwitchNewSwipe = true,
+    this.extraBody = const <String, Object?>{},
+    this.reasoningEffort,
+    this.primaryCharacterId,
+    this.pinnedSpeakerId,
+    this.povCharacterId,
+    this.outlineCompliance = 'guided',
+    this.outlineAdvanced = const <String, Object?>{
+      'autoCompleteLowRisk': false,
+      'remindOnOverdue': true,
+      'rhythmHintEnabled': true,
+    },
+    this.pacingStyle = 'balanced',
+    this.bannedPhraseScope = 'story',
+    this.suggestionsMode = 'auto',
+    this.stateCardMappings = const <Json>[],
+    this.cardSystemPromptMode = 'mergeWithMain',
+    this.authorNoteRole = 'system',
+    this.authorNoteDepth = 4,
+    this.prefillPolicy = 'mapAssistant',
+    this.extraSettings = const <String, Object?>{},
   });
 
   final int maxContextTokens;
@@ -382,6 +406,33 @@ class StorySettings {
   /// Exceeding it fails the turn loudly instead of silently stopping.
   final int dailyTokenBudget;
 
+  /// Prompt assembly mode; [PromptMode.asterEnhanced] preserves existing prompts.
+  final PromptMode promptMode;
+  final String? activePresetId;
+  final bool autoSwitchNewSwipe;
+  final Json extraBody;
+  final String? reasoningEffort;
+  final String? primaryCharacterId;
+  final String? pinnedSpeakerId;
+  final String? povCharacterId;
+  final String outlineCompliance;
+  final Json outlineAdvanced;
+  final String pacingStyle;
+  final String bannedPhraseScope;
+  final String suggestionsMode;
+
+  /// Custom status-card mappings. Kept here in `stories.settings` JSON instead of
+  /// a dedicated table so mappings share the story's settings lifecycle.
+  final List<Json> stateCardMappings;
+
+  final String cardSystemPromptMode;
+  final String authorNoteRole;
+  final int authorNoteDepth;
+  final String prefillPolicy;
+
+  /// Unknown JSON keys preserved verbatim so newer settings round-trip.
+  final Json extraSettings;
+
   double get effectiveTranscriptReserveRatio => transcriptReserveRatio.clamp(0.0, 0.8).toDouble();
 
   static const StorySettings defaults = StorySettings();
@@ -450,6 +501,30 @@ class StorySettings {
     bool clearFallbackProvider = false,
     bool clearFallbackModel = false,
     int? dailyTokenBudget,
+    PromptMode? promptMode,
+    String? activePresetId,
+    bool clearActivePresetId = false,
+    bool? autoSwitchNewSwipe,
+    Json? extraBody,
+    String? reasoningEffort,
+    bool clearReasoningEffort = false,
+    String? primaryCharacterId,
+    bool clearPrimaryCharacterId = false,
+    String? pinnedSpeakerId,
+    bool clearPinnedSpeakerId = false,
+    String? povCharacterId,
+    bool clearPovCharacterId = false,
+    String? outlineCompliance,
+    Json? outlineAdvanced,
+    String? pacingStyle,
+    String? bannedPhraseScope,
+    String? suggestionsMode,
+    List<Json>? stateCardMappings,
+    String? cardSystemPromptMode,
+    String? authorNoteRole,
+    int? authorNoteDepth,
+    String? prefillPolicy,
+    Json? extraSettings,
   }) {
     return StorySettings(
       maxContextTokens: maxContextTokens ?? this.maxContextTokens,
@@ -467,21 +542,22 @@ class StorySettings {
       autoImagePrompt: autoImagePrompt ?? this.autoImagePrompt,
       streamingEnabled: streamingEnabled ?? this.streamingEnabled,
       styleProfileId: styleProfileId ?? this.styleProfileId,
-      narratorCharacterId: clearNarratorCharacter
-          ? null
-          : (narratorCharacterId ?? this.narratorCharacterId),
+      narratorCharacterId:
+          clearNarratorCharacter ? null : (narratorCharacterId ?? this.narratorCharacterId),
       stateWriteMode: stateWriteMode ?? this.stateWriteMode,
       regexEnabled: regexEnabled ?? this.regexEnabled,
       lorebookScanDepth: lorebookScanDepth ?? this.lorebookScanDepth,
       providerId: clearProviderId ? null : (providerId ?? this.providerId),
       modelId: clearModelId ? null : (modelId ?? this.modelId),
-      chatBackgroundPath: clearChatBackground ? null : (chatBackgroundPath ?? this.chatBackgroundPath),
+      chatBackgroundPath:
+          clearChatBackground ? null : (chatBackgroundPath ?? this.chatBackgroundPath),
       chatBackgroundOpacity: chatBackgroundOpacity ?? this.chatBackgroundOpacity,
       frequencyPenalty: frequencyPenalty ?? this.frequencyPenalty,
       presencePenalty: presencePenalty ?? this.presencePenalty,
       minP: minP ?? this.minP,
       stopSequences: stopSequences ?? this.stopSequences,
-      utilityProviderId: clearUtilityProvider ? null : (utilityProviderId ?? this.utilityProviderId),
+      utilityProviderId:
+          clearUtilityProvider ? null : (utilityProviderId ?? this.utilityProviderId),
       utilityModelId: clearUtilityProvider || clearUtilityModelId
           ? null
           : (utilityModelId ?? this.utilityModelId),
@@ -508,13 +584,35 @@ class StorySettings {
       enableCritic: enableCritic ?? this.enableCritic,
       enableDirector: enableDirector ?? this.enableDirector,
       contextLayoutMode: contextLayoutMode ?? this.contextLayoutMode,
-      fallbackProviderId: clearFallbackProvider ? null : (fallbackProviderId ?? this.fallbackProviderId),
+      fallbackProviderId:
+          clearFallbackProvider ? null : (fallbackProviderId ?? this.fallbackProviderId),
       fallbackModelId: clearFallbackModel ? null : (fallbackModelId ?? this.fallbackModelId),
       dailyTokenBudget: (dailyTokenBudget ?? this.dailyTokenBudget).clamp(0, 100000000),
+      promptMode: promptMode ?? this.promptMode,
+      activePresetId: clearActivePresetId ? null : (activePresetId ?? this.activePresetId),
+      autoSwitchNewSwipe: autoSwitchNewSwipe ?? this.autoSwitchNewSwipe,
+      extraBody: extraBody ?? this.extraBody,
+      reasoningEffort: clearReasoningEffort ? null : (reasoningEffort ?? this.reasoningEffort),
+      primaryCharacterId:
+          clearPrimaryCharacterId ? null : (primaryCharacterId ?? this.primaryCharacterId),
+      pinnedSpeakerId: clearPinnedSpeakerId ? null : (pinnedSpeakerId ?? this.pinnedSpeakerId),
+      povCharacterId: clearPovCharacterId ? null : (povCharacterId ?? this.povCharacterId),
+      outlineCompliance: outlineCompliance ?? this.outlineCompliance,
+      outlineAdvanced: outlineAdvanced ?? this.outlineAdvanced,
+      pacingStyle: pacingStyle ?? this.pacingStyle,
+      bannedPhraseScope: bannedPhraseScope ?? this.bannedPhraseScope,
+      suggestionsMode: suggestionsMode ?? this.suggestionsMode,
+      stateCardMappings: stateCardMappings ?? this.stateCardMappings,
+      cardSystemPromptMode: cardSystemPromptMode ?? this.cardSystemPromptMode,
+      authorNoteRole: authorNoteRole ?? this.authorNoteRole,
+      authorNoteDepth: authorNoteDepth ?? this.authorNoteDepth,
+      prefillPolicy: prefillPolicy ?? this.prefillPolicy,
+      extraSettings: extraSettings ?? this.extraSettings,
     );
   }
 
   Json toJson() => <String, Object?>{
+        ...extraSettings,
         'maxContextTokens': maxContextTokens,
         'reservedOutputTokens': reservedOutputTokens,
         'temperature': temperature,
@@ -554,7 +652,8 @@ class StorySettings {
         'pacing': pacing,
         'groupMaxSpeakers': groupMaxSpeakers,
         'statusBarEnabled': statusBarEnabled,
-        'statusBarItems': statusBarItems.map((StatusBarItem e) => e.toJson()).toList(growable: false),
+        'statusBarItems':
+            statusBarItems.map((StatusBarItem e) => e.toJson()).toList(growable: false),
         'statusBarItemsCustomized': statusBarItemsCustomized,
         'contextMode': contextMode.name,
         'transcriptReserveRatio': transcriptReserveRatio,
@@ -570,20 +669,118 @@ class StorySettings {
         'fallbackProviderId': fallbackProviderId,
         'fallbackModelId': fallbackModelId,
         'dailyTokenBudget': dailyTokenBudget,
+        'promptMode': promptMode.name,
+        'activePresetId': activePresetId,
+        'autoSwitchNewSwipe': autoSwitchNewSwipe,
+        'extraBody': extraBody,
+        'reasoningEffort': reasoningEffort,
+        'primaryCharacterId': primaryCharacterId,
+        'pinnedSpeakerId': pinnedSpeakerId,
+        'povCharacterId': povCharacterId,
+        'outlineCompliance': outlineCompliance,
+        'outlineAdvanced': outlineAdvanced,
+        'pacingStyle': pacingStyle,
+        'bannedPhraseScope': bannedPhraseScope,
+        'suggestionsMode': suggestionsMode,
+        'stateCardMappings': stateCardMappings,
+        'cardSystemPromptMode': cardSystemPromptMode,
+        'authorNoteRole': authorNoteRole,
+        'authorNoteDepth': authorNoteDepth,
+        'prefillPolicy': prefillPolicy,
       };
+
+  static const Set<String> _knownSettingKeys = <String>{
+    'maxContextTokens',
+    'reservedOutputTokens',
+    'temperature',
+    'topP',
+    'maxOutputTokens',
+    'suggestionsEnabled',
+    'suggestionCount',
+    'autoContinue',
+    'narratorVoice',
+    'memoryRecallLimit',
+    'summarizeEveryTurns',
+    'allowModelStateWrites',
+    'autoImagePrompt',
+    'streamingEnabled',
+    'styleProfileId',
+    'narratorCharacterId',
+    'stateWriteMode',
+    'regexEnabled',
+    'lorebookScanDepth',
+    'providerId',
+    'modelId',
+    'chatBackgroundPath',
+    'chatBackgroundOpacity',
+    'frequencyPenalty',
+    'presencePenalty',
+    'minP',
+    'stopSequences',
+    'utilityProviderId',
+    'utilityModelId',
+    'useUtilityModel',
+    'greetings',
+    'scrollAvg',
+    'narrationFontScale',
+    'narrationLineHeight',
+    'narrationParagraphSpacing',
+    'readingTheme',
+    'pacing',
+    'groupMaxSpeakers',
+    'statusBarEnabled',
+    'statusBarItems',
+    'statusBarItemsCustomized',
+    'contextMode',
+    'transcriptReserveRatio',
+    'memoryBudgetRatio',
+    'loreBudgetRatio',
+    'pluginBudgetRatio',
+    'awayCharacterIds',
+    'lorebookScanState',
+    'characterIntakeMode',
+    'enableCritic',
+    'enableDirector',
+    'contextLayoutMode',
+    'fallbackProviderId',
+    'fallbackModelId',
+    'dailyTokenBudget',
+    'promptMode',
+    'activePresetId',
+    'autoSwitchNewSwipe',
+    'extraBody',
+    'reasoningEffort',
+    'primaryCharacterId',
+    'pinnedSpeakerId',
+    'povCharacterId',
+    'outlineCompliance',
+    'outlineAdvanced',
+    'pacingStyle',
+    'bannedPhraseScope',
+    'suggestionsMode',
+    'stateCardMappings',
+    'cardSystemPromptMode',
+    'authorNoteRole',
+    'authorNoteDepth',
+    'prefillPolicy',
+  };
 
   static StorySettings fromJson(Json j) {
     if (j.isEmpty) return defaults;
     final StorySettings d = defaults;
+    final Map<String, Object?> extra = <String, Object?>{
+      for (final MapEntry<String, Object?> e in j.entries)
+        if (!_knownSettingKeys.contains(e.key)) e.key: e.value,
+    };
     return StorySettings(
       maxContextTokens: intOr(j['maxContextTokens'], d.maxContextTokens),
       reservedOutputTokens: intOr(j['reservedOutputTokens'], d.reservedOutputTokens),
-      temperature: ((j['temperature'] as num?)?.toDouble() ?? d.temperature)
-          .clamp(0.0, 2.0)
-          .toDouble(),
+      temperature:
+          ((j['temperature'] as num?)?.toDouble() ?? d.temperature).clamp(0.0, 2.0).toDouble(),
       topP: ((j['topP'] as num?)?.toDouble() ?? d.topP).clamp(0.0, 1.0).toDouble(),
       maxOutputTokens: intOr(j['maxOutputTokens'], d.maxOutputTokens).clamp(16, 32000),
-      suggestionsEnabled: j['suggestionsEnabled'] is bool ? j['suggestionsEnabled']! as bool : d.suggestionsEnabled,
+      suggestionsEnabled:
+          j['suggestionsEnabled'] is bool ? j['suggestionsEnabled']! as bool : d.suggestionsEnabled,
       suggestionCount: intOr(j['suggestionCount'], d.suggestionCount).clamp(1, 4),
       autoContinue: j['autoContinue'] is bool ? j['autoContinue']! as bool : d.autoContinue,
       narratorVoice: NarratorVoice.values.firstWhere(
@@ -592,10 +789,13 @@ class StorySettings {
       ),
       memoryRecallLimit: intOr(j['memoryRecallLimit'], d.memoryRecallLimit),
       summarizeEveryTurns: intOr(j['summarizeEveryTurns'], d.summarizeEveryTurns),
-      allowModelStateWrites:
-          j['allowModelStateWrites'] is bool ? j['allowModelStateWrites']! as bool : d.allowModelStateWrites,
-      autoImagePrompt: j['autoImagePrompt'] is bool ? j['autoImagePrompt']! as bool : d.autoImagePrompt,
-      streamingEnabled: j['streamingEnabled'] is bool ? j['streamingEnabled']! as bool : d.streamingEnabled,
+      allowModelStateWrites: j['allowModelStateWrites'] is bool
+          ? j['allowModelStateWrites']! as bool
+          : d.allowModelStateWrites,
+      autoImagePrompt:
+          j['autoImagePrompt'] is bool ? j['autoImagePrompt']! as bool : d.autoImagePrompt,
+      streamingEnabled:
+          j['streamingEnabled'] is bool ? j['streamingEnabled']! as bool : d.streamingEnabled,
       styleProfileId: strOrNull(j['styleProfileId']),
       narratorCharacterId: strOrNull(j['narratorCharacterId']),
       stateWriteMode: StateWriteMode.values.firstWhere(
@@ -607,9 +807,10 @@ class StorySettings {
       providerId: strOrNull(j['providerId']),
       modelId: strOrNull(j['modelId']),
       chatBackgroundPath: strOrNull(j['chatBackgroundPath']),
-      chatBackgroundOpacity: ((j['chatBackgroundOpacity'] as num?)?.toDouble() ?? d.chatBackgroundOpacity)
-          .clamp(0.0, 1.0)
-          .toDouble(),
+      chatBackgroundOpacity:
+          ((j['chatBackgroundOpacity'] as num?)?.toDouble() ?? d.chatBackgroundOpacity)
+              .clamp(0.0, 1.0)
+              .toDouble(),
       frequencyPenalty: ((j['frequencyPenalty'] as num?)?.toDouble() ?? d.frequencyPenalty)
           .clamp(-2.0, 2.0)
           .toDouble(),
@@ -620,11 +821,13 @@ class StorySettings {
       stopSequences: stringsOf(j['stopSequences']),
       utilityProviderId: strOrNull(j['utilityProviderId']),
       utilityModelId: strOrNull(j['utilityModelId']),
-      useUtilityModel: j['useUtilityModel'] is bool ? j['useUtilityModel']! as bool : d.useUtilityModel,
+      useUtilityModel:
+          j['useUtilityModel'] is bool ? j['useUtilityModel']! as bool : d.useUtilityModel,
       greetings: stringsOf(j['greetings']),
       scrollAvg: j['scrollAvg'] is bool ? j['scrollAvg']! as bool : d.scrollAvg,
-      narrationFontScale:
-          ((j['narrationFontScale'] as num?)?.toDouble() ?? d.narrationFontScale).clamp(0.8, 1.6).toDouble(),
+      narrationFontScale: ((j['narrationFontScale'] as num?)?.toDouble() ?? d.narrationFontScale)
+          .clamp(0.8, 1.6)
+          .toDouble(),
       narrationLineHeight: ((j['narrationLineHeight'] as num?)?.toDouble() ?? d.narrationLineHeight)
           .clamp(1.4, 2.6)
           .toDouble(),
@@ -639,9 +842,8 @@ class StorySettings {
       statusBarEnabled:
           j['statusBarEnabled'] is bool ? j['statusBarEnabled']! as bool : d.statusBarEnabled,
       statusBarItems: _statusBarItemsFromJson(j['statusBarItems']),
-      statusBarItemsCustomized: j['statusBarItemsCustomized'] is bool
-          ? j['statusBarItemsCustomized']! as bool
-          : false,
+      statusBarItemsCustomized:
+          j['statusBarItemsCustomized'] is bool ? j['statusBarItemsCustomized']! as bool : false,
       contextMode: ContextBudgetMode.values.firstWhere(
         (ContextBudgetMode m) => m.name == j['contextMode'],
         orElse: () => d.contextMode,
@@ -675,6 +877,31 @@ class StorySettings {
       fallbackProviderId: strOrNull(j['fallbackProviderId']),
       fallbackModelId: strOrNull(j['fallbackModelId']),
       dailyTokenBudget: intOr(j['dailyTokenBudget'], 0).clamp(0, 100000000),
+      promptMode: PromptMode.values.firstWhere(
+        (PromptMode v) => v.name == j['promptMode'],
+        orElse: () => d.promptMode,
+      ),
+      activePresetId: strOrNull(j['activePresetId']),
+      autoSwitchNewSwipe: _boolSetting(j['autoSwitchNewSwipe'], d.autoSwitchNewSwipe),
+      extraBody: j['extraBody'] is Map ? _mapSetting(j['extraBody']) : d.extraBody,
+      reasoningEffort: strOrNull(j['reasoningEffort']),
+      primaryCharacterId: strOrNull(j['primaryCharacterId']),
+      pinnedSpeakerId: strOrNull(j['pinnedSpeakerId']),
+      povCharacterId: strOrNull(j['povCharacterId']),
+      outlineCompliance: _strSetting(j['outlineCompliance'], d.outlineCompliance),
+      outlineAdvanced:
+          j['outlineAdvanced'] is Map ? _mapSetting(j['outlineAdvanced']) : d.outlineAdvanced,
+      pacingStyle: _strSetting(j['pacingStyle'], d.pacingStyle),
+      bannedPhraseScope: _strSetting(j['bannedPhraseScope'], d.bannedPhraseScope),
+      suggestionsMode: _strSetting(j['suggestionsMode'], d.suggestionsMode),
+      stateCardMappings: j['stateCardMappings'] is List
+          ? _jsonListSetting(j['stateCardMappings'])
+          : d.stateCardMappings,
+      cardSystemPromptMode: _strSetting(j['cardSystemPromptMode'], d.cardSystemPromptMode),
+      authorNoteRole: _strSetting(j['authorNoteRole'], d.authorNoteRole),
+      authorNoteDepth: intOr(j['authorNoteDepth'], d.authorNoteDepth).clamp(0, 100),
+      prefillPolicy: _strSetting(j['prefillPolicy'], d.prefillPolicy),
+      extraSettings: extra,
     );
   }
 
@@ -684,8 +911,7 @@ class StorySettings {
     for (final Object? entry in raw) {
       final StatusBarItem? item = StatusBarItem.fromJson(entry);
       if (item == null) continue;
-      if (out.any((StatusBarItem e) =>
-          e.path == item.path && e.characterId == item.characterId)) {
+      if (out.any((StatusBarItem e) => e.path == item.path && e.characterId == item.characterId)) {
         continue;
       }
       out.add(item);
@@ -695,8 +921,27 @@ class StorySettings {
   }
 }
 
+bool _boolSetting(Object? v, bool fallback) => v is bool ? v : fallback;
+
+String _strSetting(Object? v, String fallback) => v is String && v.isNotEmpty ? v : fallback;
+
+Json _mapSetting(Object? v) => v is Map
+    ? v.map((Object? k, Object? val) => MapEntry<String, Object?>('$k', val))
+    : const <String, Object?>{};
+
+List<Json> _jsonListSetting(Object? v) {
+  if (v is! List) return const <Json>[];
+  return <Json>[
+    for (final Object? e in v)
+      if (e is Map) _mapSetting(e),
+  ];
+}
+
 /// How the story derives its effective context budget.
 enum ContextBudgetMode { auto, manual }
+
+/// Prompt preset assembly strategy. Defaults to [asterEnhanced] (legacy behaviour).
+enum PromptMode { tavernCompat, asterEnhanced }
 
 enum NarratorVoice { secondPerson, thirdPerson }
 
@@ -707,6 +952,9 @@ enum StateWriteMode {
 
   /// Queue the patch and wait for one-tap confirmation.
   confirm,
+
+  /// Never write model-proposed state patches to the world state.
+  off,
 }
 
 /// Lifecycle for AI-proposed cast members.

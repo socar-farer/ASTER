@@ -10,7 +10,7 @@
 library;
 
 /// Bump this and append a [kMigrations] entry when changing DDL.
-const int kSchemaVersion = 10;
+const int kSchemaVersion = 11;
 
 /// Sentinel `story_id` for art that belongs to no story: character portraits
 /// and world/story covers generated from an editor screen.
@@ -855,5 +855,195 @@ const List<Migration> kMigrations = <Migration>[
     "ALTER TABLE outline_nodes ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
     'ALTER TABLE turns ADD COLUMN ttft_ms INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE turns ADD COLUMN total_ms INTEGER NOT NULL DEFAULT 0',
+  ]),
+
+  // v11 — UX/RP overhaul data layer.
+  //
+  // Strictly additive: only CREATE TABLE, CREATE INDEX / CREATE UNIQUE INDEX and
+  // ALTER TABLE ... ADD COLUMN (constant default or NULL). No existing row or
+  // column value is rewritten. Custom status-card mappings are intentionally
+  // stored in StorySettings.stateCardMappings (`stories.settings` JSON) instead
+  // of a separate table so they share one per-story settings lifecycle. Lore
+  // insertion order continues to reuse `lore_entries.insertion_order` (v8).
+  Migration(11, 'ux_rp_overhaul_v11', <String>[
+    // presets
+    "ALTER TABLE presets ADD COLUMN prompt_order TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE presets ADD COLUMN prompt_order_groups TEXT NOT NULL DEFAULT '{}'",
+    "ALTER TABLE presets ADD COLUMN sampling_json TEXT NOT NULL DEFAULT '{}'",
+    "ALTER TABLE presets ADD COLUMN raw_extensions TEXT NOT NULL DEFAULT '{}'",
+    "ALTER TABLE presets ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+    'ALTER TABLE presets ADD COLUMN revision INTEGER NOT NULL DEFAULT 1',
+    // message_swipes
+    'ALTER TABLE message_swipes ADD COLUMN patch_id TEXT',
+    'ALTER TABLE message_swipes ADD COLUMN state_snapshot_seq INTEGER',
+    "ALTER TABLE message_swipes ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'",
+    // turns
+    'ALTER TABLE turns ADD COLUMN beat_id TEXT',
+    "ALTER TABLE turns ADD COLUMN directive_note TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE turns ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'",
+    'ALTER TABLE turns ADD COLUMN state_before_snapshot_id TEXT',
+    // characters
+    "ALTER TABLE characters ADD COLUMN card_json TEXT NOT NULL DEFAULT '{}'",
+    // providers
+    'ALTER TABLE providers ADD COLUMN stream_idle_timeout_ms INTEGER NOT NULL DEFAULT 60000',
+    // regex_rules
+    "ALTER TABLE regex_rules ADD COLUMN placement TEXT NOT NULL DEFAULT ''",
+    'ALTER TABLE regex_rules ADD COLUMN prompt_only INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE regex_rules ADD COLUMN display_only INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE regex_rules ADD COLUMN min_depth INTEGER',
+    'ALTER TABLE regex_rules ADD COLUMN max_depth INTEGER',
+    'ALTER TABLE regex_rules ADD COLUMN run_on_edit INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE regex_rules ADD COLUMN substitute_regex INTEGER NOT NULL DEFAULT 0',
+    "ALTER TABLE regex_rules ADD COLUMN source_json TEXT NOT NULL DEFAULT '{}'",
+    // lore_entries (insertion_order is reused from v8, never re-added)
+    'ALTER TABLE lore_entries ADD COLUMN use_regex INTEGER NOT NULL DEFAULT 0',
+    "ALTER TABLE lore_entries ADD COLUMN injection_role TEXT NOT NULL DEFAULT 'system'",
+    'ALTER TABLE lore_entries ADD COLUMN budget_protected INTEGER NOT NULL DEFAULT 0',
+
+    // turn beats and their ordered speaker items
+    '''
+    CREATE TABLE turn_beats (
+      id TEXT PRIMARY KEY,
+      story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+      branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+      user_message_id TEXT,
+      base_version INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'running',
+      plan_json TEXT NOT NULL DEFAULT '{}',
+      last_error_kind TEXT,
+      last_error_message TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )
+    ''',
+    'CREATE INDEX idx_turn_beats_branch ON turn_beats(branch_id, updated_at DESC)',
+    'CREATE INDEX idx_turn_beats_story ON turn_beats(story_id, status)',
+    '''
+    CREATE TABLE turn_beat_items (
+      id TEXT PRIMARY KEY,
+      beat_id TEXT NOT NULL REFERENCES turn_beats(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      speaker_character_id TEXT,
+      speaker_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      turn_id TEXT,
+      message_id TEXT,
+      failure_message TEXT,
+      updated_at INTEGER NOT NULL
+    )
+    ''',
+    'CREATE UNIQUE INDEX idx_turn_beat_items_pos ON turn_beat_items(beat_id, position)',
+    'CREATE INDEX idx_turn_beat_items_speaker ON turn_beat_items(speaker_character_id, status)',
+    'CREATE INDEX idx_turn_beat_items_turn ON turn_beat_items(turn_id)',
+
+    // progress events and branch-scoped variables
+    '''
+    CREATE TABLE progress_events (
+      id TEXT PRIMARY KEY,
+      story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+      branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+      seq_anchor INTEGER NOT NULL DEFAULT 0,
+      version_anchor INTEGER NOT NULL DEFAULT 0,
+      turn_id TEXT,
+      kind TEXT NOT NULL,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      inverse_json TEXT NOT NULL DEFAULT '{}',
+      created_at INTEGER NOT NULL
+    )
+    ''',
+    'CREATE INDEX idx_progress_events_branch_seq ON progress_events(branch_id, seq_anchor)',
+    'CREATE INDEX idx_progress_events_turn ON progress_events(turn_id)',
+    '''
+    CREATE TABLE branch_variables (
+      branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      value_json TEXT NOT NULL DEFAULT 'null',
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (branch_id, name)
+    )
+    ''',
+    '''
+    CREATE TABLE branch_variable_snapshots (
+      id TEXT PRIMARY KEY,
+      branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+      seq_anchor INTEGER NOT NULL DEFAULT 0,
+      version_anchor INTEGER NOT NULL DEFAULT 0,
+      turn_id TEXT,
+      variables_json TEXT NOT NULL DEFAULT '{}',
+      created_at INTEGER NOT NULL
+    )
+    ''',
+    'CREATE INDEX idx_branch_variable_snapshots_branch_seq '
+        'ON branch_variable_snapshots(branch_id, seq_anchor)',
+    '''
+    CREATE TABLE edit_undo_snapshots (
+      id TEXT PRIMARY KEY,
+      branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+      created_at INTEGER NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL DEFAULT '{}'
+    )
+    ''',
+    'CREATE INDEX idx_edit_undo_snapshots_branch_created '
+        'ON edit_undo_snapshots(branch_id, created_at DESC)',
+
+    // banned phrases (story_id FK is nullable so global rows stay independent)
+    '''
+    CREATE TABLE banned_phrases (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL DEFAULT 'story',
+      scope_id TEXT NOT NULL DEFAULT '',
+      story_id TEXT REFERENCES stories(id) ON DELETE CASCADE,
+      phrase TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL
+    )
+    ''',
+    'CREATE INDEX idx_banned_phrases_scope ON banned_phrases(scope, scope_id, enabled)',
+
+    // Idempotent post-commit tasks keyed by a turn or beat id (no turns FK).
+    '''
+    CREATE TABLE turn_post_commit_tasks (
+      turn_id TEXT NOT NULL,
+      task_kind TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (turn_id, task_kind)
+    )
+    ''',
+
+    // Fact candidates and outline suggestions produced after generation.
+    '''
+    CREATE TABLE fact_candidates (
+      id TEXT PRIMARY KEY,
+      story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+      branch_id TEXT,
+      turn_id TEXT,
+      anchor_seq INTEGER NOT NULL DEFAULT 0,
+      memory_id TEXT,
+      statement TEXT NOT NULL DEFAULT '',
+      proposed_ops_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL
+    )
+    ''',
+    'CREATE INDEX idx_fact_candidates_story_branch_status '
+        'ON fact_candidates(story_id, branch_id, status)',
+    '''
+    CREATE TABLE outline_suggestions (
+      id TEXT PRIMARY KEY,
+      story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+      branch_id TEXT,
+      turn_id TEXT,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL,
+      resolved_at INTEGER
+    )
+    ''',
+    'CREATE INDEX idx_outline_suggestions_story_status ON outline_suggestions(story_id, status)',
   ]),
 ];

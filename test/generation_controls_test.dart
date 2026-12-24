@@ -88,8 +88,7 @@ void main() {
       maxOutputTokens: 700,
     );
 
-    final ProviderCapabilities anthropicCaps =
-        ProviderCapabilities.forKind(ProviderKind.anthropic);
+    final ProviderCapabilities anthropicCaps = ProviderCapabilities.forKind(ProviderKind.anthropic);
     final SamplingPlan plan = SamplingPlan.resolve(settings: settings, caps: anthropicCaps);
     expect(plan.temperature, 1.0);
     expect(plan.clamped, contains(SamplingField.temperature));
@@ -112,8 +111,7 @@ void main() {
     expect(plan.clamped, contains(SamplingField.stopSequences));
     expect(plan.ignored, isNot(contains(SamplingField.stopSequences)));
 
-    final ProviderCapabilities compat =
-        ProviderCapabilities.forKind(ProviderKind.openAiCompatible);
+    final ProviderCapabilities compat = ProviderCapabilities.forKind(ProviderKind.openAiCompatible);
     expect(compat.minP, isFalse, reason: '官方 OpenAI 不接受 min_p，默认不发送');
     final SamplingPlan local = SamplingPlan.resolve(
       settings: settings,
@@ -161,8 +159,7 @@ void main() {
       32000,
       reason: '异常导入值不能产生负数/无限大的预留',
     );
-    expect(const ProviderCapabilities().minP, isFalse,
-        reason: '能力默认值不能假定所有网关都支持 min_p');
+    expect(const ProviderCapabilities().minP, isFalse, reason: '能力默认值不能假定所有网关都支持 min_p');
   });
 
   test('StorySettings clear 标志能清空可选绑定', () {
@@ -273,8 +270,7 @@ void main() {
       apiKey: 'k',
     );
     final Map<String, Object?> geminiBody = gemini.buildBody(request);
-    final Map<Object?, Object?> config =
-        geminiBody['generationConfig']! as Map<Object?, Object?>;
+    final Map<Object?, Object?> config = geminiBody['generationConfig']! as Map<Object?, Object?>;
     expect(config['temperature'], 1.5);
     expect(config['topP'], 0.8);
     expect(config['presencePenalty'], 0.2);
@@ -319,8 +315,8 @@ void main() {
         secretRef: null,
         defaultModel: 'm1',
         contextWindow: 8000,
-        capabilities: ProviderCapabilities.forKind(ProviderKind.openAiCompatible)
-            .copyWith(minP: true),
+        capabilities:
+            ProviderCapabilities.forKind(ProviderKind.openAiCompatible).copyWith(minP: true),
         createdAt: _t0,
         updatedAt: _t0,
       ),
@@ -363,8 +359,7 @@ void main() {
     );
 
     final StorySession session = StorySession(rt, story: rt.stories.byId(storyId)!)..load();
-    final List<TurnEvent> events =
-        await session.send('我推门进去，雨水顺着袖口往下滴。').toList();
+    final List<TurnEvent> events = await session.send('我推门进去，雨水顺着袖口往下滴。').toList();
     final TurnStarted started = events.whereType<TurnStarted>().single;
     expect(started.trace.budgetTokens, 8000, reason: '故事预算 12000 受接口窗口 8000 约束');
     expect(started.trace.reservedOutputTokens, 900);
@@ -392,7 +387,8 @@ void main() {
     adapter.reply = '第二版。';
     await session.regenerateSwipe(replyId);
     final GenerationRequest second = adapter.requests.last;
-    expect(second.stream, isFalse);
+    expect(second.stream, isTrue,
+        reason: 'P-07/M1：Swipe 重刷默认跟随 StorySettings.streamingEnabled 走流式请求');
     expect(second.frequencyPenalty, 0.4);
     expect(second.presencePenalty, -0.3);
     expect(second.minP, 0.1);

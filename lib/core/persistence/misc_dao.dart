@@ -68,10 +68,16 @@ class RegexDao {
     final Row r = rule.toRow();
     db.db.execute(
       'INSERT INTO regex_rules(id, story_id, name, pattern, replacement, stage, enabled, order_no, '
-      'case_sensitive, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
-      'ON CONFLICT(id) DO UPDATE SET name = excluded.name, pattern = excluded.pattern, '
+      'case_sensitive, placement, prompt_only, display_only, min_depth, max_depth, run_on_edit, '
+      'substitute_regex, source_json, created_at) '
+      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'ON CONFLICT(id) DO UPDATE SET story_id = excluded.story_id, name = excluded.name, pattern = excluded.pattern, '
       'replacement = excluded.replacement, stage = excluded.stage, enabled = excluded.enabled, '
-      'order_no = excluded.order_no, case_sensitive = excluded.case_sensitive',
+      'order_no = excluded.order_no, case_sensitive = excluded.case_sensitive, '
+      'placement = excluded.placement, prompt_only = excluded.prompt_only, '
+      'display_only = excluded.display_only, min_depth = excluded.min_depth, '
+      'max_depth = excluded.max_depth, run_on_edit = excluded.run_on_edit, '
+      'substitute_regex = excluded.substitute_regex, source_json = excluded.source_json',
       <Object?>[
         r['id'],
         r['story_id'],
@@ -82,6 +88,14 @@ class RegexDao {
         r['enabled'],
         r['order_no'],
         r['case_sensitive'],
+        r['placement'],
+        r['prompt_only'],
+        r['display_only'],
+        r['min_depth'],
+        r['max_depth'],
+        r['run_on_edit'],
+        r['substitute_regex'],
+        r['source_json'],
         // RegexRule.toRow() carries no timestamp either; the DAO owns the clock
         // here for the same reason as StyleDao (created_at is NOT NULL).
         msOf(at ?? DateTime.now()),
@@ -190,7 +204,8 @@ class DerivedDao {
     return row?['payload'] as String?;
   }
 
-  List<Map<String, Object?>> list(String storyId, {String? kind, bool includeStale = false}) => db.query(
+  List<Map<String, Object?>> list(String storyId, {String? kind, bool includeStale = false}) =>
+      db.query(
         'SELECT * FROM derived_artifacts WHERE story_id = ? '
         '${kind == null ? '' : 'AND kind = ?'} ${includeStale ? '' : 'AND stale = 0'} '
         'ORDER BY created_at DESC',
@@ -218,6 +233,5 @@ class SettingsDao {
 
   int getInt(String key, {int fallback = 0}) => intOr(int.tryParse(db.meta(key) ?? ''), fallback);
 
-  void remove(String key) =>
-      db.db.execute('DELETE FROM app_meta WHERE key = ?', <Object?>[key]);
+  void remove(String key) => db.db.execute('DELETE FROM app_meta WHERE key = ?', <Object?>[key]);
 }

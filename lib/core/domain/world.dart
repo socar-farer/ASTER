@@ -159,6 +159,7 @@ class Character {
     this.importance = 3,
     this.aliases = const <String>[],
     this.extra = const <String, Object?>{},
+    this.cardJson = const <String, Object?>{},
   });
 
   final String id;
@@ -220,6 +221,9 @@ class Character {
 
   final Json extra;
 
+  /// Raw character-card payload preserved for round-trip export.
+  final Json cardJson;
+
   /// Canonical names used to detect a mention, deduplicated and non-empty.
   List<String> get mentionNames {
     final List<String> out = <String>[];
@@ -253,6 +257,7 @@ class Character {
     int? importance,
     List<String>? aliases,
     Json? extra,
+    Json? cardJson,
   }) {
     return Character(
       id: id,
@@ -275,6 +280,7 @@ class Character {
       importance: (importance ?? this.importance).clamp(1, 5),
       aliases: aliases ?? this.aliases,
       extra: extra ?? this.extra,
+      cardJson: cardJson ?? this.cardJson,
     );
   }
 
@@ -288,7 +294,8 @@ class Character {
         appearance: (r['appearance'] as String?) ?? '',
         background: (r['background'] as String?) ?? '',
         goals: stringsOf(r['goals'] is String ? _decodeList(r['goals']! as String) : null),
-        forbidden: stringsOf(r['forbidden'] is String ? _decodeList(r['forbidden']! as String) : null),
+        forbidden:
+            stringsOf(r['forbidden'] is String ? _decodeList(r['forbidden']! as String) : null),
         sortOrder: intOr(r['sort_order'], 0),
         isNarrator: intOr(r['is_narrator'], 0) != 0,
         status: statusFrom(r['status'] as String?),
@@ -300,6 +307,9 @@ class Character {
         importance: intOr(r['importance'], 3).clamp(1, 5),
         aliases: stringsOf(r['aliases'] is String ? _decodeList(r['aliases']! as String) : null),
         extra: r['extra'] is String ? _decode(r['extra']! as String) : const <String, Object?>{},
+        cardJson: r['card_json'] is String
+            ? _decode(r['card_json']! as String)
+            : const <String, Object?>{},
       );
 
   Row toRow() => <String, Object?>{
@@ -323,6 +333,7 @@ class Character {
         'importance': importance.clamp(1, 5),
         'aliases': jsonEncode(aliases),
         'extra': jsonEncode(extra),
+        'card_json': jsonEncode(cardJson),
       };
 }
 

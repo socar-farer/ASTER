@@ -24,7 +24,8 @@ class PresetDao {
   }
 
   Preset? byId(String id) {
-    final Map<String, Object?>? row = db.queryOne('SELECT * FROM presets WHERE id = ?', <Object?>[id]);
+    final Map<String, Object?>? row =
+        db.queryOne('SELECT * FROM presets WHERE id = ?', <Object?>[id]);
     return row == null ? null : Preset.fromRow(row);
   }
 
@@ -39,27 +40,38 @@ class PresetDao {
   }
 
   void upsert(Preset preset) {
-    db.query(
+    final row = preset.toRow();
+    db.db.execute(
       'INSERT INTO presets (id, story_id, name, description, blocks, prefill, authors_note, '
-      'authors_note_depth, enabled, is_default, created_at, updated_at) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'authors_note_depth, enabled, is_default, prompt_order, prompt_order_groups, sampling_json, '
+      'raw_extensions, source, revision, created_at, updated_at) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(id) DO UPDATE SET story_id = excluded.story_id, name = excluded.name, '
       'description = excluded.description, blocks = excluded.blocks, prefill = excluded.prefill, '
       'authors_note = excluded.authors_note, authors_note_depth = excluded.authors_note_depth, '
-      'enabled = excluded.enabled, is_default = excluded.is_default, updated_at = excluded.updated_at',
+      'enabled = excluded.enabled, is_default = excluded.is_default, '
+      'prompt_order = excluded.prompt_order, prompt_order_groups = excluded.prompt_order_groups, '
+      'sampling_json = excluded.sampling_json, raw_extensions = excluded.raw_extensions, '
+      'source = excluded.source, revision = excluded.revision, updated_at = excluded.updated_at',
       <Object?>[
-        preset.id,
-        preset.storyId,
-        preset.name,
-        preset.description,
-        preset.toRow()['blocks'],
-        preset.prefill,
-        preset.authorsNote,
-        preset.authorsNoteDepth,
-        preset.enabled ? 1 : 0,
-        preset.isDefault ? 1 : 0,
-        preset.createdAt.millisecondsSinceEpoch,
-        preset.updatedAt.millisecondsSinceEpoch,
+        row['id'],
+        row['story_id'],
+        row['name'],
+        row['description'],
+        row['blocks'],
+        row['prefill'],
+        row['authors_note'],
+        row['authors_note_depth'],
+        row['enabled'],
+        row['is_default'],
+        row['prompt_order'],
+        row['prompt_order_groups'],
+        row['sampling_json'],
+        row['raw_extensions'],
+        row['source'],
+        row['revision'],
+        row['created_at'],
+        row['updated_at'],
       ],
     );
   }
@@ -72,13 +84,15 @@ class PresetDao {
     final int now = (at ?? DateTime.now()).millisecondsSinceEpoch;
     db.write(() {
       if (target.storyId == null) {
-        db.query('UPDATE presets SET is_default = 0, updated_at = ? WHERE story_id IS NULL AND id <> ?',
+        db.query(
+            'UPDATE presets SET is_default = 0, updated_at = ? WHERE story_id IS NULL AND id <> ?',
             <Object?>[now, id]);
       } else {
         db.query('UPDATE presets SET is_default = 0, updated_at = ? WHERE story_id = ? AND id <> ?',
             <Object?>[now, target.storyId, id]);
       }
-      db.query('UPDATE presets SET is_default = 1, updated_at = ? WHERE id = ?', <Object?>[now, id]);
+      db.query(
+          'UPDATE presets SET is_default = 1, updated_at = ? WHERE id = ?', <Object?>[now, id]);
     });
   }
 

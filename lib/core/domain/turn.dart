@@ -49,6 +49,10 @@ class Turn {
     this.appliedPatch = false,
     this.failureKind,
     this.failureMessage,
+    this.beatId,
+    this.directiveNote = '',
+    this.stateBeforeSnapshotId,
+    this.meta = const <String, Object?>{},
   });
 
   final String id;
@@ -87,6 +91,10 @@ class Turn {
   final bool appliedPatch;
   final String? failureKind;
   final String? failureMessage;
+  final String? beatId;
+  final String directiveNote;
+  final String? stateBeforeSnapshotId;
+  final Json meta;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -110,6 +118,12 @@ class Turn {
     bool? appliedPatch,
     String? failureKind,
     String? failureMessage,
+    String? beatId,
+    bool clearBeatId = false,
+    String? directiveNote,
+    String? stateBeforeSnapshotId,
+    bool clearStateBeforeSnapshotId = false,
+    Json? meta,
     DateTime? updatedAt,
   }) {
     return Turn(
@@ -132,6 +146,11 @@ class Turn {
       appliedPatch: appliedPatch ?? this.appliedPatch,
       failureKind: failureKind ?? this.failureKind,
       failureMessage: failureMessage ?? this.failureMessage,
+      beatId: clearBeatId ? null : (beatId ?? this.beatId),
+      directiveNote: directiveNote ?? this.directiveNote,
+      stateBeforeSnapshotId:
+          clearStateBeforeSnapshotId ? null : (stateBeforeSnapshotId ?? this.stateBeforeSnapshotId),
+      meta: meta ?? this.meta,
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
@@ -160,6 +179,10 @@ class Turn {
         appliedPatch: intOr(r['applied_patch'], 0) != 0,
         failureKind: strOrNull(r['failure_kind']),
         failureMessage: strOrNull(r['failure_message']),
+        beatId: strOrNull(r['beat_id']),
+        directiveNote: (r['directive_note'] as String?) ?? '',
+        stateBeforeSnapshotId: strOrNull(r['state_before_snapshot_id']),
+        meta: r['meta'] is String ? _decodeJson(r['meta']! as String) : const <String, Object?>{},
         createdAt: dtOf(r['created_at'] as int?),
         updatedAt: dtOf(r['updated_at'] as int?),
       );
@@ -184,6 +207,10 @@ class Turn {
         'applied_patch': appliedPatch ? 1 : 0,
         'failure_kind': failureKind,
         'failure_message': failureMessage,
+        'beat_id': beatId,
+        'directive_note': directiveNote,
+        'state_before_snapshot_id': stateBeforeSnapshotId,
+        'meta': jsonEncode(meta),
         'created_at': msOf(createdAt),
         'updated_at': msOf(updatedAt),
       };
@@ -306,7 +333,8 @@ final class PrecheckReplay extends PrecheckResult {
 
 /// Refuse the transaction. Nothing is written.
 final class PrecheckBlock extends PrecheckResult {
-  const PrecheckBlock(this.code, this.message, {this.issues = const <PatchIssue>[], this.actualVersion});
+  const PrecheckBlock(this.code, this.message,
+      {this.issues = const <PatchIssue>[], this.actualVersion});
 
   final PrecheckCode code;
   final String message;
@@ -363,7 +391,8 @@ PrecheckResult precheckCommit(
     );
   }
   if (req.messages.isEmpty && req.patch.ops.isEmpty) {
-    return const PrecheckBlock(PrecheckCode.nothingToCommit, 'turn produced no messages and no state change');
+    return const PrecheckBlock(
+        PrecheckCode.nothingToCommit, 'turn produced no messages and no state change');
   }
 
   final PatchValidation validation = engine.validate(

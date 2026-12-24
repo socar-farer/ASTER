@@ -1,7 +1,9 @@
+import 'dart:convert';
+
 import 'common.dart';
 import 'narrative_segments.dart';
 
-/// One candidate rendering of an assistant message.
+/// One candidate rendering of an assistant message ("swipes").
 ///
 /// A swipe owns not just its prose but the world state that prose implies:
 /// [stateSnapshotId] points at the `state_snapshots` row this variant was
@@ -20,6 +22,9 @@ class MessageSwipe {
     this.statePatchId,
     this.stateSnapshotId,
     this.turnId,
+    this.patchId,
+    this.stateSnapshotSeq,
+    this.meta = const <String, Object?>{},
   });
 
   final String id;
@@ -38,7 +43,16 @@ class MessageSwipe {
   /// `state_snapshots.id` holding the StoryState for this candidate.
   final String? stateSnapshotId;
   final String? turnId;
+  final String? patchId;
+  final int? stateSnapshotSeq;
+  final Json meta;
   final DateTime createdAt;
+
+  String? get effectivePatchId => patchId ?? statePatchId;
+
+  bool get rawProseAvailable => meta['rawProseAvailable'] == true;
+
+  Json metaWithRawProseFlag(bool value) => <String, Object?>{...meta, 'rawProseAvailable': value};
 
   MessageSwipe copyWith({
     String? content,
@@ -47,6 +61,11 @@ class MessageSwipe {
     String? statePatchId,
     String? stateSnapshotId,
     String? turnId,
+    String? patchId,
+    bool clearPatchId = false,
+    int? stateSnapshotSeq,
+    bool clearStateSnapshotSeq = false,
+    Json? meta,
   }) {
     return MessageSwipe(
       id: id,
@@ -59,6 +78,9 @@ class MessageSwipe {
       statePatchId: statePatchId ?? this.statePatchId,
       stateSnapshotId: stateSnapshotId ?? this.stateSnapshotId,
       turnId: turnId ?? this.turnId,
+      patchId: clearPatchId ? null : (patchId ?? this.patchId),
+      stateSnapshotSeq: clearStateSnapshotSeq ? null : (stateSnapshotSeq ?? this.stateSnapshotSeq),
+      meta: meta ?? this.meta,
       createdAt: createdAt,
     );
   }
@@ -74,6 +96,10 @@ class MessageSwipe {
         statePatchId: strOrNull(r['state_patch_id']),
         stateSnapshotId: strOrNull(r['state_snapshot_id']),
         turnId: strOrNull(r['turn_id']),
+        patchId: strOrNull(r['patch_id']),
+        stateSnapshotSeq:
+            r['state_snapshot_seq'] == null ? null : intOr(r['state_snapshot_seq'], 0),
+        meta: r['meta'] is String ? _decode(r['meta']! as String) : const <String, Object?>{},
         createdAt: dtOf(r['created_at'] as int?),
       );
 
@@ -88,6 +114,19 @@ class MessageSwipe {
         'state_patch_id': statePatchId,
         'state_snapshot_id': stateSnapshotId,
         'turn_id': turnId,
+        'patch_id': patchId,
+        'state_snapshot_seq': stateSnapshotSeq,
+        'meta': jsonEncode(meta),
         'created_at': msOf(createdAt),
       };
+}
+
+Json _decode(String raw) {
+  try {
+    final Object? v = jsonDecode(raw);
+    if (v is Map) return v.map((Object? k, Object? val) => MapEntry(k.toString(), val));
+  } on FormatException {
+    return <String, Object?>{};
+  }
+  return <String, Object?>{};
 }

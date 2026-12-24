@@ -269,7 +269,10 @@ class MemoryRecord {
   List<String> get sourceMessageIds {
     final Object? raw = meta['sourceMessageIds'];
     if (raw is List) {
-      return raw.map((Object? e) => e?.toString() ?? '').where((String e) => e.isNotEmpty).toList(growable: false);
+      return raw
+          .map((Object? e) => e?.toString() ?? '')
+          .where((String e) => e.isNotEmpty)
+          .toList(growable: false);
     }
     return const <String>[];
   }
@@ -277,7 +280,10 @@ class MemoryRecord {
   List<String> get consolidatedFrom {
     final Object? raw = meta['consolidatedFrom'];
     if (raw is List) {
-      return raw.map((Object? e) => e?.toString() ?? '').where((String e) => e.isNotEmpty).toList(growable: false);
+      return raw
+          .map((Object? e) => e?.toString() ?? '')
+          .where((String e) => e.isNotEmpty)
+          .toList(growable: false);
     }
     return const <String>[];
   }
@@ -440,6 +446,9 @@ class LoreEntry {
     this.characterId,
     this.sourceKind = kLoreSourceManual,
     this.sourceRef = '',
+    this.useRegex = false,
+    this.injectionRole = 'system',
+    this.budgetProtected = false,
   });
 
   final String id;
@@ -498,6 +507,15 @@ class LoreEntry {
   /// Import batch/owner tag (e.g. the importing character id) for safe cleanup.
   final String sourceRef;
 
+  /// Treat trigger keys as regular expressions instead of plain substrings.
+  final bool useRegex;
+
+  /// Role used when injecting this entry (`system`, `user`, or `assistant`).
+  final String injectionRole;
+
+  /// When true the context budgeter may not drop this entry to fit the budget.
+  final bool budgetProtected;
+
   bool get isImported => sourceKind != kLoreSourceManual;
 
   LoreEntry copyWith({
@@ -523,6 +541,9 @@ class LoreEntry {
     bool clearCharacter = false,
     String? sourceKind,
     String? sourceRef,
+    bool? useRegex,
+    String? injectionRole,
+    bool? budgetProtected,
   }) {
     return LoreEntry(
       id: id,
@@ -547,6 +568,9 @@ class LoreEntry {
       characterId: clearCharacter ? null : (characterId ?? this.characterId),
       sourceKind: sourceKind ?? this.sourceKind,
       sourceRef: sourceRef ?? this.sourceRef,
+      useRegex: useRegex ?? this.useRegex,
+      injectionRole: injectionRole ?? this.injectionRole,
+      budgetProtected: budgetProtected ?? this.budgetProtected,
     );
   }
 
@@ -556,8 +580,9 @@ class LoreEntry {
         title: (r['title'] as String?) ?? '',
         content: (r['content'] as String?) ?? '',
         keys: r['keys'] is String ? _list(r['keys']! as String) : const <String>[],
-        secondaryKeys:
-            r['secondary_keys'] is String ? _list(r['secondary_keys']! as String) : const <String>[],
+        secondaryKeys: r['secondary_keys'] is String
+            ? _list(r['secondary_keys']! as String)
+            : const <String>[],
         priority: intOr(r['priority'], 3),
         enabled: intOr(r['enabled'], 1) != 0,
         constant: intOr(r['constant'], 0) != 0,
@@ -576,6 +601,11 @@ class LoreEntry {
             ? r['source_kind']! as String
             : kLoreSourceManual,
         sourceRef: (r['source_ref'] as String?) ?? '',
+        useRegex: intOr(r['use_regex'], 0) != 0,
+        injectionRole: (r['injection_role'] as String?)?.isNotEmpty == true
+            ? r['injection_role']! as String
+            : 'system',
+        budgetProtected: intOr(r['budget_protected'], 0) != 0,
       );
 
   Row toRow() => <String, Object?>{
@@ -594,6 +624,7 @@ class LoreEntry {
         'depth': depth,
         'recursive': recursive ? 1 : 0,
         'story_id': storyId,
+        // insertion_order reuses the existing v8 column.
         'insertion_order': insertionOrder,
         'selective': selective ? 1 : 0,
         'selective_logic': selectiveLogic.clamp(0, 3),
@@ -601,6 +632,9 @@ class LoreEntry {
         'character_id': characterId,
         'source_kind': sourceKind,
         'source_ref': sourceRef,
+        'use_regex': useRegex ? 1 : 0,
+        'injection_role': injectionRole,
+        'budget_protected': budgetProtected ? 1 : 0,
       };
 }
 

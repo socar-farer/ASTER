@@ -94,8 +94,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
       if (mounted) setState(() {});
     }));
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      final PlayController controller =
-          ref.read(playControllerProvider(widget.storyId).notifier);
+      final PlayController controller = ref.read(playControllerProvider(widget.storyId).notifier);
       await controller.init();
       if (!mounted) return;
       final String draft = controller.draftText();
@@ -152,8 +151,8 @@ class _PlayPageState extends ConsumerState<PlayPage> {
   }
 
   void _maybeAutoScroll(PlayState state) {
-    final bool grew = state.messages.length != _lastCount ||
-        state.streaming.length != _lastStreamingLength;
+    final bool grew =
+        state.messages.length != _lastCount || state.streaming.length != _lastStreamingLength;
     _lastCount = state.messages.length;
     _lastStreamingLength = state.streaming.length;
     if (!grew || !_scroll.hasClients) return;
@@ -217,6 +216,19 @@ class _PlayPageState extends ConsumerState<PlayPage> {
     final AppStrings s = ref.watch(stringsProvider);
     final PlayState state = ref.watch(playControllerProvider(widget.storyId));
     final PlayController controller = ref.read(playControllerProvider(widget.storyId).notifier);
+    ref.listen<int>(
+      playControllerProvider(widget.storyId).select((PlayState s) => s.draftVersion),
+      (int? previous, int next) {
+        if (previous == next || !mounted) return;
+        final String draft = controller.draftText();
+        if (draft.isNotEmpty && _input.text != draft) {
+          _input.value = TextEditingValue(
+            text: draft,
+            selection: TextSelection.collapsed(offset: draft.length),
+          );
+        }
+      },
+    );
     _maybeAutoScroll(state);
 
     final StorySession? session = state.session;
@@ -225,9 +237,8 @@ class _PlayPageState extends ConsumerState<PlayPage> {
     // Settings live in the database, so a revision bump is what re-reads them.
     ref.watch(dataRevisionProvider);
     final bool headerArt = runtime.settings.getBool('ui.playHeaderArt', fallback: true);
-    final String? coverPath = story == null
-        ? null
-        : story.coverPath ?? runtime.worlds.byId(story.worldId)?.coverPath;
+    final String? coverPath =
+        story == null ? null : story.coverPath ?? runtime.worlds.byId(story.worldId)?.coverPath;
     final Map<String, Character> cast = story == null
         ? const <String, Character>{}
         : <String, Character>{
@@ -235,12 +246,12 @@ class _PlayPageState extends ConsumerState<PlayPage> {
           };
     // Read the settings row rather than `session.story`: the background sheet
     // writes through the DAO, so only a fresh read sees the new value.
-    final StorySettings? settings =
-        (runtime.stories.byId(widget.storyId) ?? story)?.settings;
+    final StorySettings? settings = (runtime.stories.byId(widget.storyId) ?? story)?.settings;
     final double backgroundOpacity =
         (settings?.chatBackgroundOpacity ?? 0.18).clamp(0.0, 1.0).toDouble();
     final bool avgMode = settings?.scrollAvg ?? true;
-    final StorySettings readingSettings = settings ?? session?.story.settings ?? StorySettings.defaults;
+    final StorySettings readingSettings =
+        settings ?? session?.story.settings ?? StorySettings.defaults;
     final ThemeData outerTheme = Theme.of(context);
     final ReadingPalette? palette =
         ReadingPalette.forTheme(readingSettings.readingTheme, outerTheme.colorScheme);
@@ -256,10 +267,10 @@ class _PlayPageState extends ConsumerState<PlayPage> {
 
     // Opening card only replaces an actually empty transcript, never a loaded
     // or generating one.
-    final bool showOpening = session != null &&
-        state.messages.isEmpty &&
-        !state.busy &&
-        state.streaming.isEmpty;
+    final bool showOpening =
+        session != null && state.messages.isEmpty && !state.busy && state.streaming.isEmpty;
+    final bool showStreamItem =
+        state.streaming.isNotEmpty || state.streamingReasoning.isNotEmpty || state.stage != null;
     final String openingSynopsis = session == null
         ? ''
         : (session.story.synopsis.trim().isNotEmpty
@@ -343,14 +354,12 @@ class _PlayPageState extends ConsumerState<PlayPage> {
           IconButton(
             tooltip: s['outline.title'],
             icon: const Icon(Icons.account_tree_outlined),
-            onPressed: () =>
-                unawaited(showOutlineSheet(context, storyId: widget.storyId)),
+            onPressed: () => unawaited(showOutlineSheet(context, storyId: widget.storyId)),
           ),
           IconButton(
             tooltip: s['search.title'],
             icon: const Icon(Icons.search),
-            onPressed: () =>
-                unawaited(openMessageSearch(context, storyId: widget.storyId)),
+            onPressed: () => unawaited(openMessageSearch(context, storyId: widget.storyId)),
           ),
           IconButton(
             tooltip: s['play.groupMode'],
@@ -400,305 +409,313 @@ class _PlayPageState extends ConsumerState<PlayPage> {
         ],
       ),
       body: Theme(
-        data: palette == null
-            ? outerTheme
-            : outerTheme.copyWith(colorScheme: palette.scheme),
+        data: palette == null ? outerTheme : outerTheme.copyWith(colorScheme: palette.scheme),
         child: ColoredBox(
           color: palette?.background ?? Colors.transparent,
           child: Column(
-        children: <Widget>[
-          if (state.error != null)
-            _ErrorBanner(
-              // Responses can echo prose and headers; never print them raw.
-              title: s['errorTitle.${state.error!.kind.name}'],
-              message: redact(state.error!.message),
-              retryLabel: s['common.retry'],
-              // Transient transport failures re-run the failed turn without
-              // duplicating the player's line; anything else needs a reload.
-              onRetry: () => unawaited(
-                _isTurnRetryable(state.error!.kind)
-                    ? controller.retry()
-                    : controller.init(),
-              ),
-              onDismiss: () => ref
-                  .read(playControllerProvider(widget.storyId).notifier)
-                  .dismissError(),
-            ),
-          if (state.needsSetup)
-            _SetupBanner(
-              strings: s,
-              onOpenSettings: () => unawaited(_openSettingsAndRefresh(controller)),
-            ),
-          if (headerArt)
-            _PlayHeaderArt(storyId: story?.id, coverPath: coverPath),
-          if (session != null)
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: PresenceBar(
-                    cast: openingCast,
-                    awayCharacterIds: state.awayCharacterIds,
-                    pinned: state.nextSpeaker,
-                    strings: s,
-                    onToggle: (Character c) => controller.togglePresence(c.id),
-                    onPin: controller.pinNextSpeaker,
+            children: <Widget>[
+              if (state.error != null)
+                _ErrorBanner(
+                  // Responses can echo prose and headers; never print them raw.
+                  title: s['errorTitle.${state.error!.kind.name}'],
+                  message: redact(state.error!.message),
+                  retryLabel: s['common.retry'],
+                  // Transient transport failures re-run the failed turn without
+                  // duplicating the player's line; anything else needs a reload.
+                  onRetry: () => unawaited(
+                    _isTurnRetryable(state.error!.kind) ||
+                            (state.canRetryGeneration &&
+                                (state.messages.lastOrNull?.role == MessageRole.user ||
+                                    state.resumableBeatId != null))
+                        ? controller.retry()
+                        : controller.init(),
                   ),
+                  onDismiss: () =>
+                      ref.read(playControllerProvider(widget.storyId).notifier).dismissError(),
                 ),
-                IconButton(
-                  tooltip: s[avgMode ? 'play.avg.bubble' : 'play.avg.scroll'],
-                  icon: Icon(avgMode ? Icons.menu_book_outlined : Icons.chat_bubble_outline),
-                  onPressed: () => unawaited(controller.setScrollAvg(!avgMode)),
+              if (state.needsSetup)
+                _SetupBanner(
+                  strings: s,
+                  onOpenSettings: () => unawaited(_openSettingsAndRefresh(controller)),
                 ),
-                IconButton(
-                  tooltip: s['reading.title'],
-                  icon: const Icon(Icons.text_fields),
-                  onPressed: () => unawaited(
-                    showReadingSettingsSheet(context, storyId: widget.storyId),
-                  ),
-                ),
-              ],
-            ),
-          if (session != null && (settings?.statusBarEnabled ?? true))
-            StatusBarView(
-              storyId: widget.storyId,
-              state: session.state,
-              strings: s,
-              onEditValue: controller.setUserStateValue,
-              onManage: () => unawaited(showStatusBarSheet(
-                context,
-                storyId: widget.storyId,
-                onEditValue: controller.setUserStateValue,
-              )),
-              speakerId: state.streamingSpeaker?.id ??
-                  state.messages.reversed
-                      .where((Message m) =>
-                          m.role == MessageRole.character && m.characterId != null)
-                      .map((Message m) => m.characterId)
-                      .firstOrNull,
-            ),
-          if (state.anchorSeq != null)
-            Container(
-              color: Theme.of(context).colorScheme.secondaryContainer,
-              padding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      s.t('search.viewing', <String, Object?>{'seq': state.anchorSeq}),
-                      style: Theme.of(context).textTheme.labelSmall,
+              if (headerArt) _PlayHeaderArt(storyId: story?.id, coverPath: coverPath),
+              if (session != null)
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: PresenceBar(
+                        cast: openingCast,
+                        awayCharacterIds: state.awayCharacterIds,
+                        pinned: state.nextSpeaker,
+                        strings: s,
+                        onToggle: (Character c) => controller.togglePresence(c.id),
+                        onPin: controller.pinNextSpeaker,
+                      ),
                     ),
-                  ),
-                  TextButton(
-                    onPressed: controller.returnToLatest,
-                    child: Text(s['search.backToLatest']),
-                  ),
-                ],
-              ),
-            ),
-          Expanded(
-            child: _ChatBackdrop(
-              path: settings?.chatBackgroundPath,
-              opacity: backgroundOpacity,
-              seed: widget.storyId,
-              child: ListView.builder(
-              controller: _scroll,
-              padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
-              itemCount: state.messages.length + 1,
-              itemBuilder: (BuildContext context, int index) {
-                if (index == 0) {
-                  return Column(
+                    IconButton(
+                      tooltip: s[avgMode ? 'play.avg.bubble' : 'play.avg.scroll'],
+                      icon: Icon(avgMode ? Icons.menu_book_outlined : Icons.chat_bubble_outline),
+                      onPressed: () => unawaited(controller.setScrollAvg(!avgMode)),
+                    ),
+                    IconButton(
+                      tooltip: s['reading.title'],
+                      icon: const Icon(Icons.text_fields),
+                      onPressed: () => unawaited(
+                        showReadingSettingsSheet(context, storyId: widget.storyId),
+                      ),
+                    ),
+                  ],
+                ),
+              if (session != null && (settings?.statusBarEnabled ?? true))
+                StatusBarView(
+                  storyId: widget.storyId,
+                  state: session.state,
+                  strings: s,
+                  onEditValue: controller.setUserStateValue,
+                  onManage: () => unawaited(showStatusBarSheet(
+                    context,
+                    storyId: widget.storyId,
+                    onEditValue: controller.setUserStateValue,
+                  )),
+                  speakerId: state.streamingSpeaker?.id ??
+                      state.messages.reversed
+                          .where((Message m) =>
+                              m.role == MessageRole.character && m.characterId != null)
+                          .map((Message m) => m.characterId)
+                          .firstOrNull,
+                ),
+              if (state.anchorSeq != null)
+                Container(
+                  color: Theme.of(context).colorScheme.secondaryContainer,
+                  padding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
+                  child: Row(
                     children: <Widget>[
-                      if (state.hasOlder)
-                        TextButton(
-                          onPressed: controller.loadOlder,
-                          child: Text(s['play.loadOlder']),
+                      Expanded(
+                        child: Text(
+                          s.t('search.viewing', <String, Object?>{'seq': state.anchorSeq}),
+                          style: Theme.of(context).textTheme.labelSmall,
                         ),
-                      if (state.info != null)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: Text(
-                            state.info!,
-                            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                                  color: Theme.of(context).colorScheme.primary,
-                                ),
-                          ),
-                        ),
-                      // A fresh story has no transcript yet; without this the
-                      // first screen is just blank space.
-                      if (showOpening)
-                        _OpeningCard(
-                          strings: s,
-                          synopsis: openingSynopsis,
-                          scene: sceneFacts,
-                          cast: openingCast,
-                          needsSetup: state.needsSetup,
-                          greetings: openingGreetings,
-                          onPickGreeting: (String text) =>
-                              unawaited(controller.startWithGreeting(text)),
-                        ),
+                      ),
+                      TextButton(
+                        onPressed: controller.returnToLatest,
+                        child: Text(s['search.backToLatest']),
+                      ),
                     ],
-                  );
-                }
-                final Message message = state.messages[index - 1];
-                final int listIndex = index - 1;
-                final Character? speaker =
-                    message.characterId == null ? null : cast[message.characterId];
-                final bool systemNote = message.kind == MessageKind.systemNote ||
-                    message.role == MessageRole.system;
-                final bool useAvg = avgMode &&
-                    !systemNote &&
-                    message.role != MessageRole.user &&
-                    message.kind != MessageKind.image;
-                // Only the newest reply can carry a swipe strip; querying every
-                // row on every streaming frame would hammer SQLite.
-                final int swipeCount = listIndex != lastReplyIndex ||
-                        session == null ||
-                        message.role == MessageRole.user
-                    ? 0
-                    : session.swipesOf(message.id).length;
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    if (useAvg)
-                      AvgMessageView(
-                        message: message,
-                        cast: cast,
-                        settings: readingSettings,
-                        strings: s,
-                        displayTransform: (String text) => ref
-                            .read(runtimeProvider)
-                            .pluginManager
-                            .displayText(
-                              text,
-                              storyId: widget.storyId,
-                              worldId: state.session?.story.worldId,
-                            ),
-                        onLongPressAt: (int? segment) => unawaited(
-                          _showMessageMenu(
-                            message,
-                            controller,
-                            s,
-                            segmentIndex: segment,
-                          ),
-                        ),
-                      )
-                    else
-                      _MessageBubble(
-                        message: message,
-                        character: speaker,
-                        strings: s,
-                        onLongPress: () => _showMessageMenu(message, controller, s),
-                        onAvatarLongPress: speaker == null || story == null
-                            ? null
-                            : () => unawaited(
-                                  openAvatarSheet(
-                                    context,
-                                    worldId: story.worldId,
-                                    character: speaker,
-                                  ),
+                  ),
+                ),
+              Expanded(
+                child: _ChatBackdrop(
+                  path: settings?.chatBackgroundPath,
+                  opacity: backgroundOpacity,
+                  seed: widget.storyId,
+                  child: ListView.builder(
+                    controller: _scroll,
+                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
+                    itemCount: state.messages.length + 1 + (showStreamItem ? 1 : 0),
+                    itemBuilder: (BuildContext context, int index) {
+                      if (index == 0) {
+                        return Column(
+                          children: <Widget>[
+                            if (state.hasOlder)
+                              TextButton(
+                                onPressed: controller.loadOlder,
+                                child: Text(s['play.loadOlder']),
+                              ),
+                            if (state.info != null)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Text(
+                                  state.info!,
+                                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                                        color: Theme.of(context).colorScheme.primary,
+                                      ),
                                 ),
-                      ),
-                    if (listIndex == lastReplyIndex && swipeCount >= 1)
-                      SwipeBar(
-                        index: message.activeSwipeIndex.clamp(0, swipeCount - 1).toInt(),
-                        count: swipeCount,
-                        strings: s,
-                        onPrevious: () => unawaited(_swipe(message, -1)),
-                        onNext: () => unawaited(_swipe(message, 1)),
-                        regenerating: state.busy,
-                        onRegenerate: () => unawaited(_regenerate(message, controller)),
-                      ),
-                  ],
-                );
-              },
-              ),
-            ),
-          ),
-          if (state.streaming.isNotEmpty ||
-              state.streamingReasoning.isNotEmpty ||
-              state.stage != null)
-            _StreamingBubble(
-              text: state.streaming,
-              reasoning: state.streamingReasoning,
-              strings: s,
-              speaker: state.streamingSpeaker?.name,
-              stageLabel: state.stage == null ? null : _stageLabel(s, state.stage!),
-            ),
-          if (state.pending != null)
-            PendingPatchCard(
-              strings: s,
-              proposal: state.pendingProposal,
-              turn: state.pending,
-              state: session?.state,
-              onApply: controller.applyPending,
-              onDiscard: controller.discardPending,
-            ),
-          if (state.castProposals.isNotEmpty) ...<Widget>[
-            if (state.castProposals.length > 1)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 2, 12, 0),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: <Widget>[
-                    TextButton(
-                      style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
-                      onPressed: controller.dismissAllCastProposals,
-                      child: Text(s['play.castDismissAll']),
-                    ),
-                    const SizedBox(width: 4),
-                    FilledButton.tonal(
-                      style: FilledButton.styleFrom(minimumSize: const Size(44, 44)),
-                      onPressed: () => unawaited(controller.acceptAllCastProposals()),
-                      child: Text(s['play.castAcceptAll']),
-                    ),
-                  ],
+                              ),
+                            // A fresh story has no transcript yet; without this the
+                            // first screen is just blank space.
+                            if (showOpening)
+                              _OpeningCard(
+                                strings: s,
+                                synopsis: openingSynopsis,
+                                scene: sceneFacts,
+                                cast: openingCast,
+                                needsSetup: state.needsSetup,
+                                greetings: openingGreetings,
+                                onPickGreeting: (String text) =>
+                                    unawaited(controller.startWithGreeting(text)),
+                              ),
+                          ],
+                        );
+                      }
+                      if (index == state.messages.length + 1) {
+                        return _StreamingBubble(
+                          text: state.streaming,
+                          reasoning: state.streamingReasoning,
+                          strings: s,
+                          speaker: state.streamingSpeaker?.name,
+                          stageLabel: state.stage == null ? null : _stageLabel(s, state.stage!),
+                        );
+                      }
+                      final Message message = state.messages[index - 1];
+                      final int listIndex = index - 1;
+                      final Character? speaker =
+                          message.characterId == null ? null : cast[message.characterId];
+                      final bool systemNote = message.kind == MessageKind.systemNote ||
+                          message.role == MessageRole.system;
+                      final bool useAvg = avgMode &&
+                          !systemNote &&
+                          message.role != MessageRole.user &&
+                          message.kind != MessageKind.image;
+                      // Only the newest reply can carry a swipe strip; querying every
+                      // row on every streaming frame would hammer SQLite.
+                      final int swipeCount = listIndex != lastReplyIndex ||
+                              session == null ||
+                              message.role == MessageRole.user
+                          ? 0
+                          : session.swipesOf(message.id).length;
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          if (useAvg)
+                            AvgMessageView(
+                              message: message,
+                              cast: cast,
+                              settings: readingSettings,
+                              strings: s,
+                              displayTransform: (String text) =>
+                                  ref.read(runtimeProvider).pluginManager.displayText(
+                                        text,
+                                        storyId: widget.storyId,
+                                        worldId: state.session?.story.worldId,
+                                      ),
+                              onLongPressAt: (int? segment) => unawaited(
+                                _showMessageMenu(
+                                  message,
+                                  controller,
+                                  s,
+                                  segmentIndex: segment,
+                                ),
+                              ),
+                            )
+                          else
+                            _MessageBubble(
+                              message: message,
+                              character: speaker,
+                              strings: s,
+                              onLongPress: () => _showMessageMenu(message, controller, s),
+                              onAvatarLongPress: speaker == null || story == null
+                                  ? null
+                                  : () => unawaited(
+                                        openAvatarSheet(
+                                          context,
+                                          worldId: story.worldId,
+                                          character: speaker,
+                                        ),
+                                      ),
+                            ),
+                          if (listIndex == lastReplyIndex && swipeCount >= 1)
+                            SwipeBar(
+                              index: message.activeSwipeIndex.clamp(0, swipeCount - 1).toInt(),
+                              count: swipeCount,
+                              strings: s,
+                              onPrevious: () => unawaited(_swipe(message, -1)),
+                              onNext: () => unawaited(_swipe(message, 1)),
+                              regenerating: state.busy,
+                              onRegenerate: () => unawaited(_regenerate(message, controller)),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
                 ),
               ),
-            for (final CastProposal proposal in state.castProposals)
-              PendingCastCard(
-                key: ValueKey<String>(proposal.id),
+              if (state.canRetryGeneration && state.error == null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(minimumSize: const Size(44, 44)),
+                      onPressed: () => unawaited(controller.retry()),
+                      icon: const Icon(Icons.refresh, size: 18),
+                      label: Text(s['play.retryGeneration']),
+                    ),
+                  ),
+                ),
+              if (state.pending != null)
+                PendingPatchCard(
+                  strings: s,
+                  proposal: state.pendingProposal,
+                  turn: state.pending,
+                  state: session?.state,
+                  onApply: controller.applyPending,
+                  onDiscard: controller.discardPending,
+                ),
+              if (state.castProposals.isNotEmpty) ...<Widget>[
+                if (state.castProposals.length > 1)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 2, 12, 0),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: <Widget>[
+                        TextButton(
+                          style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+                          onPressed: controller.dismissAllCastProposals,
+                          child: Text(s['play.castDismissAll']),
+                        ),
+                        const SizedBox(width: 4),
+                        FilledButton.tonal(
+                          style: FilledButton.styleFrom(minimumSize: const Size(44, 44)),
+                          onPressed: () => unawaited(controller.acceptAllCastProposals()),
+                          child: Text(s['play.castAcceptAll']),
+                        ),
+                      ],
+                    ),
+                  ),
+                for (final CastProposal proposal in state.castProposals)
+                  PendingCastCard(
+                    key: ValueKey<String>(proposal.id),
+                    strings: s,
+                    proposal: proposal,
+                    onAccept: (CastProposalDraft draft) => unawaited(
+                      controller.acceptCastProposal(proposal.id, edits: draft),
+                    ),
+                    onDismiss: () => controller.dismissCastProposal(proposal.id),
+                  ),
+              ],
+              // Suggestions come from a live turn, so on a fresh story with no
+              // provider they would be buttons that cannot do anything.
+              if (state.suggestions.isNotEmpty &&
+                  !state.busy &&
+                  !(state.messages.isEmpty && state.needsSetup))
+                _SuggestionRow(
+                  items: state.suggestions,
+                  onPick: (String value) => _send(value),
+                  // Long-press puts the suggestion in the composer for editing
+                  // instead of sending it verbatim.
+                  onEdit: (String value) {
+                    _input.text = value;
+                    _input.selection = TextSelection.collapsed(offset: _input.text.length);
+                    _focus.requestFocus();
+                  },
+                ),
+              _Composer(
+                controller: _input,
+                directorController: _director,
+                directorOpen: _directorOpen,
+                onToggleDirector: () => setState(() => _directorOpen = !_directorOpen),
+                focusNode: _focus,
+                busy: state.busy,
                 strings: s,
-                proposal: proposal,
-                onAccept: (CastProposalDraft draft) => unawaited(
-                  controller.acceptCastProposal(proposal.id, edits: draft),
-                ),
-                onDismiss: () => controller.dismissCastProposal(proposal.id),
+                streaming: state.streaming.isNotEmpty || state.streamingReasoning.isNotEmpty,
+                ready: session != null,
+                canSend: session != null && !state.needsSetup,
+                onSend: _send,
+                onStop: controller.stop,
+                onPreview: () => _showPreview(state, controller),
               ),
-          ],
-          // Suggestions come from a live turn, so on a fresh story with no
-          // provider they would be buttons that cannot do anything.
-          if (state.suggestions.isNotEmpty &&
-              !state.busy &&
-              !(state.messages.isEmpty && state.needsSetup))
-            _SuggestionRow(
-              items: state.suggestions,
-              onPick: (String value) => _send(value),
-              // Long-press puts the suggestion in the composer for editing
-              // instead of sending it verbatim.
-              onEdit: (String value) {
-                _input.text = value;
-                _input.selection =
-                    TextSelection.collapsed(offset: _input.text.length);
-                _focus.requestFocus();
-              },
-            ),
-          _Composer(
-            controller: _input,
-            directorController: _director,
-            directorOpen: _directorOpen,
-            onToggleDirector: () => setState(() => _directorOpen = !_directorOpen),
-            focusNode: _focus,
-            busy: state.busy,
-            strings: s,
-            streaming: state.streaming.isNotEmpty || state.streamingReasoning.isNotEmpty,
-            ready: session != null,
-            canSend: session != null && !state.needsSetup,
-            onSend: _send,
-            onStop: controller.stop,
-            onPreview: () => _showPreview(state, controller),
+            ],
           ),
-        ],
-      ),
         ),
       ),
     );
@@ -1012,9 +1029,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
                 ),
               ListTile(
                 leading: const Icon(Icons.edit_note),
-                title: Text(segmentIndex == null
-                    ? s['play.edit']
-                    : s['play.editWhole']),
+                title: Text(segmentIndex == null ? s['play.edit'] : s['play.editWhole']),
                 onTap: () => Navigator.of(context).pop('edit'),
               ),
               ListTile(
@@ -1111,9 +1126,8 @@ class _PlayPageState extends ConsumerState<PlayPage> {
       case 'pinCanon':
         controller.pinMessageAsCanon(message.id);
       case 'diagnostics':
-        final Turn? turn = message.turnId == null
-            ? null
-            : ref.read(runtimeProvider).turns.byId(message.turnId!);
+        final Turn? turn =
+            message.turnId == null ? null : ref.read(runtimeProvider).turns.byId(message.turnId!);
         if (!mounted) return;
         await showTurnDiagnosticsSheet(
           context,
@@ -1174,8 +1188,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
             separatorBuilder: (_, __) => const Divider(height: 1),
             itemBuilder: (BuildContext context, int index) {
               final MessageRevision revision = revisions[index];
-              final String when =
-                  DateFormat('MM-dd HH:mm:ss').format(revision.createdAt.toLocal());
+              final String when = DateFormat('MM-dd HH:mm:ss').format(revision.createdAt.toLocal());
               return ListTile(
                 dense: true,
                 title: Text('$when · ${_revisionReason(s, revision.reason)}'),
@@ -1512,10 +1525,8 @@ class _ChatBackdrop extends StatelessWidget {
         Positioned.fill(
           child: IgnorePointer(
             child: ColoredBox(
-              color: Theme.of(context)
-                  .colorScheme
-                  .surface
-                  .withValues(alpha: opacity.clamp(0.0, 1.0)),
+              color:
+                  Theme.of(context).colorScheme.surface.withValues(alpha: opacity.clamp(0.0, 1.0)),
             ),
           ),
         ),
@@ -1779,8 +1790,7 @@ class _StreamingBubble extends StatelessWidget {
                       ),
                 ),
               ),
-            if (reasoning.isNotEmpty)
-              _ReasoningPanel(reasoning: reasoning, strings: strings),
+            if (reasoning.isNotEmpty) _ReasoningPanel(reasoning: reasoning, strings: strings),
             if (stageLabel != null && stageLabel!.isNotEmpty)
               Padding(
                 padding: EdgeInsets.only(bottom: text.isEmpty ? 0 : 6),
@@ -1900,8 +1910,8 @@ class PendingPatchCard extends StatelessWidget {
                 child: Text(
                   strings['play.pendingPatch'],
                   style: theme.textTheme.titleSmall?.copyWith(
-                        color: scheme.onTertiaryContainer,
-                      ),
+                    color: scheme.onTertiaryContainer,
+                  ),
                 ),
               ),
             ],
@@ -1950,9 +1960,9 @@ class PendingPatchCard extends StatelessWidget {
             Text(
               proposal!,
               style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onTertiaryContainer,
-                    height: 1.5,
-                  ),
+                color: scheme.onTertiaryContainer,
+                height: 1.5,
+              ),
             ),
           ],
           if (issues.isNotEmpty) ...<Widget>[
@@ -1999,8 +2009,7 @@ class PendingPatchCard extends StatelessWidget {
       if (issues is! List) return const <Map<String, Object?>>[];
       return <Map<String, Object?>>[
         for (final Object? entry in issues)
-          if (entry is Map)
-            entry.map((Object? k, Object? v) => MapEntry(k.toString(), v)),
+          if (entry is Map) entry.map((Object? k, Object? v) => MapEntry(k.toString(), v)),
       ];
     } on FormatException {
       return const <Map<String, Object?>>[];
@@ -2184,8 +2193,7 @@ class PendingCastCard extends StatelessWidget {
                 onPressed: () async {
                   final CastProposalDraft? edited = await showDialog<CastProposalDraft>(
                     context: context,
-                    builder: (BuildContext context) =>
-                        _CastEditDialog(strings: strings, draft: d),
+                    builder: (BuildContext context) => _CastEditDialog(strings: strings, draft: d),
                   );
                   if (edited != null) onAccept(edited);
                 },
@@ -2372,79 +2380,76 @@ class _Composer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final String? blocked = canSend
-        ? null
-        : (ready ? strings['play.needsSetup'] : strings['play.notReady']);
+    final String? blocked =
+        canSend ? null : (ready ? strings['play.needsSetup'] : strings['play.notReady']);
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
-        const SingleActivator(LogicalKeyboardKey.enter, control: true): () =>
-            onSend(),
-        const SingleActivator(LogicalKeyboardKey.enter, meta: true): () =>
-            onSend(),
+        const SingleActivator(LogicalKeyboardKey.enter, control: true): () => onSend(),
+        const SingleActivator(LogicalKeyboardKey.enter, meta: true): () => onSend(),
       },
       child: SafeArea(
-      top: false,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          if (directorOpen)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
-              child: TextField(
-                controller: directorController,
-                minLines: 2,
-                maxLines: 4,
-                style: Theme.of(context).textTheme.bodySmall,
-                decoration: InputDecoration(
-                  isDense: true,
-                  labelText: strings['play.ooc.label'],
-                  hintText: strings['play.ooc.hint'],
-                  border: const OutlineInputBorder(),
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (directorOpen)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+                child: TextField(
+                  controller: directorController,
+                  minLines: 2,
+                  maxLines: 4,
+                  style: Theme.of(context).textTheme.bodySmall,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    labelText: strings['play.ooc.label'],
+                    hintText: strings['play.ooc.hint'],
+                    border: const OutlineInputBorder(),
+                  ),
                 ),
               ),
-            ),
-          QuickSymbolsBar(controller: controller, strings: strings, enabled: ready),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(6, 4, 12, 8),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: <Widget>[
-                IconButton(
-                  tooltip: strings['play.ooc.label'],
-                  isSelected: directorOpen,
-                  icon: const Icon(Icons.sticky_note_2_outlined),
-                  onPressed: onToggleDirector,
-                ),
-                IconButton(
-                  tooltip: strings['play.preview'],
-                  icon: const Icon(Icons.visibility_outlined),
-                  onPressed: onPreview,
-                ),
-                Expanded(
-                  child: TextField(
-                    controller: controller,
-                    focusNode: focusNode,
-                    enabled: ready,
-                    minLines: 1,
-                    maxLines: 5,
-                    textInputAction: TextInputAction.newline,
-                    decoration: InputDecoration(hintText: strings['play.inputHint']),
+            QuickSymbolsBar(controller: controller, strings: strings, enabled: ready),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(6, 4, 12, 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: <Widget>[
+                  IconButton(
+                    tooltip: strings['play.ooc.label'],
+                    isSelected: directorOpen,
+                    icon: const Icon(Icons.sticky_note_2_outlined),
+                    onPressed: onToggleDirector,
                   ),
-                ),
-                const SizedBox(width: 8),
-                Tooltip(
-                  message: blocked ?? (streaming ? strings['play.stop'] : strings['play.send']),
-                  child: IconButton.filled(
-                    icon: Icon(streaming ? Icons.stop : Icons.arrow_upward),
-                    onPressed:
-                        streaming ? onStop : (canSend ? () => onSend() : null),
+                  IconButton(
+                    tooltip: strings['play.preview'],
+                    icon: const Icon(Icons.visibility_outlined),
+                    onPressed: onPreview,
                   ),
-                ),
-              ],
+                  Expanded(
+                    child: TextField(
+                      controller: controller,
+                      focusNode: focusNode,
+                      enabled: ready,
+                      minLines: 1,
+                      maxLines: 5,
+                      textInputAction: TextInputAction.newline,
+                      decoration: InputDecoration(hintText: strings['play.inputHint']),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Tooltip(
+                    message: blocked ?? (busy ? strings['play.stop'] : strings['play.send']),
+                    child: IconButton.filled(
+                      style: IconButton.styleFrom(minimumSize: const Size(44, 44)),
+                      icon: Icon(busy ? Icons.stop : Icons.arrow_upward),
+                      onPressed: busy ? onStop : (canSend ? () => onSend() : null),
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-        ],
-      ),
+          ],
+        ),
       ),
     );
   }
@@ -2729,9 +2734,7 @@ class _PreviewSheet extends StatelessWidget {
             strings['sampling.field.stopSequences'],
             plan.disabled.contains(SamplingField.stopSequences)
                 ? notSent
-                : (plan.stopSequences.isEmpty
-                    ? off
-                    : plan.stopSequences.join(' | ')),
+                : (plan.stopSequences.isEmpty ? off : plan.stopSequences.join(' | ')),
           ),
           if (notes.isNotEmpty) ...<Widget>[
             const SizedBox(height: 6),

@@ -106,6 +106,12 @@ class Message {
   bool get isPlayer => role == MessageRole.user;
   bool get isVisible => !deleted && kind != MessageKind.systemNote;
 
+  /// True when [content] is the untouched model prose rather than a rendering.
+  bool get rawProseAvailable => meta['rawProseAvailable'] == true;
+
+  /// Returns a copy of [meta] with [rawProseAvailable] set to [value].
+  Json metaWithRawProseFlag(bool value) => <String, Object?>{...meta, 'rawProseAvailable': value};
+
   Message copyWith({
     String? content,
     MessageKind? kind,
@@ -154,7 +160,9 @@ class Message {
         kind: _kindFrom(r['kind'] as String?),
         content: (r['content'] as String?) ?? '',
         characterId: strOrNull(r['character_id']),
-        imagePaths: r['image_paths'] is String ? _decodeList(r['image_paths']! as String) : const <String>[],
+        imagePaths: r['image_paths'] is String
+            ? _decodeList(r['image_paths']! as String)
+            : const <String>[],
         version: intOr(r['version'], 0),
         turnId: strOrNull(r['turn_id']),
         replyToId: strOrNull(r['reply_to_id']),

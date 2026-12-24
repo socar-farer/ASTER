@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../domain/common.dart';
 import '../domain/message.dart';
 import '../domain/narrative_segments.dart';
@@ -22,11 +24,12 @@ class MessageDao {
   final AppDatabase db;
 
   /// Next free seq in a branch. Must be called inside a write transaction.
-  int nextSeq(String branchId) =>
-      db.scalarInt('SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE branch_id = ?', <Object?>[branchId]);
+  int nextSeq(String branchId) => db.scalarInt(
+      'SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE branch_id = ?', <Object?>[branchId]);
 
   Message? byId(String id) {
-    final Map<String, Object?>? row = db.queryOne('SELECT * FROM messages WHERE id = ?', <Object?>[id]);
+    final Map<String, Object?>? row =
+        db.queryOne('SELECT * FROM messages WHERE id = ?', <Object?>[id]);
     return row == null ? null : Message.fromRow(row);
   }
 
@@ -142,12 +145,51 @@ class MessageDao {
   ///
   /// Callers must run this inside [AppDatabase.write] together with whatever
   /// invalidation the edit implies (derived summaries covering this seq).
-  void editContent(Message original, String newContent, {required MessageRevision revision}) {
-    insertRevision(revision);
+  void editContent(
+    Message original,
+    String newContent, {
+    required MessageRevision revision,
+    List<NarrativeSegment>? segments,
+    Map<String, Object?>? meta,
+  }) {
+    db.write(() {
+      insertRevision(revision);
+      updateMessageContentAndSegments(
+        original.id,
+        newContent,
+        segments: segments,
+        meta: meta ?? original.meta,
+      );
+    });
+  }
+
+  /// Updates content and segments together so the structured view never goes
+  /// stale. When [segments] is omitted they are re-parsed from [content]; meta
+  /// is only overwritten when [meta] is non-null.
+  void updateMessageContentAndSegments(
+    String messageId,
+    String content, {
+    List<NarrativeSegment>? segments,
+    Map<String, Object?>? meta,
+  }) {
+    final List<NarrativeSegment> nextSegments = segments ?? _reparseSegments(content);
     db.db.execute(
-      'UPDATE messages SET content = ?, edited = 1, segments = ? WHERE id = ?',
-      <Object?>[newContent, segmentsToJson(const <NarrativeSegment>[]), original.id],
+      'UPDATE messages SET content = ?, edited = 1, segments = ?, '
+      'meta = COALESCE(?, meta) WHERE id = ?',
+      <Object?>[
+        content,
+        segmentsToJson(nextSegments),
+        meta == null ? null : jsonEncode(meta),
+        messageId,
+      ],
     );
+  }
+
+  static List<NarrativeSegment> _reparseSegments(String content) {
+    final List<NarrativeSegment> parsed = const SegmentParser().parse(content).segments;
+    if (parsed.isNotEmpty) return parsed;
+    if (content.trim().isEmpty) return const <NarrativeSegment>[];
+    return <NarrativeSegment>[NarrativeSegment.narration(content)];
   }
 
   /// Points the message at another candidate version and rewrites the visible
@@ -255,9 +297,7 @@ class MessageDao {
         terms.where((String t) => t.runes.length < 3).toList(growable: false);
     if (long.isNotEmpty) {
       final String query = long.map((String t) => '"$t"').join(' AND ');
-      final String extra = short
-          .map((String _) => r"m.content LIKE ? ESCAPE '\'")
-          .join(' AND ');
+      final String extra = short.map((String _) => r"m.content LIKE ? ESCAPE '\'").join(' AND ');
       try {
         return db.query(
           'SELECT m.id, m.branch_id, m.seq, m.content, m.role, m.character_id, m.created_at, '
@@ -277,9 +317,7 @@ class MessageDao {
   }
 
   List<Map<String, Object?>> _likeSearch(String storyId, List<String> terms, int limit) {
-    final String clauses = terms
-        .map((String _) => r"m.content LIKE ? ESCAPE '\'")
-        .join(' AND ');
+    final String clauses = terms.map((String _) => r"m.content LIKE ? ESCAPE '\'").join(' AND ');
     return db.query(
       'SELECT m.id, m.branch_id, m.seq, m.content, m.role, m.character_id, m.created_at, '
       'b.name AS branch_name '
@@ -309,7 +347,14 @@ class MessageDao {
     db.db.execute(
       'INSERT INTO message_revisions(id, message_id, content, reason, edited_by, created_at) '
       'VALUES(?, ?, ?, ?, ?, ?)',
-      <Object?>[row['id'], row['message_id'], row['content'], row['reason'], row['edited_by'], row['created_at']],
+      <Object?>[
+        row['id'],
+        row['message_id'],
+        row['content'],
+        row['reason'],
+        row['edited_by'],
+        row['created_at']
+      ],
     );
   }
 }

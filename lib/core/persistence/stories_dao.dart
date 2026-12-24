@@ -11,7 +11,8 @@ class StoryDao {
   final AppDatabase db;
 
   Story? byId(String id) {
-    final Map<String, Object?>? row = db.queryOne('SELECT * FROM stories WHERE id = ?', <Object?>[id]);
+    final Map<String, Object?>? row =
+        db.queryOne('SELECT * FROM stories WHERE id = ?', <Object?>[id]);
     return row == null ? null : Story.fromRow(row);
   }
 
@@ -51,8 +52,7 @@ class StoryDao {
       ids,
     );
     return <String, int>{
-      for (final Map<String, Object?> r in rows)
-        (r['story_id'] as String): intOr(r['n'], 0),
+      for (final Map<String, Object?> r in rows) (r['story_id'] as String): intOr(r['n'], 0),
     };
   }
 
@@ -115,7 +115,11 @@ class StoryDao {
   void updateSettings(String storyId, StorySettings settings) {
     db.db.execute(
       'UPDATE stories SET settings = ?, updated_at = ? WHERE id = ?',
-      <Object?>[jsonEncode(settings.toJson()), DateTime.now().toUtc().millisecondsSinceEpoch, storyId],
+      <Object?>[
+        jsonEncode(settings.toJson()),
+        DateTime.now().toUtc().millisecondsSinceEpoch,
+        storyId
+      ],
     );
   }
 
@@ -158,6 +162,18 @@ class StoryDao {
   /// character may use them, and deleting a story must not destroy shared art.
   void deleteCascade(String storyId) {
     db.write(() {
+      // Clean non-FK tasks/phrases before turns and beats disappear.
+      db.db.execute(
+        'DELETE FROM turn_post_commit_tasks WHERE turn_id IN '
+        '(SELECT id FROM turns WHERE story_id = ?) OR turn_id IN '
+        '(SELECT id FROM turn_beats WHERE story_id = ?)',
+        <Object?>[storyId, storyId],
+      );
+      db.db.execute(
+        "DELETE FROM banned_phrases WHERE story_id = ? OR (scope = 'story' AND scope_id = ?) "
+        "OR (scope = 'branch' AND scope_id IN (SELECT id FROM branches WHERE story_id = ?))",
+        <Object?>[storyId, storyId, storyId],
+      );
       for (final String table in <String>[
         'style_profiles',
         'regex_rules',
@@ -166,6 +182,10 @@ class StoryDao {
         'request_ledger',
         'outline_nodes',
         'story_outlines',
+        'fact_candidates',
+        'outline_suggestions',
+        'progress_events',
+        'turn_beats',
       ]) {
         db.db.execute('DELETE FROM $table WHERE story_id = ?', <Object?>[storyId]);
       }
@@ -193,7 +213,8 @@ class StoryDao {
   // ---------------------------------------------------------------- branches
 
   Branch? branchById(String id) {
-    final Map<String, Object?>? row = db.queryOne('SELECT * FROM branches WHERE id = ?', <Object?>[id]);
+    final Map<String, Object?>? row =
+        db.queryOne('SELECT * FROM branches WHERE id = ?', <Object?>[id]);
     return row == null ? null : Branch.fromRow(row);
   }
 
@@ -241,7 +262,8 @@ class StoryDao {
   }
 
   void archiveBranch(String branchId, {bool archived = true}) {
-    db.db.execute('UPDATE branches SET archived = ? WHERE id = ?', <Object?>[archived ? 1 : 0, branchId]);
+    db.db.execute(
+        'UPDATE branches SET archived = ? WHERE id = ?', <Object?>[archived ? 1 : 0, branchId]);
   }
 
   void renameBranch(String branchId, String name) {
@@ -270,6 +292,18 @@ class StoryDao {
       db.db.execute('DELETE FROM narrative_threads WHERE branch_id = ?', <Object?>[branchId]);
       db.db.execute('DELETE FROM derived_artifacts WHERE branch_id = ?', <Object?>[branchId]);
       db.db.execute('DELETE FROM image_tasks WHERE branch_id = ?', <Object?>[branchId]);
+      db.db.execute(
+        'DELETE FROM turn_post_commit_tasks WHERE turn_id IN '
+        '(SELECT id FROM turns WHERE branch_id = ?) OR turn_id IN '
+        '(SELECT id FROM turn_beats WHERE branch_id = ?)',
+        <Object?>[branchId, branchId],
+      );
+      db.db.execute('DELETE FROM fact_candidates WHERE branch_id = ?', <Object?>[branchId]);
+      db.db.execute('DELETE FROM outline_suggestions WHERE branch_id = ?', <Object?>[branchId]);
+      db.db.execute(
+        "DELETE FROM banned_phrases WHERE scope = 'branch' AND scope_id = ?",
+        <Object?>[branchId],
+      );
       db.db.execute('DELETE FROM branches WHERE id = ?', <Object?>[branchId]);
     });
   }
