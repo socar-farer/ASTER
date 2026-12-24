@@ -47,6 +47,7 @@ import 'lore_editor.dart';
 import 'memory_browser_sheet.dart';
 import 'outline_sheet.dart';
 import 'play_controller.dart';
+import 'prompt_structure_sheet.dart';
 import 'reading_settings_sheet.dart';
 import 'search_sheet.dart';
 import 'state_browser_sheet.dart';
@@ -371,6 +372,17 @@ class _PlayPageState extends ConsumerState<PlayPage> {
             onSelected: (String value) => _onMenu(value, state, controller),
             itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
               // Reading
+              PopupMenuItem<String>(
+                value: 'promptStructure',
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    const Icon(Icons.view_list_outlined, size: 18),
+                    const SizedBox(width: 8),
+                    Text(s['promptPanel.title']),
+                  ],
+                ),
+              ),
               PopupMenuItem<String>(value: 'preview', child: Text(s['play.preview'])),
               PopupMenuItem<String>(value: 'reading', child: Text(s['reading.title'])),
               PopupMenuItem<String>(
@@ -422,14 +434,19 @@ class _PlayPageState extends ConsumerState<PlayPage> {
                   retryLabel: s['common.retry'],
                   // Transient transport failures re-run the failed turn without
                   // duplicating the player's line; anything else needs a reload.
-                  onRetry: () => unawaited(
-                    _isTurnRetryable(state.error!.kind) ||
-                            (state.canRetryGeneration &&
-                                (state.messages.lastOrNull?.role == MessageRole.user ||
-                                    state.resumableBeatId != null))
-                        ? controller.retry()
-                        : controller.init(),
-                  ),
+                  onRetry: state.error!.kind == FailureKind.budgetExceeded
+                      ? () => unawaited(context.push<void>('/settings?story=${widget.storyId}'))
+                      : () => unawaited(
+                            _isTurnRetryable(state.error!.kind) ||
+                                    (state.canRetryGeneration &&
+                                        (state.messages.lastOrNull?.role == MessageRole.user ||
+                                            state.resumableBeatId != null))
+                                ? controller.retry()
+                                : controller.init(),
+                          ),
+                  retryLabelOverride: state.error!.kind == FailureKind.budgetExceeded
+                      ? s['promptPanel.openBudgetSettings']
+                      : null,
                   onDismiss: () =>
                       ref.read(playControllerProvider(widget.storyId).notifier).dismissError(),
                 ),
@@ -724,6 +741,13 @@ class _PlayPageState extends ConsumerState<PlayPage> {
   Future<void> _onMenu(String value, PlayState state, PlayController controller) async {
     final AppStrings s = ref.read(stringsProvider);
     switch (value) {
+      case 'promptStructure':
+        await showPromptStructureSheet(
+          context,
+          storyId: widget.storyId,
+          session: state.session,
+          initialDraft: _input.text,
+        );
       case 'preview':
         _showPreview(state, controller);
       case 'reading':
@@ -2461,6 +2485,7 @@ class _ErrorBanner extends StatelessWidget {
     required this.onDismiss,
     this.title,
     this.retryLabel = '',
+    this.retryLabelOverride,
     this.onRetry,
   });
 
@@ -2470,6 +2495,7 @@ class _ErrorBanner extends StatelessWidget {
   final String? title;
   final VoidCallback onDismiss;
   final String retryLabel;
+  final String? retryLabelOverride;
   final VoidCallback? onRetry;
 
   @override
@@ -2502,13 +2528,15 @@ class _ErrorBanner extends StatelessWidget {
           ),
           if (onRetry != null)
             TextButton(
+              style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
               onPressed: onRetry,
               child: Text(
-                retryLabel,
+                retryLabelOverride ?? retryLabel,
                 style: TextStyle(color: scheme.onErrorContainer),
               ),
             ),
           IconButton(
+            constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
             icon: Icon(Icons.close, color: scheme.onErrorContainer, size: 18),
             onPressed: onDismiss,
           ),

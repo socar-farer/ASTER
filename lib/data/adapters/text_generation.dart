@@ -4,12 +4,19 @@ import '../../core/failures.dart';
 
 /// Provider-neutral chat message.
 class ChatMessage {
-  const ChatMessage(this.role, this.content);
+  const ChatMessage(this.role, this.content, {this.name});
 
   final String role;
   final String content;
 
-  Map<String, Object?> toJson() => <String, Object?>{'role': role, 'content': content};
+  /// Optional speaker name forwarded by protocols that support it (OpenAI).
+  final String? name;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'role': role,
+        'content': content,
+        if (name != null && name!.isNotEmpty) 'name': name,
+      };
 }
 
 class GenerationRequest {
@@ -58,13 +65,9 @@ class GenerationRequest {
         caps.maxTemperature > 0 ? caps.maxTemperature.clamp(0.0, 2.0) : 2.0;
     final Map<String, Object?> body = <String, Object?>{
       'model': model,
-      if (caps.temperature)
-        'temperature': temperature.clamp(0.0, maxTemperature).toDouble(),
+      if (caps.temperature) 'temperature': temperature.clamp(0.0, maxTemperature).toDouble(),
       if (caps.topP) 'top_p': topP.clamp(0.0, 1.0).toDouble(),
-      if (caps.maxCompletionTokens)
-        'max_completion_tokens': maxTokens
-      else
-        'max_tokens': maxTokens,
+      if (caps.maxCompletionTokens) 'max_completion_tokens': maxTokens else 'max_tokens': maxTokens,
       'stream': stream,
       if (stop.isNotEmpty && caps.stopSequences) 'stop': stop,
       if (frequencyPenalty != null && caps.frequencyPenalty)
@@ -92,7 +95,11 @@ class GenerationRequest {
         if (msgs.isEmpty) {
           msgs.add(ChatMessage('user', system.toString().trim()));
         } else {
-          msgs[0] = ChatMessage(msgs.first.role, '${system.toString().trim()}\n\n${msgs.first.content}');
+          msgs[0] = ChatMessage(
+            msgs.first.role,
+            '${system.toString().trim()}\n\n${msgs.first.content}',
+            name: msgs.first.name,
+          );
         }
       }
     } else {

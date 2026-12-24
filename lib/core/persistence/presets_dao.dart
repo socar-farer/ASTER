@@ -1,4 +1,5 @@
 import '../domain/preset.dart';
+import '../domain/story.dart';
 import 'database.dart';
 
 /// Storage for prompt presets.
@@ -29,15 +30,34 @@ class PresetDao {
     return row == null ? null : Preset.fromRow(row);
   }
 
-  /// The preset a story should use: its own default, else the global default,
-  /// else the first enabled one.
-  Preset? defaultFor(String storyId) {
-    final List<Preset> candidates = all(storyId: storyId, enabledOnly: true);
-    for (final Preset p in candidates) {
-      if (p.isDefault) return p;
+  /// Effective preset for [storyId]:
+  /// explicit in-scope [activePresetId] -> story default -> global default -> null.
+  ///
+  /// Explicit selection wins even when `enabled` or `isDefault` is false, and
+  /// enabled non-default candidates are never used as an implicit fallback.
+  Preset? defaultFor(String storyId, {String? activePresetId}) {
+    if (activePresetId != null) {
+      final Preset? selected = byId(activePresetId);
+      if (selected != null && (selected.storyId == null || selected.storyId == storyId)) {
+        return selected;
+      }
     }
-    return candidates.isEmpty ? null : candidates.first;
+    final Map<String, Object?>? storyRow = db.queryOne(
+      'SELECT * FROM presets WHERE story_id = ? AND is_default = 1 AND enabled = 1 '
+      'ORDER BY updated_at DESC, name ASC LIMIT 1',
+      <Object?>[storyId],
+    );
+    if (storyRow != null) return Preset.fromRow(storyRow);
+    final Map<String, Object?>? globalRow = db.queryOne(
+      'SELECT * FROM presets WHERE story_id IS NULL AND is_default = 1 AND enabled = 1 '
+      'ORDER BY updated_at DESC, name ASC LIMIT 1',
+    );
+    return globalRow == null ? null : Preset.fromRow(globalRow);
   }
+
+  /// Resolves using the story's explicit `activePresetId` preference.
+  Preset? resolveForStory(String storyId, StorySettings settings) =>
+      defaultFor(storyId, activePresetId: settings.activePresetId);
 
   void upsert(Preset preset) {
     final row = preset.toRow();
@@ -74,6 +94,23 @@ class PresetDao {
         row['updated_at'],
       ],
     );
+  }
+
+  /// Optimistic-concurrency write. Returns false when the stored revision no
+  /// longer matches [expectedRevision] (or a non-zero [expectedRevision] is
+  /// supplied for a row that does not exist).
+  bool upsertWithRevision(Preset preset, {int? expectedRevision}) {
+    return db.write<bool>(() {
+      final Preset? existing = byId(preset.id);
+      if (expectedRevision != null) {
+        final int currentRevision = existing?.revision ?? 0;
+        if (currentRevision != expectedRevision) return false;
+      }
+      final int nextRevision =
+          existing == null ? (preset.revision <= 0 ? 1 : preset.revision) : existing.revision + 1;
+      upsert(preset.copyWith(revision: nextRevision));
+      return true;
+    });
   }
 
   /// Makes [id] the only default in its scope (global presets and per-story

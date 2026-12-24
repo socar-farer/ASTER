@@ -19,6 +19,12 @@ class PresetBlock {
     this.depth = 0,
     this.systemPrompt = false,
     this.marker = '',
+    this.injectionOrder = 0,
+    this.injectionPosition = 0,
+    this.prefill = '',
+    this.budgetProtected,
+    this.forked = false,
+    this.rawExtensions = const <String, Object?>{},
   });
 
   final String identifier;
@@ -30,19 +36,39 @@ class PresetBlock {
 
   final bool enabled;
 
-  /// Injection depth for this block (0 = in the static prefix).
+  /// Injection depth for this block when [injectionPosition] is 1 (in-chat).
   final int depth;
 
-  /// When true the content is injected as a system message even if [role] is not
-  /// `system`.
+  /// SillyTavern `injection_order` (lower goes first at the same depth).
+  final int injectionOrder;
+
+  /// SillyTavern `injection_position`: 0 = relative (`prompt_order`), 1 = in-chat depth.
+  final int injectionPosition;
+
   final bool systemPrompt;
 
   /// Placeholder name (`chatHistory`, `worldInfoBefore`, …) or empty for text.
   final String marker;
 
+  /// Block-level assistant prefill contributed to the preset prefill.
+  final String prefill;
+
+  /// Explicit budget-protection override; null uses identifier defaults.
+  final bool? budgetProtected;
+
+  final bool forked;
+
+  /// Unmodeled per-block keys preserved verbatim for lossless export.
+  final Map<String, Object?> rawExtensions;
+
   bool get isMarker => marker.isNotEmpty;
+  bool get atDepth => injectionPosition == 1;
+
+  bool get effectiveBudgetProtected =>
+      budgetProtected ?? (identifier == 'main' || identifier == 'jailbreak');
 
   PresetBlock copyWith({
+    String? identifier,
     String? name,
     String? content,
     String? role,
@@ -50,9 +76,16 @@ class PresetBlock {
     int? depth,
     bool? systemPrompt,
     String? marker,
+    int? injectionOrder,
+    int? injectionPosition,
+    String? prefill,
+    bool? budgetProtected,
+    bool clearBudgetProtected = false,
+    bool? forked,
+    Map<String, Object?>? rawExtensions,
   }) {
     return PresetBlock(
-      identifier: identifier,
+      identifier: identifier ?? this.identifier,
       name: name ?? this.name,
       content: content ?? this.content,
       role: role ?? this.role,
@@ -60,6 +93,12 @@ class PresetBlock {
       depth: depth ?? this.depth,
       systemPrompt: systemPrompt ?? this.systemPrompt,
       marker: marker ?? this.marker,
+      injectionOrder: injectionOrder ?? this.injectionOrder,
+      injectionPosition: injectionPosition ?? this.injectionPosition,
+      prefill: prefill ?? this.prefill,
+      budgetProtected: clearBudgetProtected ? null : (budgetProtected ?? this.budgetProtected),
+      forked: forked ?? this.forked,
+      rawExtensions: rawExtensions ?? this.rawExtensions,
     );
   }
 
@@ -72,6 +111,12 @@ class PresetBlock {
         'depth': depth,
         'systemPrompt': systemPrompt,
         'marker': marker,
+        'injectionOrder': injectionOrder,
+        'injectionPosition': injectionPosition,
+        'prefill': prefill,
+        'budgetProtected': budgetProtected,
+        'forked': forked,
+        'rawExtensions': rawExtensions,
       };
 
   static PresetBlock fromJson(Map<String, Object?> json) => PresetBlock(
@@ -83,7 +128,18 @@ class PresetBlock {
         depth: asInt(json['depth']),
         systemPrompt: asBool(json['systemPrompt']),
         marker: asString(json['marker']),
+        injectionOrder: asInt(json['injectionOrder']),
+        injectionPosition: asInt(json['injectionPosition']),
+        prefill: asString(json['prefill']),
+        budgetProtected: json['budgetProtected'] is bool ? json['budgetProtected']! as bool : null,
+        forked: asBool(json['forked']),
+        rawExtensions: _rawMap(json['rawExtensions']),
       );
+
+  static Map<String, Object?> _rawMap(Object? value) {
+    if (value is! Map) return const <String, Object?>{};
+    return value.map((Object? k, Object? v) => MapEntry<String, Object?>('$k', v));
+  }
 }
 
 /// A named prompt preset: the ordered blocks plus the trailing knobs.
@@ -132,6 +188,26 @@ class Preset {
   final int revision;
   final DateTime createdAt;
   final DateTime updatedAt;
+
+  /// Selected SillyTavern `prompt_order` group character_id (kept inside
+  /// `raw_extensions` so no schema migration is needed; stripped on export).
+  static const String activeOrderGroupKey = '__aster_active_order_character_id';
+
+  String? get activePromptOrderCharacterId {
+    final Object? value = rawExtensions[activeOrderGroupKey];
+    if (value == null) return null;
+    return value is String ? value : value.toString();
+  }
+
+  Preset withActivePromptOrderCharacterId(String? characterId) {
+    final Map<String, Object?> next = Map<String, Object?>.of(rawExtensions);
+    if (characterId == null || characterId.isEmpty) {
+      next.remove(activeOrderGroupKey);
+    } else {
+      next[activeOrderGroupKey] = characterId;
+    }
+    return copyWith(rawExtensions: next);
+  }
 
   Preset copyWith({
     String? name,

@@ -198,6 +198,8 @@ class ProviderCapabilities {
             presencePenalty: false,
             minP: false,
             maxTemperature: 1.0,
+            // Anthropic Messages natively continues a trailing assistant turn.
+            prefixCompletion: true,
           ),
         ProviderKind.gemini => const ProviderCapabilities(minP: false),
         ProviderKind.openAiCompatible => const ProviderCapabilities(minP: false),
@@ -282,7 +284,8 @@ class ProviderCapabilities {
       text: j['text'] is bool ? j['text']! as bool : d.text,
       streaming: j['streaming'] is bool ? j['streaming']! as bool : d.streaming,
       vision: j['vision'] is bool ? j['vision']! as bool : d.vision,
-      imageGeneration: j['imageGeneration'] is bool ? j['imageGeneration']! as bool : d.imageGeneration,
+      imageGeneration:
+          j['imageGeneration'] is bool ? j['imageGeneration']! as bool : d.imageGeneration,
       jsonMode: j['jsonMode'] is bool ? j['jsonMode']! as bool : d.jsonMode,
       systemRole: j['systemRole'] is bool ? j['systemRole']! as bool : d.systemRole,
       prefixCompletion:
@@ -290,12 +293,10 @@ class ProviderCapabilities {
       imageToImage: j['imageToImage'] is bool ? j['imageToImage']! as bool : d.imageToImage,
       characterReference:
           j['characterReference'] is bool ? j['characterReference']! as bool : d.characterReference,
-      negativePrompt:
-          j['negativePrompt'] is bool ? j['negativePrompt']! as bool : d.negativePrompt,
+      negativePrompt: j['negativePrompt'] is bool ? j['negativePrompt']! as bool : d.negativePrompt,
       seedControl: j['seedControl'] is bool ? j['seedControl']! as bool : d.seedControl,
       sizeControl: j['sizeControl'] is bool ? j['sizeControl']! as bool : d.sizeControl,
-      maxReferenceImages:
-          intOr(j['maxReferenceImages'], d.maxReferenceImages),
+      maxReferenceImages: intOr(j['maxReferenceImages'], d.maxReferenceImages),
       temperature: j['temperature'] is bool ? j['temperature']! as bool : d.temperature,
       topP: j['topP'] is bool ? j['topP']! as bool : d.topP,
       frequencyPenalty:
@@ -303,14 +304,13 @@ class ProviderCapabilities {
       presencePenalty:
           j['presencePenalty'] is bool ? j['presencePenalty']! as bool : d.presencePenalty,
       minP: j['minP'] is bool ? j['minP']! as bool : d.minP,
-      stopSequences:
-          j['stopSequences'] is bool ? j['stopSequences']! as bool : d.stopSequences,
-      maxTemperature:
-          ((j['maxTemperature'] as num?)?.toDouble() ?? d.maxTemperature)
-              .clamp(0.1, 2.0)
-              .toDouble(),
-      maxCompletionTokens:
-          j['maxCompletionTokens'] is bool ? j['maxCompletionTokens']! as bool : d.maxCompletionTokens,
+      stopSequences: j['stopSequences'] is bool ? j['stopSequences']! as bool : d.stopSequences,
+      maxTemperature: ((j['maxTemperature'] as num?)?.toDouble() ?? d.maxTemperature)
+          .clamp(0.1, 2.0)
+          .toDouble(),
+      maxCompletionTokens: j['maxCompletionTokens'] is bool
+          ? j['maxCompletionTokens']! as bool
+          : d.maxCompletionTokens,
     );
   }
 }
@@ -470,25 +470,25 @@ class ProviderProfile {
       orElse: () => ProviderKind.openAiCompatible,
     );
     return ProviderProfile(
-        id: r['id']! as String,
-        name: (r['name'] as String?) ?? '',
-        kind: kind,
-        baseUrl: (r['base_url'] as String?) ?? '',
-        secretRef: strOrNull(r['secret_ref']),
-        defaultModel: (r['default_model'] as String?) ?? '',
-        models: r['models'] is String ? _strings(r['models']! as String) : const <String>[],
-        capabilities: ProviderCapabilities.fromJson(_json(r['capabilities']), kind: kind),
-        timeoutMs: intOr(r['timeout_ms'], 120000),
-        maxRetries: intOr(r['max_retries'], 2),
-        contextWindow: intOr(r['context_window'], 8000),
-        enabled: intOr(r['enabled'], 1) != 0,
-        extraHeaders: _stringMap(r['extra_headers']),
-        comfy: ComfyConfig.fromJson(_json(r['comfy'])),
-        createdAt: dtOf(r['created_at'] as int?),
-        updatedAt: dtOf(r['updated_at'] as int?),
-        lastCheckedAt: r['last_checked_at'] == null ? null : dtOf(r['last_checked_at'] as int?),
-        lastCheckOk: r['last_check_ok'] == null ? null : intOr(r['last_check_ok'], 0) != 0,
-      );
+      id: r['id']! as String,
+      name: (r['name'] as String?) ?? '',
+      kind: kind,
+      baseUrl: (r['base_url'] as String?) ?? '',
+      secretRef: strOrNull(r['secret_ref']),
+      defaultModel: (r['default_model'] as String?) ?? '',
+      models: r['models'] is String ? _strings(r['models']! as String) : const <String>[],
+      capabilities: ProviderCapabilities.fromJson(_json(r['capabilities']), kind: kind),
+      timeoutMs: intOr(r['timeout_ms'], 120000),
+      maxRetries: intOr(r['max_retries'], 2),
+      contextWindow: intOr(r['context_window'], 8000),
+      enabled: intOr(r['enabled'], 1) != 0,
+      extraHeaders: _stringMap(r['extra_headers']),
+      comfy: ComfyConfig.fromJson(_json(r['comfy'])),
+      createdAt: dtOf(r['created_at'] as int?),
+      updatedAt: dtOf(r['updated_at'] as int?),
+      lastCheckedAt: r['last_checked_at'] == null ? null : dtOf(r['last_checked_at'] as int?),
+      lastCheckOk: r['last_check_ok'] == null ? null : intOr(r['last_check_ok'], 0) != 0,
+    );
   }
 
   Row toRow() => <String, Object?>{

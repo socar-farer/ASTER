@@ -57,6 +57,10 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
   int _imported = 0;
   String? _error;
 
+  /// Newly imported Tavern card stories start in Tavern compatibility mode;
+  /// the user can switch before importing (manual Aster worlds keep their own).
+  PromptMode _promptMode = PromptMode.tavernCompat;
+
   @override
   Widget build(BuildContext context) {
     final AppStrings s = ref.watch(stringsProvider);
@@ -107,6 +111,27 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
           Text(
             s['import.pickHint'],
             style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<PromptMode>(
+            initialValue: _promptMode,
+            decoration: InputDecoration(
+              labelText: s['settings.promptMode'],
+              helperText: s['import.promptModeHint'],
+            ),
+            items: <DropdownMenuItem<PromptMode>>[
+              DropdownMenuItem<PromptMode>(
+                value: PromptMode.tavernCompat,
+                child: Text(s['settings.promptMode.tavernCompat']),
+              ),
+              DropdownMenuItem<PromptMode>(
+                value: PromptMode.asterEnhanced,
+                child: Text(s['settings.promptMode.asterEnhanced']),
+              ),
+            ],
+            onChanged: (PromptMode? value) {
+              if (value != null) setState(() => _promptMode = value);
+            },
           ),
           if (_busy) ...<Widget>[
             const SizedBox(height: 16),
@@ -355,6 +380,7 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
         useAlternates: decision.useAlternateGreetings,
         now: now,
         fileName: item.fileName,
+        promptMode: _promptMode,
       );
     }
 
@@ -381,7 +407,8 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
     final String asterRole = asterString('role');
     final String asterAppearance = asterString('appearance');
     final String asterIdentity = asterString('identityId');
-    final int? asterTheme = aster['themeColor'] is num ? (aster['themeColor']! as num).toInt() : null;
+    final int? asterTheme =
+        aster['themeColor'] is num ? (aster['themeColor']! as num).toInt() : null;
     final int importance = aster['importance'] is num
         ? (aster['importance']! as num).toInt().clamp(1, 5)
         : cardImportance(card);
@@ -410,15 +437,13 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
         aliases: aliases,
         themeColor: asterTheme,
         identityId: asterIdentity.isEmpty ? null : asterIdentity,
-        speechExamples: asterExamples.isNotEmpty
-            ? asterExamples
-            : splitSpeechExamples(card.messageExample),
+        speechExamples:
+            asterExamples.isNotEmpty ? asterExamples : splitSpeechExamples(card.messageExample),
         extra: <String, Object?>{
           if (card.nickname != null) 'nickname': card.nickname,
           if (card.talkativeness != null) 'talkativeness': card.talkativeness,
           if (card.fav) 'fav': true,
-          if (card.groupOnlyGreetings.isNotEmpty)
-            'groupOnlyGreetings': card.groupOnlyGreetings,
+          if (card.groupOnlyGreetings.isNotEmpty) 'groupOnlyGreetings': card.groupOnlyGreetings,
           if (card.worldBookName != null) 'worldBookName': card.worldBookName,
           if (card.depthPrompt != null) 'depthPrompt': card.depthPrompt,
           if (card.aliases.isNotEmpty) 'aliases': card.aliases,
@@ -495,6 +520,7 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
     required bool useAlternates,
     required DateTime now,
     required String fileName,
+    required PromptMode promptMode,
   }) {
     final List<String> greetings = <String>[];
     void addGreeting(String raw) {
@@ -527,7 +553,7 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
         personaId: personaId,
         synopsis: synopsis,
         activeBranchId: branchId,
-        settings: StorySettings(greetings: greetings),
+        settings: StorySettings(greetings: greetings, promptMode: promptMode),
         createdAt: now,
         updatedAt: now,
       ),
@@ -583,7 +609,6 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
     if (flat.length <= max) return flat;
     return '${flat.substring(0, max)}…';
   }
-
 }
 
 class _ReadyCardTile extends StatelessWidget {

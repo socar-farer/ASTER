@@ -257,6 +257,8 @@ class StorySettings {
     this.authorNoteDepth = 4,
     this.prefillPolicy = 'mapAssistant',
     this.extraSettings = const <String, Object?>{},
+    this.samplingSourceLabel = '',
+    this.samplingPresetSnapshot = const <String, Object?>{},
   });
 
   final int maxContextTokens;
@@ -433,6 +435,12 @@ class StorySettings {
   /// Unknown JSON keys preserved verbatim so newer settings round-trip.
   final Json extraSettings;
 
+  /// Source label for preset-applied sampling values (empty = manual/default).
+  final String samplingSourceLabel;
+
+  /// Last applied preset sampling snapshot used for provenance display/restore.
+  final Map<String, Object?> samplingPresetSnapshot;
+
   double get effectiveTranscriptReserveRatio => transcriptReserveRatio.clamp(0.0, 0.8).toDouble();
 
   static const StorySettings defaults = StorySettings();
@@ -525,6 +533,9 @@ class StorySettings {
     int? authorNoteDepth,
     String? prefillPolicy,
     Json? extraSettings,
+    String? samplingSourceLabel,
+    Map<String, Object?>? samplingPresetSnapshot,
+    bool clearSamplingSource = false,
   }) {
     return StorySettings(
       maxContextTokens: maxContextTokens ?? this.maxContextTokens,
@@ -608,6 +619,11 @@ class StorySettings {
       authorNoteDepth: authorNoteDepth ?? this.authorNoteDepth,
       prefillPolicy: prefillPolicy ?? this.prefillPolicy,
       extraSettings: extraSettings ?? this.extraSettings,
+      samplingSourceLabel:
+          clearSamplingSource ? '' : (samplingSourceLabel ?? this.samplingSourceLabel),
+      samplingPresetSnapshot: clearSamplingSource
+          ? const <String, Object?>{}
+          : (samplingPresetSnapshot ?? this.samplingPresetSnapshot),
     );
   }
 
@@ -687,6 +703,8 @@ class StorySettings {
         'authorNoteRole': authorNoteRole,
         'authorNoteDepth': authorNoteDepth,
         'prefillPolicy': prefillPolicy,
+        'samplingSourceLabel': samplingSourceLabel,
+        'samplingPresetSnapshot': samplingPresetSnapshot,
       };
 
   static const Set<String> _knownSettingKeys = <String>{
@@ -763,6 +781,8 @@ class StorySettings {
     'authorNoteRole',
     'authorNoteDepth',
     'prefillPolicy',
+    'samplingSourceLabel',
+    'samplingPresetSnapshot',
   };
 
   static StorySettings fromJson(Json j) {
@@ -902,6 +922,12 @@ class StorySettings {
       authorNoteDepth: intOr(j['authorNoteDepth'], d.authorNoteDepth).clamp(0, 100),
       prefillPolicy: _strSetting(j['prefillPolicy'], d.prefillPolicy),
       extraSettings: extra,
+      samplingSourceLabel: j['samplingSourceLabel'] is String
+          ? j['samplingSourceLabel']! as String
+          : d.samplingSourceLabel,
+      samplingPresetSnapshot: j['samplingPresetSnapshot'] is Map
+          ? _mapSetting(j['samplingPresetSnapshot'])
+          : d.samplingPresetSnapshot,
     );
   }
 

@@ -1,0 +1,262 @@
+{
+  "name": "M2 Complex Tavern Preset",
+  "description": "Lossless round-trip fixture with multi-group prompt_order and custom fields",
+  "custom_top_field": {
+    "owner": "fixture",
+    "nested": [1, true, {"deep": "keep-me", "count": 7}]
+  },
+  "custom_top_label": "custom-top-label-value",
+  "extensions": {
+    "custom_extension": {
+      "flag": true,
+      "payload": {
+        "k": "v"
+      }
+    }
+  },
+  "prompts": [
+    {
+      "identifier": "main",
+      "name": "Main Prompt",
+      "content": "You are {{char}} speaking with {{user}}. Stay in character.",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": true,
+      "marker": false,
+      "custom_block_key": "main_custom_key",
+      "extensions": {
+        "custom_ui": {
+          "accent": "blue"
+        }
+      }
+    },
+    {
+      "identifier": "worldInfoBefore",
+      "name": "World Info (before)",
+      "content": "",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": true
+    },
+    {
+      "identifier": "charDescription",
+      "name": "Character Description",
+      "content": "",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": true
+    },
+    {
+      "identifier": "scenario",
+      "name": "Scenario",
+      "content": "",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": true
+    },
+    {
+      "identifier": "charPersonality",
+      "name": "Character Personality",
+      "content": "",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": true
+    },
+    {
+      "identifier": "worldInfoAfter",
+      "name": "World Info (after)",
+      "content": "",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": true
+    },
+    {
+      "identifier": "dialogueExamples",
+      "name": "Dialogue Examples",
+      "content": "",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": true
+    },
+    {
+      "identifier": "personaDescription",
+      "name": "Persona Description",
+      "content": "",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": true
+    },
+    {
+      "identifier": "chatHistory",
+      "name": "Chat History",
+      "content": "",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": true
+    },
+    {
+      "identifier": "jailbreak",
+      "name": "Jailbreak",
+      "content": "Post-history instruction for {{char}} with extra care.",
+      "role": "system",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": false,
+      "custom_block_key": "jailbreak_custom_key",
+      "block_extra_payload": {
+        "keep": true,
+        "values": [3, 4]
+      },
+      "extensions": {
+        "custom": {
+          "x": 1
+        },
+        "vendor_nested": {
+          "list": [1, 2, {"k": "v"}]
+        }
+      }
+    },
+    {
+      "identifier": "depthUserNote",
+      "name": "Depth User Note",
+      "content": "Deep user-role instruction at depth 2.",
+      "role": "user",
+      "enabled": true,
+      "injection_depth": 2,
+      "injection_order": 3,
+      "injection_position": 1,
+      "system_prompt": false,
+      "marker": false,
+      "prefill": "user-block-prefill",
+      "forked": true
+    },
+    {
+      "identifier": "depthAssistantNote",
+      "name": "Depth Assistant Note",
+      "content": "Deep assistant-role instruction at depth 2.",
+      "role": "assistant",
+      "enabled": true,
+      "injection_depth": 2,
+      "injection_order": 7,
+      "injection_position": 1,
+      "system_prompt": false,
+      "marker": false,
+      "prefill": "assistant-block-prefill"
+    },
+    {
+      "identifier": "roleUserBlock",
+      "name": "Relative User Prompt",
+      "content": "Relative user-role block content.",
+      "role": "user",
+      "enabled": true,
+      "injection_depth": 4,
+      "injection_order": 1,
+      "injection_position": 0,
+      "system_prompt": false,
+      "marker": false
+    },
+    {
+      "identifier": "conditional",
+      "name": "Conditional Prompt",
+      "content": "Raw switch false, group order switch true.",
+      "role": "assistant",
+      "enabled": false,
+      "injection_depth": 4,
+      "injection_order": 0,
+      "system_prompt": false,
+      "marker": false
+    }
+  ],
+  "prompt_order": [
+    {
+      "character_id": 100001,
+      "order": [
+        {"identifier": "main", "enabled": true},
+        {"identifier": "worldInfoBefore", "enabled": true},
+        {"identifier": "charDescription", "enabled": true},
+        {"identifier": "charPersonality", "enabled": true},
+        {"identifier": "scenario", "enabled": true},
+        {"identifier": "worldInfoAfter", "enabled": true},
+        {"identifier": "dialogueExamples", "enabled": true},
+        {"identifier": "personaDescription", "enabled": true},
+        {"identifier": "chatHistory", "enabled": true},
+        {"identifier": "jailbreak", "enabled": true},
+        {"identifier": "depthUserNote", "enabled": true},
+        {"identifier": "depthAssistantNote", "enabled": true},
+        {"identifier": "roleUserBlock", "enabled": true},
+        {"identifier": "conditional", "enabled": true}
+      ]
+    },
+    {
+      "character_id": 100002,
+      "order": [
+        {"identifier": "main", "enabled": false},
+        {"identifier": "chatHistory", "enabled": true},
+        {"identifier": "jailbreak", "enabled": true},
+        {"identifier": "worldInfoBefore", "enabled": true},
+        {"identifier": "charDescription", "enabled": true},
+        {"identifier": "charPersonality", "enabled": true},
+        {"identifier": "scenario", "enabled": true},
+        {"identifier": "worldInfoAfter", "enabled": true},
+        {"identifier": "dialogueExamples", "enabled": true},
+        {"identifier": "personaDescription", "enabled": true},
+        {"identifier": "depthAssistantNote", "enabled": true},
+        {"identifier": "depthUserNote", "enabled": false},
+        {"identifier": "roleUserBlock", "enabled": true}
+      ],
+      "group_extra_setting": {
+        "preserve": "second-group-only"
+      }
+    }
+  ],
+  "prefill": "{{char}}: I will answer carefully.",
+  "authors_note": {
+    "content": "Keep the prose restrained and vivid.",
+    "depth": 3,
+    "role": "system"
+  },
+  "authors_note_depth": 3,
+  "authors_note_role": "system",
+  "temperature": 0.82,
+  "top_p": 0.91,
+  "top_k": 40,
+  "frequency_penalty": 0.15,
+  "presence_penalty": -0.1,
+  "repetition_penalty": 1.18,
+  "openai_max_tokens": 2048,
+  "max_context": 16384,
+  "openai_max_context": 16384,
+  "min_p": 0.08,
+  "top_a": 0.2,
+  "typical_p": 0.95,
+  "top_z": 0.4,
+  "custom_sampler_knob": 0.37
+}

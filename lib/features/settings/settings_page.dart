@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:collection/collection.dart';
@@ -14,6 +15,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../app/providers.dart';
 import '../../core/domain/common.dart' show EntityStatus;
 import '../../core/domain/plugin.dart' show kPluginAppVersion;
+import '../../core/domain/preset.dart';
 import '../../core/domain/provider.dart';
 import '../../core/domain/sampling.dart';
 import '../../core/domain/story.dart';
@@ -21,8 +23,10 @@ import '../../core/domain/world.dart';
 import '../../core/failures.dart';
 import '../../core/services/app_runtime.dart';
 import '../../core/services/authorization.dart' show sanitizeDestination;
+import '../../core/services/preset_bridge.dart';
 import '../../l10n/strings.dart';
 import '../art/art_gallery_page.dart';
+import '../import/preset_editor_page.dart';
 import '../play/reading_settings_sheet.dart';
 import '../play/status_bar.dart';
 import 'plugins_page.dart';
@@ -59,8 +63,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final List<Story> stories = _storyQuery.trim().isEmpty
         ? allStories
         : allStories
-            .where((Story e) =>
-                e.title.toLowerCase().contains(_storyQuery.trim().toLowerCase()))
+            .where((Story e) => e.title.toLowerCase().contains(_storyQuery.trim().toLowerCase()))
             .toList(growable: false);
     final List<ProviderProfile> providers = runtime.providers.all();
     final Story? story = stories.where((Story e) => e.id == _storyId).firstOrNull ??
@@ -208,7 +211,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               story: story,
               providers: providers,
               characters: runtime.worlds.characters(story.worldId),
+              presets: runtime.presets.all(storyId: story.id),
+              activePreset: runtime.presets.defaultFor(
+                story.id,
+                activePresetId: story.settings.activePresetId,
+              ),
               strings: s,
+              onApplyPresetSampling: (Preset preset) {
+                final StorySettings next = applyPresetSamplingToSettings(
+                  story.settings,
+                  preset,
+                );
+                runtime.stories.updateSettings(story.id, next);
+                ref.read(dataRevisionProvider.notifier).state++;
+              },
+              onEditProviderWindow: (ProviderProfile provider) => _editProviderWindow(provider, s),
               onChanged: (StorySettings settings) {
                 runtime.stories.updateSettings(story.id, settings);
                 ref.read(dataRevisionProvider.notifier).state++;
@@ -319,6 +336,38 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     ref.read(dataRevisionProvider.notifier).state++;
   }
 
+  Future<void> _editProviderWindow(ProviderProfile provider, AppStrings s) async {
+    final TextEditingController controller =
+        TextEditingController(text: '${provider.contextWindow}');
+    final String? raw = await showDialog<String>(
+      context: context,
+      builder: (BuildContext context) => AlertDialog(
+        title: Text(s['settings.editProviderWindowTitle']),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(labelText: s['settings.contextWindowLabel']),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(s['common.cancel']),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(controller.text),
+            child: Text(s['common.save']),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (raw == null || !mounted) return;
+    final int? parsed = int.tryParse(raw.trim());
+    if (parsed == null || parsed < 256) return;
+    _saveProvider(provider.copyWith(contextWindow: parsed));
+  }
+
   void _deleteProvider(ProviderProfile profile) {
     final AppRuntime runtime = ref.read(runtimeProvider);
     runtime.providers.delete(profile.id);
@@ -343,9 +392,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
     // Probing still sends the key to the destination, so a test is an outbound
     // request like any other: same grant, same audit row.
-    final DataCategory category = profile.kind.isImageKind
-        ? DataCategory.imagePrompt
-        : DataCategory.chat;
+    final DataCategory category =
+        profile.kind.isImageKind ? DataCategory.imagePrompt : DataCategory.chat;
     try {
       runtime.auth.assertAllowed(
         storyId: story.id,
@@ -422,330 +470,335 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       context: context,
       builder: (BuildContext context) => StatefulBuilder(
         builder: (BuildContext context, StateSetter setLocal) => AlertDialog(
-        title: Text(existing == null ? s['settings.addProvider'] : s['settings.editProvider']),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              DropdownButtonFormField<ProviderKind>(
-                initialValue: kind,
-                decoration: InputDecoration(labelText: s['settings.kind']),
-                items: ProviderKind.values
-                    .map((ProviderKind k) => DropdownMenuItem<ProviderKind>(
-                          value: k,
-                          child: Text(_kindLabel(s, k)),
-                        ))
-                    .toList(growable: false),
-                onChanged: (ProviderKind? value) {
-                  if (value == null) return;
-                  setLocal(() {
-                    final String previousBase = kind.defaultBaseUrl ?? '';
-                    final String previousModel = kind.suggestedModel;
-                    kind = value;
-                    // A different wire protocol has different real abilities;
-                    // keeping the old flags would claim img2img on a text API.
-                    capabilities = ProviderCapabilities.forKind(value);
-                    final String nextBase = kind.defaultBaseUrl ??
-                        (kind == ProviderKind.comfyUi ? 'http://127.0.0.1:8188' : '');
-                    final String current = baseUrl.text.trim();
-                    if (current.isEmpty || current == previousBase || current == 'https://api.openai.com/v1') {
-                      baseUrl.text = nextBase;
-                    }
-                    final String currentModel = model.text.trim();
-                    if (currentModel.isEmpty || currentModel == previousModel) {
-                      model.text = kind.suggestedModel;
-                    }
-                    httpWarning = _insecureHttp(baseUrl.text);
-                  });
-                },
-              ),
-              const SizedBox(height: 12),
-              TextField(controller: name, decoration: InputDecoration(labelText: s['settings.name'])),
-              const SizedBox(height: 10),
-              TextField(
-                controller: baseUrl,
-                decoration: InputDecoration(labelText: s['settings.baseUrl']),
-                onChanged: (String value) =>
-                    setLocal(() => httpWarning = _insecureHttp(value)),
-              ),
-              if (httpWarning)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      s['settings.httpWarning'],
-                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                            color: Theme.of(context).colorScheme.error,
-                          ),
-                    ),
-                  ),
+          title: Text(existing == null ? s['settings.addProvider'] : s['settings.editProvider']),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                DropdownButtonFormField<ProviderKind>(
+                  initialValue: kind,
+                  decoration: InputDecoration(labelText: s['settings.kind']),
+                  items: ProviderKind.values
+                      .map((ProviderKind k) => DropdownMenuItem<ProviderKind>(
+                            value: k,
+                            child: Text(_kindLabel(s, k)),
+                          ))
+                      .toList(growable: false),
+                  onChanged: (ProviderKind? value) {
+                    if (value == null) return;
+                    setLocal(() {
+                      final String previousBase = kind.defaultBaseUrl ?? '';
+                      final String previousModel = kind.suggestedModel;
+                      kind = value;
+                      // A different wire protocol has different real abilities;
+                      // keeping the old flags would claim img2img on a text API.
+                      capabilities = ProviderCapabilities.forKind(value);
+                      final String nextBase = kind.defaultBaseUrl ??
+                          (kind == ProviderKind.comfyUi ? 'http://127.0.0.1:8188' : '');
+                      final String current = baseUrl.text.trim();
+                      if (current.isEmpty ||
+                          current == previousBase ||
+                          current == 'https://api.openai.com/v1') {
+                        baseUrl.text = nextBase;
+                      }
+                      final String currentModel = model.text.trim();
+                      if (currentModel.isEmpty || currentModel == previousModel) {
+                        model.text = kind.suggestedModel;
+                      }
+                      httpWarning = _insecureHttp(baseUrl.text);
+                    });
+                  },
                 ),
-              if (kind == ProviderKind.comfyUi) ...<Widget>[
-                const SizedBox(height: 10),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    workflowNote,
-                    style: Theme.of(context).textTheme.labelSmall,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
-                  children: <Widget>[
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        final _WorkflowInfo? info = await _importWorkflowFile();
-                        if (!context.mounted) return;
-                        if (info == null) {
-                          setLocal(() => workflowNote = s['settings.workflowInvalid']);
-                          return;
-                        }
-                        final ComfyConfig next = _withWorkflow(comfy, info.raw);
-                        applyWorkflow(next);
-                        setLocal(() {
-                          comfy = next;
-                          workflowNote = s.t('settings.workflowNodes', <String, Object?>{
-                            'n': info.nodeCount,
-                            'titles': info.titles.take(6).join(', '),
-                          });
-                        });
-                      },
-                      icon: const Icon(Icons.upload_file, size: 18),
-                      label: Text(s['settings.importWorkflow']),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        final _WorkflowInfo? info = await _bundledWorkflow();
-                        if (!context.mounted) return;
-                        if (info == null) {
-                          setLocal(() => workflowNote = s['settings.workflowInvalid']);
-                          return;
-                        }
-                        final ComfyConfig next = _withWorkflow(comfy, info.raw);
-                        applyWorkflow(next);
-                        setLocal(() {
-                          comfy = next;
-                          workflowNote = s.t('settings.workflowNodes', <String, Object?>{
-                            'n': info.nodeCount,
-                            'titles': info.titles.take(6).join(', '),
-                          });
-                        });
-                      },
-                      icon: const Icon(Icons.inventory_2_outlined, size: 18),
-                      label: Text(s['settings.importTemplate']),
-                    ),
-                  ],
-                ),
-              ] else ...<Widget>[
-                const SizedBox(height: 10),
-                TextField(controller: model, decoration: InputDecoration(labelText: s['settings.model'])),
-                if (kind.isTextKind) ...<Widget>[
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: window,
-                    keyboardType: TextInputType.number,
-                    decoration: InputDecoration(labelText: s['settings.contextWindow']),
-                  ),
-                ],
+                const SizedBox(height: 12),
+                TextField(
+                    controller: name, decoration: InputDecoration(labelText: s['settings.name'])),
                 const SizedBox(height: 10),
                 TextField(
-                  controller: key,
-                  obscureText: true,
-                  decoration: InputDecoration(
-                    labelText: s['settings.apiKey'],
-                    helperText: s['settings.apiKeyHint'],
-                  ),
+                  controller: baseUrl,
+                  decoration: InputDecoration(labelText: s['settings.baseUrl']),
+                  onChanged: (String value) => setLocal(() => httpWarning = _insecureHttp(value)),
                 ),
-                if (kind.isImageKind) ...<Widget>[
-                  const SizedBox(height: 8),
-                  Text(
-                    s['settings.imageKindHint'],
-                    style: Theme.of(context).textTheme.labelSmall,
+                if (httpWarning)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        s['settings.httpWarning'],
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                      ),
+                    ),
                   ),
-                  const SizedBox(height: 6),
-                  SwitchListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(s['settings.cap.negative']),
-                    value: capabilities.negativePrompt,
-                    onChanged: (bool value) =>
-                        setLocal(() => capabilities = capabilities.copyWith(negativePrompt: value)),
-                  ),
-                  SwitchListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(s['settings.cap.seed']),
-                    value: capabilities.seedControl,
-                    onChanged: (bool value) =>
-                        setLocal(() => capabilities = capabilities.copyWith(seedControl: value)),
-                  ),
-                  SwitchListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(s['settings.cap.size']),
-                    value: capabilities.sizeControl,
-                    onChanged: (bool value) =>
-                        setLocal(() => capabilities = capabilities.copyWith(sizeControl: value)),
-                  ),
-                  SwitchListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(s['settings.cap.img2img']),
-                    subtitle: Text(s['settings.cap.img2imgHint']),
-                    value: capabilities.imageToImage,
-                    onChanged: (bool value) => setLocal(() {
-                      capabilities = capabilities.copyWith(
-                        imageToImage: value,
-                        characterReference: value ? capabilities.characterReference : false,
-                        maxReferenceImages: value
-                            ? (capabilities.maxReferenceImages == 0
-                                ? 1
-                                : capabilities.maxReferenceImages)
-                            : 0,
-                      );
-                    }),
-                  ),
-                  SwitchListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(s['settings.cap.charRef']),
-                    value: capabilities.characterReference,
-                    onChanged: capabilities.imageToImage
-                        ? (bool value) => setLocal(() =>
-                            capabilities = capabilities.copyWith(characterReference: value))
-                        : null,
-                  ),
-                  DropdownButtonFormField<int>(
-                    initialValue: capabilities.maxReferenceImages.clamp(0, 4),
-                    decoration: InputDecoration(labelText: s['settings.cap.maxRefs']),
-                    items: <DropdownMenuItem<int>>[
-                      for (int i = 0; i <= 4; i += 1)
-                        DropdownMenuItem<int>(value: i, child: Text('$i')),
-                    ],
-                    onChanged: (int? value) => setLocal(() {
-                      capabilities = capabilities.copyWith(
-                        maxReferenceImages: value ?? 0,
-                        imageToImage: (value ?? 0) > 0 ? capabilities.imageToImage : false,
-                      );
-                    }),
-                  ),
-                ],
-                if (kind.isTextKind) ...<Widget>[
-                  const SizedBox(height: 8),
-                  ExpansionTile(
-                    tilePadding: EdgeInsets.zero,
-                    title: Text(s['settings.samplingCaps']),
-                    subtitle: Text(
-                      s['settings.samplingCapsHint'],
+                if (kind == ProviderKind.comfyUi) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      workflowNote,
                       style: Theme.of(context).textTheme.labelSmall,
                     ),
-                    childrenPadding: const EdgeInsets.only(bottom: 4),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
                     children: <Widget>[
-                      SwitchListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(s['settings.cap.temperature']),
-                        value: capabilities.temperature,
-                        onChanged: (bool value) => setLocal(
-                          () => capabilities = capabilities.copyWith(temperature: value),
-                        ),
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final _WorkflowInfo? info = await _importWorkflowFile();
+                          if (!context.mounted) return;
+                          if (info == null) {
+                            setLocal(() => workflowNote = s['settings.workflowInvalid']);
+                            return;
+                          }
+                          final ComfyConfig next = _withWorkflow(comfy, info.raw);
+                          applyWorkflow(next);
+                          setLocal(() {
+                            comfy = next;
+                            workflowNote = s.t('settings.workflowNodes', <String, Object?>{
+                              'n': info.nodeCount,
+                              'titles': info.titles.take(6).join(', '),
+                            });
+                          });
+                        },
+                        icon: const Icon(Icons.upload_file, size: 18),
+                        label: Text(s['settings.importWorkflow']),
                       ),
-                      SwitchListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(s['settings.cap.topP']),
-                        value: capabilities.topP,
-                        onChanged: (bool value) => setLocal(
-                          () => capabilities = capabilities.copyWith(topP: value),
-                        ),
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final _WorkflowInfo? info = await _bundledWorkflow();
+                          if (!context.mounted) return;
+                          if (info == null) {
+                            setLocal(() => workflowNote = s['settings.workflowInvalid']);
+                            return;
+                          }
+                          final ComfyConfig next = _withWorkflow(comfy, info.raw);
+                          applyWorkflow(next);
+                          setLocal(() {
+                            comfy = next;
+                            workflowNote = s.t('settings.workflowNodes', <String, Object?>{
+                              'n': info.nodeCount,
+                              'titles': info.titles.take(6).join(', '),
+                            });
+                          });
+                        },
+                        icon: const Icon(Icons.inventory_2_outlined, size: 18),
+                        label: Text(s['settings.importTemplate']),
                       ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: DropdownButtonFormField<double>(
-                          initialValue: capabilities.maxTemperature == 1.0 ? 1.0 : 2.0,
-                          decoration: InputDecoration(
-                            labelText: s['settings.cap.maxTemperature'],
+                    ],
+                  ),
+                ] else ...<Widget>[
+                  const SizedBox(height: 10),
+                  TextField(
+                      controller: model,
+                      decoration: InputDecoration(labelText: s['settings.model'])),
+                  if (kind.isTextKind) ...<Widget>[
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: window,
+                      keyboardType: TextInputType.number,
+                      decoration: InputDecoration(labelText: s['settings.contextWindow']),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: key,
+                    obscureText: true,
+                    decoration: InputDecoration(
+                      labelText: s['settings.apiKey'],
+                      helperText: s['settings.apiKeyHint'],
+                    ),
+                  ),
+                  if (kind.isImageKind) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Text(
+                      s['settings.imageKindHint'],
+                      style: Theme.of(context).textTheme.labelSmall,
+                    ),
+                    const SizedBox(height: 6),
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(s['settings.cap.negative']),
+                      value: capabilities.negativePrompt,
+                      onChanged: (bool value) => setLocal(
+                          () => capabilities = capabilities.copyWith(negativePrompt: value)),
+                    ),
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(s['settings.cap.seed']),
+                      value: capabilities.seedControl,
+                      onChanged: (bool value) =>
+                          setLocal(() => capabilities = capabilities.copyWith(seedControl: value)),
+                    ),
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(s['settings.cap.size']),
+                      value: capabilities.sizeControl,
+                      onChanged: (bool value) =>
+                          setLocal(() => capabilities = capabilities.copyWith(sizeControl: value)),
+                    ),
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(s['settings.cap.img2img']),
+                      subtitle: Text(s['settings.cap.img2imgHint']),
+                      value: capabilities.imageToImage,
+                      onChanged: (bool value) => setLocal(() {
+                        capabilities = capabilities.copyWith(
+                          imageToImage: value,
+                          characterReference: value ? capabilities.characterReference : false,
+                          maxReferenceImages: value
+                              ? (capabilities.maxReferenceImages == 0
+                                  ? 1
+                                  : capabilities.maxReferenceImages)
+                              : 0,
+                        );
+                      }),
+                    ),
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(s['settings.cap.charRef']),
+                      value: capabilities.characterReference,
+                      onChanged: capabilities.imageToImage
+                          ? (bool value) => setLocal(
+                              () => capabilities = capabilities.copyWith(characterReference: value))
+                          : null,
+                    ),
+                    DropdownButtonFormField<int>(
+                      initialValue: capabilities.maxReferenceImages.clamp(0, 4),
+                      decoration: InputDecoration(labelText: s['settings.cap.maxRefs']),
+                      items: <DropdownMenuItem<int>>[
+                        for (int i = 0; i <= 4; i += 1)
+                          DropdownMenuItem<int>(value: i, child: Text('$i')),
+                      ],
+                      onChanged: (int? value) => setLocal(() {
+                        capabilities = capabilities.copyWith(
+                          maxReferenceImages: value ?? 0,
+                          imageToImage: (value ?? 0) > 0 ? capabilities.imageToImage : false,
+                        );
+                      }),
+                    ),
+                  ],
+                  if (kind.isTextKind) ...<Widget>[
+                    const SizedBox(height: 8),
+                    ExpansionTile(
+                      tilePadding: EdgeInsets.zero,
+                      title: Text(s['settings.samplingCaps']),
+                      subtitle: Text(
+                        s['settings.samplingCapsHint'],
+                        style: Theme.of(context).textTheme.labelSmall,
+                      ),
+                      childrenPadding: const EdgeInsets.only(bottom: 4),
+                      children: <Widget>[
+                        SwitchListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(s['settings.cap.temperature']),
+                          value: capabilities.temperature,
+                          onChanged: (bool value) => setLocal(
+                            () => capabilities = capabilities.copyWith(temperature: value),
                           ),
-                          items: const <DropdownMenuItem<double>>[
-                            DropdownMenuItem<double>(value: 1.0, child: Text('1.0')),
-                            DropdownMenuItem<double>(value: 2.0, child: Text('2.0')),
-                          ],
-                          onChanged: (double? value) => setLocal(
-                            () => capabilities = capabilities.copyWith(
-                              maxTemperature: value ?? 2.0,
+                        ),
+                        SwitchListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(s['settings.cap.topP']),
+                          value: capabilities.topP,
+                          onChanged: (bool value) => setLocal(
+                            () => capabilities = capabilities.copyWith(topP: value),
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: DropdownButtonFormField<double>(
+                            initialValue: capabilities.maxTemperature == 1.0 ? 1.0 : 2.0,
+                            decoration: InputDecoration(
+                              labelText: s['settings.cap.maxTemperature'],
+                            ),
+                            items: const <DropdownMenuItem<double>>[
+                              DropdownMenuItem<double>(value: 1.0, child: Text('1.0')),
+                              DropdownMenuItem<double>(value: 2.0, child: Text('2.0')),
+                            ],
+                            onChanged: (double? value) => setLocal(
+                              () => capabilities = capabilities.copyWith(
+                                maxTemperature: value ?? 2.0,
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      SwitchListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(s['settings.cap.frequencyPenalty']),
-                        value: capabilities.frequencyPenalty,
-                        onChanged: (bool value) => setLocal(
-                          () => capabilities = capabilities.copyWith(frequencyPenalty: value),
-                        ),
-                      ),
-                      SwitchListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(s['settings.cap.presencePenalty']),
-                        value: capabilities.presencePenalty,
-                        onChanged: (bool value) => setLocal(
-                          () => capabilities = capabilities.copyWith(presencePenalty: value),
-                        ),
-                      ),
-                      if (kind == ProviderKind.openAiCompatible)
                         SwitchListTile(
                           dense: true,
                           contentPadding: EdgeInsets.zero,
-                          title: Text(s['settings.cap.minP']),
-                          subtitle: Text(s['settings.cap.minPHint']),
-                          value: capabilities.minP,
+                          title: Text(s['settings.cap.frequencyPenalty']),
+                          value: capabilities.frequencyPenalty,
                           onChanged: (bool value) => setLocal(
-                            () => capabilities = capabilities.copyWith(minP: value),
+                            () => capabilities = capabilities.copyWith(frequencyPenalty: value),
                           ),
                         ),
-                      SwitchListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(s['settings.cap.stopSequences']),
-                        value: capabilities.stopSequences,
-                        onChanged: (bool value) => setLocal(
-                          () => capabilities = capabilities.copyWith(stopSequences: value),
-                        ),
-                      ),
-                      if (kind == ProviderKind.openAiCompatible)
                         SwitchListTile(
                           dense: true,
                           contentPadding: EdgeInsets.zero,
-                          title: Text(s['settings.cap.maxCompletionTokens']),
-                          subtitle: Text(s['settings.cap.maxCompletionTokensHint']),
-                          value: capabilities.maxCompletionTokens,
+                          title: Text(s['settings.cap.presencePenalty']),
+                          value: capabilities.presencePenalty,
                           onChanged: (bool value) => setLocal(
-                            () => capabilities = capabilities.copyWith(maxCompletionTokens: value),
+                            () => capabilities = capabilities.copyWith(presencePenalty: value),
                           ),
                         ),
-                    ],
-                  ),
+                        if (kind == ProviderKind.openAiCompatible)
+                          SwitchListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(s['settings.cap.minP']),
+                            subtitle: Text(s['settings.cap.minPHint']),
+                            value: capabilities.minP,
+                            onChanged: (bool value) => setLocal(
+                              () => capabilities = capabilities.copyWith(minP: value),
+                            ),
+                          ),
+                        SwitchListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(s['settings.cap.stopSequences']),
+                          value: capabilities.stopSequences,
+                          onChanged: (bool value) => setLocal(
+                            () => capabilities = capabilities.copyWith(stopSequences: value),
+                          ),
+                        ),
+                        if (kind == ProviderKind.openAiCompatible)
+                          SwitchListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(s['settings.cap.maxCompletionTokens']),
+                            subtitle: Text(s['settings.cap.maxCompletionTokensHint']),
+                            value: capabilities.maxCompletionTokens,
+                            onChanged: (bool value) => setLocal(
+                              () =>
+                                  capabilities = capabilities.copyWith(maxCompletionTokens: value),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
                 ],
               ],
-            ],
+            ),
           ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: Text(s['common.cancel']),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: Text(s['common.save']),
-          ),
-        ],
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: Text(s['common.cancel']),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: Text(s['common.save']),
+            ),
+          ],
         ),
       ),
     );
@@ -767,9 +820,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             name: name.text.trim().isEmpty ? existing.name : name.text.trim(),
             baseUrl: baseUrl.text.trim().isEmpty ? fallbackBaseUrl : baseUrl.text.trim(),
             defaultModel: kind == ProviderKind.comfyUi ? '' : model.text.trim(),
-            models: kind == ProviderKind.comfyUi
-                ? const <String>[]
-                : <String>[model.text.trim()],
+            models: kind == ProviderKind.comfyUi ? const <String>[] : <String>[model.text.trim()],
             contextWindow: int.tryParse(window.text.trim()) ?? existing.contextWindow,
             comfy: comfy,
             capabilities: capabilities,
@@ -782,9 +833,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             baseUrl: baseUrl.text.trim().isEmpty ? fallbackBaseUrl : baseUrl.text.trim(),
             secretRef: secretRef,
             defaultModel: kind == ProviderKind.comfyUi ? '' : model.text.trim(),
-            models: kind == ProviderKind.comfyUi
-                ? const <String>[]
-                : <String>[model.text.trim()],
+            models: kind == ProviderKind.comfyUi ? const <String>[] : <String>[model.text.trim()],
             contextWindow: int.tryParse(window.text.trim()) ?? 8000,
             enabled: existing?.enabled ?? true,
             comfy: comfy,
@@ -893,14 +942,22 @@ class _StorySettingsSection extends StatefulWidget {
     required this.story,
     required this.providers,
     required this.characters,
+    required this.presets,
+    required this.activePreset,
     required this.strings,
+    required this.onApplyPresetSampling,
+    required this.onEditProviderWindow,
     required this.onChanged,
   });
 
   final Story story;
   final List<ProviderProfile> providers;
   final List<Character> characters;
+  final List<Preset> presets;
+  final Preset? activePreset;
   final AppStrings strings;
+  final ValueChanged<Preset> onApplyPresetSampling;
+  final ValueChanged<ProviderProfile> onEditProviderWindow;
   final ValueChanged<StorySettings> onChanged;
 
   @override
@@ -936,9 +993,17 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
   void _preview(StorySettings next) => setState(() => _settings = next);
 
   void _commit(StorySettings next) {
-    setState(() => _settings = next);
-    _syncKey = _encode(next);
-    widget.onChanged(next);
+    final bool samplingEdited = next.temperature != _settings.temperature ||
+        next.topP != _settings.topP ||
+        next.frequencyPenalty != _settings.frequencyPenalty ||
+        next.presencePenalty != _settings.presencePenalty ||
+        next.minP != _settings.minP ||
+        next.maxOutputTokens != _settings.maxOutputTokens;
+    final StorySettings effective =
+        samplingEdited ? next.copyWith(samplingSourceLabel: 'manual') : next;
+    setState(() => _settings = effective);
+    _syncKey = _encode(effective);
+    widget.onChanged(effective);
   }
 
   Future<void> _editModelOverride({
@@ -1008,10 +1073,7 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
     if (next == null || !mounted) return;
     final List<String> lines = next
         .split(RegExp(r'[\r\n]+'))
-        .map((String line) => line
-            .trim()
-            .replaceAll(r'\n', '\n')
-            .replaceAll(r'\t', '\t'))
+        .map((String line) => line.trim().replaceAll(r'\n', '\n').replaceAll(r'\t', '\t'))
         .where((String line) => line.isNotEmpty)
         .toSet()
         .take(SamplingPlan.maxStopSequences)
@@ -1092,17 +1154,14 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
     final List<ProviderProfile> textProviders = widget.providers
         .where((ProviderProfile e) => e.kind.isTextKind && e.capabilities.text)
         .toList(growable: false);
-    final List<ProviderProfile> utilityProviders = textProviders
-        .where((ProviderProfile e) => e.enabled)
-        .toList(growable: false);
+    final List<ProviderProfile> utilityProviders =
+        textProviders.where((ProviderProfile e) => e.enabled).toList(growable: false);
     final ProviderProfile? selectedUtility = utilityProviders
         .where((ProviderProfile p) => p.id == settings.utilityProviderId)
         .firstOrNull;
     final ProviderProfile? boundProvider = settings.providerId == null
         ? null
-        : textProviders
-            .where((ProviderProfile e) => e.id == settings.providerId)
-            .firstOrNull;
+        : textProviders.where((ProviderProfile e) => e.id == settings.providerId).firstOrNull;
     final String? selectedProvider = boundProvider?.id;
     ProviderProfile? effectiveProvider;
     if (boundProvider != null && boundProvider.enabled) {
@@ -1126,8 +1185,171 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
         strings['sampling.note.utilityFallback'],
       ..._samplingNotes(strings, plan),
     ];
+    final int effectiveWindow = effectiveProvider == null
+        ? settings.maxContextTokens
+        : SamplingPlan.resolveContextBudget(
+            settings,
+            providerContextWindow: effectiveProvider.contextWindow,
+          );
+    final int effectiveReserved = SamplingPlan.effectiveReservedOutputTokens(settings);
+    final String sourceTag = settings.samplingSourceLabel;
+    final String presetLabelKey;
+    if (sourceTag.startsWith('preset:')) {
+      final String name = (settings.samplingPresetSnapshot['presetName'] as String?) ??
+          (widget.activePreset?.name ?? sourceTag);
+      presetLabelKey = strings.t('sampling.source.fromPreset', <String, Object?>{'name': name});
+    } else if (sourceTag == 'manual') {
+      presetLabelKey = strings['sampling.source.manual'];
+    } else {
+      presetLabelKey = strings['sampling.source.default'];
+    }
+    final List<int> depthOptions = <int>{0, 1, 2, 3, 4, 6, 8, 12, settings.authorNoteDepth}.toList()
+      ..sort();
+    final List<int> authorNoteDepthOptions = depthOptions;
     return Column(
       children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+          child: DropdownButtonFormField<PromptMode>(
+            initialValue: settings.promptMode,
+            decoration: InputDecoration(
+              labelText: strings['settings.promptMode'],
+              helperText: strings['settings.promptModeHint'],
+            ),
+            items: <DropdownMenuItem<PromptMode>>[
+              DropdownMenuItem<PromptMode>(
+                value: PromptMode.tavernCompat,
+                child: Text(strings['settings.promptMode.tavernCompat']),
+              ),
+              DropdownMenuItem<PromptMode>(
+                value: PromptMode.asterEnhanced,
+                child: Text(strings['settings.promptMode.asterEnhanced']),
+              ),
+            ],
+            onChanged: (PromptMode? value) {
+              if (value != null) _commit(settings.copyWith(promptMode: value));
+            },
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: DropdownButtonFormField<String>(
+            initialValue:
+                settings.cardSystemPromptMode == 'replaceMain' ? 'replaceMain' : 'mergeWithMain',
+            decoration: InputDecoration(labelText: strings['settings.cardSystemPromptMode']),
+            items: <DropdownMenuItem<String>>[
+              DropdownMenuItem<String>(
+                value: 'mergeWithMain',
+                child: Text(strings['settings.cardSystemPromptMode.merge']),
+              ),
+              DropdownMenuItem<String>(
+                value: 'replaceMain',
+                child: Text(strings['settings.cardSystemPromptMode.replace']),
+              ),
+            ],
+            onChanged: (String? value) {
+              if (value != null) _commit(settings.copyWith(cardSystemPromptMode: value));
+            },
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: DropdownButtonFormField<String>(
+            initialValue: <String>['system', 'user', 'assistant'].contains(settings.authorNoteRole)
+                ? settings.authorNoteRole
+                : 'system',
+            decoration: InputDecoration(labelText: strings['settings.authorNoteRole']),
+            items: <String>['system', 'user', 'assistant']
+                .map((String r) => DropdownMenuItem<String>(value: r, child: Text(r)))
+                .toList(),
+            onChanged: (String? value) {
+              if (value != null) _commit(settings.copyWith(authorNoteRole: value));
+            },
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: DropdownButtonFormField<int>(
+            initialValue: authorNoteDepthOptions.contains(settings.authorNoteDepth)
+                ? settings.authorNoteDepth
+                : 4,
+            decoration: InputDecoration(labelText: strings['settings.authorNoteDepth']),
+            items: <DropdownMenuItem<int>>[
+              for (final int d in authorNoteDepthOptions)
+                DropdownMenuItem<int>(value: d, child: Text('$d')),
+            ],
+            onChanged: (int? value) {
+              if (value != null) _commit(settings.copyWith(authorNoteDepth: value));
+            },
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: DropdownButtonFormField<String>(
+            initialValue:
+                <String>{'mapAssistant', 'nativeOnly', 'off'}.contains(settings.prefillPolicy)
+                    ? settings.prefillPolicy
+                    : 'mapAssistant',
+            decoration: InputDecoration(
+              labelText: strings['settings.prefillPolicy'],
+              helperText: strings['settings.prefillPolicyHint'],
+            ),
+            items: <DropdownMenuItem<String>>[
+              DropdownMenuItem<String>(
+                value: 'mapAssistant',
+                child: Text(strings['settings.prefillPolicy.map']),
+              ),
+              DropdownMenuItem<String>(
+                value: 'nativeOnly',
+                child: Text(strings['settings.prefillPolicy.native']),
+              ),
+              DropdownMenuItem<String>(
+                value: 'off',
+                child: Text(strings['settings.prefillPolicy.off']),
+              ),
+            ],
+            onChanged: (String? value) {
+              if (value != null) _commit(settings.copyWith(prefillPolicy: value));
+            },
+          ),
+        ),
+        if (settings.activePresetId != null || widget.presets.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: DropdownButtonFormField<String?>(
+              initialValue: widget.presets.any((Preset p) =>
+                      p.id == settings.activePresetId &&
+                      (p.storyId == null || p.storyId == widget.story.id))
+                  ? settings.activePresetId
+                  : null,
+              isExpanded: true,
+              decoration: InputDecoration(labelText: strings['settings.activePresetLabel']),
+              items: <DropdownMenuItem<String?>>[
+                DropdownMenuItem<String?>(
+                  value: null,
+                  child: Text(strings['settings.followDefaultPresetRule']),
+                ),
+                for (final Preset p in widget.presets)
+                  if (p.storyId == null || p.storyId == widget.story.id)
+                    DropdownMenuItem<String?>(value: p.id, child: Text(p.name)),
+              ],
+              onChanged: (String? value) => _commit(value == null
+                  ? settings.copyWith(clearActivePresetId: true)
+                  : settings.copyWith(activePresetId: value)),
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(minimumSize: const Size(44, 44)),
+              onPressed: () => openPresetEditor(context, storyId: widget.story.id),
+              icon: const Icon(Icons.list_alt_outlined, size: 18),
+              label: Text(strings['settings.openPresetEditor']),
+            ),
+          ),
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
           child: DropdownButtonFormField<ContextBudgetMode>(
@@ -1171,28 +1393,38 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
           child: Align(
             alignment: Alignment.centerLeft,
             child: Text(
-              effectiveProvider == null
-                  ? strings['settings.contextBudgetHint']
-                  : strings.t('settings.contextBudgetEffective', <String, Object?>{
-                      'budget': settings.contextMode == ContextBudgetMode.auto
-                          ? SamplingPlan.resolveContextBudget(
-                              settings,
-                              providerContextWindow: effectiveProvider.contextWindow,
-                            )
-                          : settings.maxContextTokens,
-                      'window': effectiveProvider.contextWindow,
-                      'effective': SamplingPlan.resolveContextBudget(
-                        settings,
-                        providerContextWindow: effectiveProvider.contextWindow,
-                      ) -
-                          SamplingPlan.effectiveReservedOutputTokens(settings),
-                    }),
+              strings.t('settings.trueEffectiveWindow', <String, Object?>{
+                'window': '$effectiveWindow',
+                'story': '${settings.maxContextTokens}',
+                'provider': '${effectiveProvider?.contextWindow ?? settings.maxContextTokens}',
+                'input': '${math.max(0, effectiveWindow - effectiveReserved)}',
+              }),
               style: Theme.of(context).textTheme.labelSmall?.copyWith(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
             ),
           ),
         ),
+        if (effectiveProvider case final ProviderProfile capWindowProvider
+            when settings.maxContextTokens > capWindowProvider.contextWindow)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+                onPressed: () => widget.onEditProviderWindow(capWindowProvider),
+                icon: const Icon(Icons.info_outline, size: 18),
+                label: Flexible(
+                  child: Text(
+                    strings.t('settings.providerWindowLimitHint', <String, Object?>{
+                      'window': '${capWindowProvider.contextWindow}',
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: Column(
@@ -1247,13 +1479,29 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
           trailing: const Icon(Icons.chevron_right),
           onTap: () => showStatusBarSheet(context, storyId: widget.story.id),
         ),
-        SwitchListTile(
-          title: Text(strings['settings.confirmState']),
-          subtitle: Text(strings['settings.confirmStateHint']),
-          value: settings.stateWriteMode == StateWriteMode.confirm,
-          onChanged: (bool value) => _commit(settings.copyWith(
-            stateWriteMode: value ? StateWriteMode.confirm : StateWriteMode.autoCommit,
-          )),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: DropdownButtonFormField<StateWriteMode>(
+            initialValue: settings.stateWriteMode,
+            decoration: InputDecoration(labelText: strings['settings.stateWriteModeLabel']),
+            items: <DropdownMenuItem<StateWriteMode>>[
+              DropdownMenuItem<StateWriteMode>(
+                value: StateWriteMode.autoCommit,
+                child: Text(strings['settings.stateWriteMode.auto']),
+              ),
+              DropdownMenuItem<StateWriteMode>(
+                value: StateWriteMode.confirm,
+                child: Text(strings['settings.confirmState']),
+              ),
+              DropdownMenuItem<StateWriteMode>(
+                value: StateWriteMode.off,
+                child: Text(strings['settings.stateWriteMode.off']),
+              ),
+            ],
+            onChanged: (StateWriteMode? value) {
+              if (value != null) _commit(settings.copyWith(stateWriteMode: value));
+            },
+          ),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
@@ -1330,7 +1578,8 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               initialValue: selectedProvider,
               decoration: InputDecoration(labelText: strings['settings.provider']),
               items: <DropdownMenuItem<String?>>[
-                DropdownMenuItem<String?>(value: null, child: Text(strings['settings.autoProvider'])),
+                DropdownMenuItem<String?>(
+                    value: null, child: Text(strings['settings.autoProvider'])),
                 ...textProviders.map((ProviderProfile e) => DropdownMenuItem<String?>(
                       value: e.id,
                       child: Text(
@@ -1472,6 +1721,25 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
                 ),
               ),
             ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Chip(label: Text(presetLabelKey)),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(minimumSize: const Size(44, 44)),
+                    onPressed: widget.activePreset == null
+                        ? null
+                        : () => widget.onApplyPresetSampling(widget.activePreset!),
+                    icon: const Icon(Icons.restore, size: 16),
+                    label: Text(strings['sampling.restoreFromPreset']),
+                  ),
+                ],
+              ),
+            ),
             _LabeledSlider(
               label: strings['settings.temperature'],
               valueLabel: plan.temperature.toStringAsFixed(2),
@@ -1479,8 +1747,7 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               min: 0.0,
               max: maxTemperature,
               divisions: (maxTemperature * 20).round().clamp(1, 100),
-              onChanged: (double value) =>
-                  _preview(settings.copyWith(temperature: value)),
+              onChanged: (double value) => _preview(settings.copyWith(temperature: value)),
               onChangeEnd: (_) => _commit(_settings),
             ),
             _LabeledSlider(
@@ -1500,8 +1767,7 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               min: -2.0,
               max: 2.0,
               divisions: 40,
-              onChanged: (double value) =>
-                  _preview(settings.copyWith(frequencyPenalty: value)),
+              onChanged: (double value) => _preview(settings.copyWith(frequencyPenalty: value)),
               onChangeEnd: (_) => _commit(_settings),
             ),
             _LabeledSlider(
@@ -1511,8 +1777,7 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               min: -2.0,
               max: 2.0,
               divisions: 40,
-              onChanged: (double value) =>
-                  _preview(settings.copyWith(presencePenalty: value)),
+              onChanged: (double value) => _preview(settings.copyWith(presencePenalty: value)),
               onChangeEnd: (_) => _commit(_settings),
             ),
             _LabeledSlider(
@@ -1649,8 +1914,7 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               title: Text(strings['settings.allowStateWrites']),
               subtitle: Text(strings['settings.allowStateWritesHint']),
               value: settings.allowModelStateWrites,
-              onChanged: (bool value) =>
-                  _commit(settings.copyWith(allowModelStateWrites: value)),
+              onChanged: (bool value) => _commit(settings.copyWith(allowModelStateWrites: value)),
             ),
             SwitchListTile(
               title: Text(strings['settings.regexEnabled']),
@@ -1675,7 +1939,8 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
               subtitle: Text(strings['settings.cacheFriendlyLayoutHint']),
               value: settings.contextLayoutMode == ContextLayoutMode.cacheFriendly,
               onChanged: (bool value) => _commit(settings.copyWith(
-                contextLayoutMode: value ? ContextLayoutMode.cacheFriendly : ContextLayoutMode.defaultLayout,
+                contextLayoutMode:
+                    value ? ContextLayoutMode.cacheFriendly : ContextLayoutMode.defaultLayout,
               )),
             ),
             ListTile(
@@ -1708,8 +1973,8 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
                   _commit(settings.copyWith(useUtilityModel: false));
                   return;
                 }
-                final bool valid = utilityProviders
-                    .any((ProviderProfile p) => p.id == settings.utilityProviderId);
+                final bool valid =
+                    utilityProviders.any((ProviderProfile p) => p.id == settings.utilityProviderId);
                 final String? fallback =
                     utilityProviders.isEmpty ? null : utilityProviders.first.id;
                 _commit(settings.copyWith(
@@ -1745,9 +2010,7 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
                         .map((ProviderProfile p) => DropdownMenuItem<String>(
                               value: p.id,
                               child: Text(
-                                p.defaultModel.isEmpty
-                                    ? p.name
-                                    : '${p.name} · ${p.defaultModel}',
+                                p.defaultModel.isEmpty ? p.name : '${p.name} · ${p.defaultModel}',
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ))
@@ -1775,8 +2038,7 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
                       ? IconButton(
                           tooltip: strings['settings.clearModelOverride'],
                           icon: const Icon(Icons.clear, size: 18),
-                          onPressed: () =>
-                              _commit(settings.copyWith(clearUtilityModelId: true)),
+                          onPressed: () => _commit(settings.copyWith(clearUtilityModelId: true)),
                         )
                       : const Icon(Icons.edit_outlined, size: 18),
                   onTap: () => _editModelOverride(
@@ -1796,9 +2058,10 @@ class _StorySettingsSectionState extends State<_StorySettingsSection> {
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
               child: DropdownButtonFormField<String?>(
-                initialValue: textProviders.any((ProviderProfile p) => p.id == settings.fallbackProviderId)
-                    ? settings.fallbackProviderId
-                    : null,
+                initialValue:
+                    textProviders.any((ProviderProfile p) => p.id == settings.fallbackProviderId)
+                        ? settings.fallbackProviderId
+                        : null,
                 decoration: InputDecoration(
                   labelText: strings['settings.fallbackProvider'],
                   helperText: strings['settings.fallbackProviderHint'],
@@ -1962,19 +2225,15 @@ class _BackupSectionState extends ConsumerState<_BackupSection> {
   @override
   Widget build(BuildContext context) {
     final AppStrings s = widget.strings;
-    final List<Story> all = ref
-        .read(runtimeProvider)
-        .stories
-        .recent(limit: 2000, includeArchived: true);
+    final List<Story> all =
+        ref.read(runtimeProvider).stories.recent(limit: 2000, includeArchived: true);
     final List<Story> stories = _query.trim().isEmpty
         ? all
         : all
             .where((Story e) => e.title.toLowerCase().contains(_query.trim().toLowerCase()))
             .toList(growable: false);
-    final Map<String, int> counts = ref
-        .read(runtimeProvider)
-        .stories
-        .messageCounts(stories.map((Story e) => e.id));
+    final Map<String, int> counts =
+        ref.read(runtimeProvider).stories.messageCounts(stories.map((Story e) => e.id));
     return Column(
       children: <Widget>[
         Padding(

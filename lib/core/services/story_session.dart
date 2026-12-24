@@ -15,6 +15,7 @@ import '../domain/message_swipe.dart';
 import '../domain/narrative_segments.dart';
 import '../domain/outline.dart';
 import '../domain/preset.dart';
+import '../domain/preset_plan.dart';
 import '../domain/provider.dart';
 import '../domain/sampling.dart';
 import '../domain/story.dart';
@@ -32,6 +33,7 @@ import '../persistence/messages_dao.dart';
 import '../persistence/turns_dao.dart';
 import '../text/regex_pipeline.dart';
 import '../text/repetition_guard.dart';
+import '../../data/adapters/request_body_preview.dart';
 import '../../data/adapters/text_generation.dart';
 import 'app_runtime.dart';
 import 'authorization.dart' show sanitizeDestination;
@@ -364,6 +366,10 @@ class StorySession {
         trace:
             retry.trace.withWarning('context degraded to $attempt tokens to fit provider window'),
         stateRevision: retry.stateRevision,
+        items: retry.items,
+        missingMarkers: retry.missingMarkers,
+        prefillText: retry.prefillText,
+        prefillMapped: retry.prefillMapped,
       );
       if (retry.trace.totalInputTokens >= compiled.trace.totalInputTokens) {
         compiled = noted;
@@ -574,17 +580,97 @@ class StorySession {
     return message;
   }
 
+  /// In-memory-only preset block disables for comparing prompts. Never written
+  /// to the preset table and cleared when the session is recreated (app restart).
+  final Set<String> _temporaryDisabledPresetIds = <String>{};
+
+  Set<String> get temporaryDisabledPresetIds =>
+      Set<String>.unmodifiable(_temporaryDisabledPresetIds);
+
+  void setTemporaryDisabledPresetIds(Set<String> ids) {
+    _temporaryDisabledPresetIds
+      ..clear()
+      ..addAll(ids);
+  }
+
   /// Everything the next request would contain, without sending it.
   ///
   /// This backs the "preview what will be sent" affordance the doc asks for; it
   /// runs the exact same compile path as [send], so the preview cannot drift.
-  CompiledPrompt preview(String input, {Character? speaker, String? directorNote}) => _prepare(
+  /// [disabledPresetBlockIds] overrides the session's in-memory temporary set
+  /// for this preview only (pass `const {}` to preview with nothing disabled).
+  CompiledPrompt preview(
+    String input, {
+    Character? speaker,
+    String? directorNote,
+    Set<String>? disabledPresetBlockIds,
+  }) =>
+      _previewPrepared(
         input,
-        persistUser: false,
-        audit: false,
         speaker: speaker,
         directorNote: directorNote,
+        disabledPresetBlockIds: disabledPresetBlockIds,
       ).prompt;
+
+  /// One local compile producing both the trace/logical messages and the exact
+  /// adapter-converted request body. Performs zero network and zero DB writes.
+  PromptPreviewBundle previewBundle(
+    String input, {
+    Character? speaker,
+    String? directorNote,
+    Set<String>? disabledPresetBlockIds,
+  }) {
+    final _Prepared prepped = _previewPrepared(
+      input,
+      speaker: speaker,
+      directorNote: directorNote,
+      disabledPresetBlockIds: disabledPresetBlockIds,
+    );
+    return PromptPreviewBundle(
+      prompt: prepped.prompt,
+      generation: prepped.generation,
+      provider: prepped.provider,
+      wireBody: buildAdapterRequestBody(prepped.provider, prepped.generation),
+      sampling: SamplingPlan.resolve(
+        settings: _story.settings,
+        caps: prepped.provider.capabilities,
+      ),
+    );
+  }
+
+  /// Exact request body JSON that [send] would hand to the HTTP adapter for the
+  /// same input/settings (excluding audit/persistence side effects).
+  Map<String, Object?> previewRequestBody(
+    String input, {
+    Character? speaker,
+    String? directorNote,
+    Set<String>? disabledPresetBlockIds,
+  }) =>
+      previewBundle(
+        input,
+        speaker: speaker,
+        directorNote: directorNote,
+        disabledPresetBlockIds: disabledPresetBlockIds,
+      ).wireBody;
+
+  _Prepared _previewPrepared(
+    String input, {
+    Character? speaker,
+    String? directorNote,
+    Set<String>? disabledPresetBlockIds,
+  }) {
+    // Reload settings from DB so preset editor saves and activePresetId changes
+    // take effect on the very next preview without recreating the session.
+    load();
+    return _prepare(
+      input,
+      persistUser: false,
+      audit: false,
+      speaker: speaker,
+      directorNote: directorNote,
+      disabledPresetBlockIds: disabledPresetBlockIds,
+    );
+  }
 
   /// Runs a full turn.
   ///
@@ -625,6 +711,7 @@ class StorySession {
         directorNote: directorNote,
         excludeMessageId: excludeMessageId,
         inputAlreadyFiltered: inputAlreadyFiltered,
+        disabledPresetBlockIds: null,
       );
       turn = Turn(
         id: runtime.newId(),
@@ -888,6 +975,13 @@ class StorySession {
         );
         if (stateBlock != null && stateBlock.trim().isNotEmpty) {
           actionTrace['state'] = _actionSummary(stateAction, fallbackName: 'state.patch');
+          if (!_story.settings.allowModelStateWrites ||
+              _story.settings.stateWriteMode == StateWriteMode.off) {
+            log.info(
+              'session',
+              'diagnostic: stripped model state block while state writes are off',
+            );
+          }
         }
         patch = StatePatch.parseModelBlock(
           stateBlock,
@@ -2231,8 +2325,9 @@ class StorySession {
     final StorySettings bounded = _story.settings.copyWith(
       maxContextTokens: effectiveBudget,
       reservedOutputTokens: SamplingPlan.effectiveReservedOutputTokens(_story.settings),
-      allowModelStateWrites:
-          utilityProvider == null ? _story.settings.allowModelStateWrites : false,
+      allowModelStateWrites: utilityProvider == null &&
+          _story.settings.allowModelStateWrites &&
+          _story.settings.stateWriteMode != StateWriteMode.off,
       characterIntakeMode:
           utilityProvider == null ? _story.settings.characterIntakeMode : CharacterIntakeMode.off,
     );
@@ -2265,11 +2360,12 @@ class StorySession {
     final String outlineDigest = runtime.outlineService.digest(_story.id, branchId: branch.id);
     final int replyCount = runtime.messages.replyCountInBranch(branch.id);
     final StyleProfile? style = _resolveStyle();
-    final List<String> presetNotes = _presetNotes();
     final List<PromptNote> pluginNotes = _pluginPromptNotes(playerInput);
-    final List<String> charNotes = _characterDirectiveNotes(speaker: speaker);
     final String? repetitionNote = _repetitionNote(transcript);
     final List<KnowledgeEntry> knowledge = _speakerKnowledge(speaker);
+    final Preset? activePreset = _resolveActivePreset(_story.settings);
+    final CharacterPromptFields? cardFields =
+        _primaryCardPromptFields(speaker: speaker, settings: _story.settings);
 
     CompiledPrompt build(StorySettings settings) => runtime.compiler.compile(CompileRequest(
           story: _story.copyWith(settings: settings),
@@ -2289,9 +2385,19 @@ class StorySession {
           narrator: narrator,
           nextSeq: target.seq,
           activeSpeaker: speaker,
+          presetPlan: activePreset == null
+              ? null
+              : PresetPromptPlan.fromPreset(
+                  activePreset,
+                  authorNoteRole: settings.authorNoteRole,
+                ),
+          primaryCard: cardFields,
+          disabledPresetBlockIds: _temporaryDisabledPresetIds,
+          providerNativePrefill:
+              provider.capabilities.prefixCompletion || provider.kind == ProviderKind.anthropic,
           extraSystemNotes: <String>[
-            ...presetNotes,
-            ...charNotes,
+            if (activePreset == null && settings.promptMode == PromptMode.asterEnhanced)
+              ..._legacyCardDirectiveNotes(speaker: speaker),
             if (repetitionNote != null) repetitionNote,
           ],
           promptNotes: pluginNotes,
@@ -2327,7 +2433,7 @@ class StorySession {
     final GenerationRequest request = GenerationRequest(
       model: _story.settings.modelId ?? provider.defaultModel,
       messages: compiled.messages
-          .map((PromptMessage m) => ChatMessage(m.role, m.content))
+          .map((PromptMessage m) => ChatMessage(m.role, m.content, name: m.name))
           .toList(growable: false),
       temperature: sampling.temperature,
       topP: sampling.topP,
@@ -2337,6 +2443,8 @@ class StorySession {
       frequencyPenalty: sampling.frequencyPenalty,
       presencePenalty: sampling.presencePenalty,
       minP: sampling.minP,
+      extraBody: _story.settings.extraBody,
+      reasoningEffort: _story.settings.reasoningEffort,
     );
     final Turn swipeTurn = Turn(
       id: runtime.newId(),
@@ -3326,6 +3434,7 @@ class StorySession {
     String? directorNote,
     String? excludeMessageId,
     bool inputAlreadyFiltered = false,
+    Set<String>? disabledPresetBlockIds,
   }) {
     final DateTime now = runtime.clock.nowUtc();
     final ProviderProfile provider = runtime.requireTextProvider(_story.settings);
@@ -3397,8 +3506,9 @@ class StorySession {
     final StorySettings bounded = _story.settings.copyWith(
       maxContextTokens: effectiveBudget,
       reservedOutputTokens: SamplingPlan.effectiveReservedOutputTokens(_story.settings),
-      allowModelStateWrites:
-          utilityProvider == null ? _story.settings.allowModelStateWrites : false,
+      allowModelStateWrites: utilityProvider == null &&
+          _story.settings.allowModelStateWrites &&
+          _story.settings.stateWriteMode != StateWriteMode.off,
       characterIntakeMode:
           utilityProvider == null ? _story.settings.characterIntakeMode : CharacterIntakeMode.off,
     );
@@ -3418,11 +3528,12 @@ class StorySession {
     final String threadsDigest = runtime.narrative.digest(_story.id, nextSeq);
     final String outlineDigest = runtime.outlineService.digest(_story.id, branchId: branch.id);
     final int replyCount = runtime.messages.replyCountInBranch(branch.id);
-    final List<String> presetNotes = _presetNotes();
     final List<PromptNote> pluginNotes = _pluginPromptNotes(playerInput);
-    final List<String> charNotes = _characterDirectiveNotes(speaker: speaker);
     final String? repetitionNote = _repetitionNote(transcript);
     final List<KnowledgeEntry> knowledge = _speakerKnowledge(speaker);
+    final Preset? activePreset = _resolveActivePreset(_story.settings);
+    final CharacterPromptFields? cardFields =
+        _primaryCardPromptFields(speaker: speaker, settings: _story.settings);
 
     CompiledPrompt build(StorySettings settings) {
       final Story compileStory = _story.copyWith(settings: settings);
@@ -3444,9 +3555,19 @@ class StorySession {
         narrator: narrator,
         nextSeq: nextSeq,
         activeSpeaker: speaker,
+        presetPlan: activePreset == null
+            ? null
+            : PresetPromptPlan.fromPreset(
+                activePreset,
+                authorNoteRole: settings.authorNoteRole,
+              ),
+        primaryCard: cardFields,
+        disabledPresetBlockIds: disabledPresetBlockIds ?? _temporaryDisabledPresetIds,
+        providerNativePrefill:
+            provider.capabilities.prefixCompletion || provider.kind == ProviderKind.anthropic,
         extraSystemNotes: <String>[
-          ...presetNotes,
-          ...charNotes,
+          if (activePreset == null && settings.promptMode == PromptMode.asterEnhanced)
+            ..._legacyCardDirectiveNotes(speaker: speaker),
           if (repetitionNote != null) repetitionNote,
         ],
         promptNotes: pluginNotes,
@@ -3491,7 +3612,7 @@ class StorySession {
     final GenerationRequest generation = GenerationRequest(
       model: _story.settings.modelId ?? provider.defaultModel,
       messages: compiled.messages
-          .map((PromptMessage m) => ChatMessage(m.role, m.content))
+          .map((PromptMessage m) => ChatMessage(m.role, m.content, name: m.name))
           .toList(growable: false),
       temperature: sampling.temperature,
       topP: sampling.topP,
@@ -3501,6 +3622,8 @@ class StorySession {
       frequencyPenalty: sampling.frequencyPenalty,
       presencePenalty: sampling.presencePenalty,
       minP: sampling.minP,
+      extraBody: _story.settings.extraBody,
+      reasoningEffort: _story.settings.reasoningEffort,
     );
 
     return _Prepared(
@@ -3551,7 +3674,8 @@ class StorySession {
     final int total = inputTokens + sampling.maxTokens;
     if (total > window) {
       throw BudgetExceededException(
-        '输入约 $inputTokens tokens 加回复上限 ${sampling.maxTokens}，超过接口上下文上限 $window；请调低回复上限或上下文预算',
+        '输入约 $inputTokens tokens 加回复上限 ${sampling.maxTokens}，超过接口上下文上限 $window；'
+        '请调低回复上限/预留输出 token、开启窗口自动预算，或修改接口窗口',
         estimated: total,
         limit: window,
       );
@@ -3712,52 +3836,133 @@ class StorySession {
     }
   }
 
-  /// Tavern `post_history_instructions` and `depth_prompt` for the active
-  /// speaker/narrator, injected as author-note blocks near the tail of the
-  /// prompt so card authors' behavioural directives actually take effect.
-  List<String> _characterDirectiveNotes({Character? speaker}) {
+  /// Resolves the preset used by both preview and send (activePresetId wins over
+  /// story default, which wins over global default; never an arbitrary preset).
+  Preset? _resolveActivePreset(StorySettings settings) =>
+      runtime.presets.defaultFor(_story.id, activePresetId: settings.activePresetId);
+
+  /// Builds the Tavern card-field payload without flattening directives into
+  /// system notes. `creator_notes` is intentionally never mapped here.
+  CharacterPromptFields? _primaryCardPromptFields({
+    Character? speaker,
+    required StorySettings settings,
+  }) {
+    Character? pick(Character? c) => c != null && !c.isNarrator ? c : null;
+    Character? main = pick(speaker);
+    if (main == null && settings.pinnedSpeakerId != null) {
+      main = pick(_cast.where((Character c) => c.id == settings.pinnedSpeakerId).firstOrNull);
+    }
+    if (main == null && settings.primaryCharacterId != null) {
+      main = pick(_cast.where((Character c) => c.id == settings.primaryCharacterId).firstOrNull);
+    }
+    main ??= CastDossier.ranked(_cast).firstOrNull;
+    main ??= settings.narratorCharacterId == null
+        ? runtime.worlds.narrator(_story.worldId)
+        : runtime.worlds.characterById(settings.narratorCharacterId!);
+    if (main == null) return null;
+
+    final Character c = main;
+    String extraStr(String key) => (c.extra[key] as String?) ?? '';
+    final String cardDesc =
+        extraStr('cardDescription').trim().isNotEmpty ? extraStr('cardDescription') : c.persona;
+    final String personality = extraStr('cardPersonality').trim().isNotEmpty
+        ? extraStr('cardPersonality')
+        : (extraStr('cardRaw').isEmpty ? c.speechStyle : '');
+
+    String depthPromptText = '';
+    int? depthPromptDepth;
+    String? depthPromptRole;
+    final Object? dp = c.extra['depthPrompt'];
+    if (dp is Map) {
+      depthPromptText = (dp['prompt'] as String?) ?? '';
+      if (dp['depth'] is num) depthPromptDepth = (dp['depth']! as num).toInt();
+      final String? r = dp['role'] as String?;
+      if (r == 'system' || r == 'user' || r == 'assistant') depthPromptRole = r;
+    } else if (dp is String) {
+      depthPromptText = dp;
+    }
+
+    final String postHistoryRole = (c.extra['postHistoryRole'] as String?) ?? '';
+    final int? postHistoryDepth =
+        c.extra['postHistoryDepth'] is num ? (c.extra['postHistoryDepth']! as num).toInt() : null;
+    final String rawDesc = _cardRawString(c, 'description');
+    final String rawPers = _cardRawString(c, 'personality');
+    final String rawScen = _cardRawString(c, 'scenario');
+    final String rawMes = _cardRawString(c, 'mes_example');
+    final String rawSys = _cardRawString(c, 'system_prompt');
+    final String rawPost = _cardRawString(c, 'post_history_instructions');
+
+    return CharacterPromptFields(
+      name: c.name,
+      description: cardDesc.trim().isNotEmpty ? cardDesc : rawDesc,
+      personality: personality.trim().isNotEmpty ? personality : rawPers,
+      scenario: extraStr('scenario').trim().isNotEmpty ? extraStr('scenario') : rawScen,
+      mesExample:
+          extraStr('messageExample').trim().isNotEmpty ? extraStr('messageExample') : rawMes,
+      systemPrompt: extraStr('systemPrompt').trim().isNotEmpty ? extraStr('systemPrompt') : rawSys,
+      postHistoryInstructions: extraStr('postHistoryInstructions').trim().isNotEmpty
+          ? extraStr('postHistoryInstructions')
+          : rawPost,
+      depthPrompt: depthPromptText,
+      depthPromptDepth: depthPromptDepth,
+      depthPromptRole: depthPromptRole,
+      postHistoryDepth: postHistoryDepth,
+      postHistoryRole:
+          postHistoryRole == 'system' || postHistoryRole == 'user' || postHistoryRole == 'assistant'
+              ? postHistoryRole
+              : null,
+    );
+  }
+
+  static String _cardRawString(Character c, String key) {
+    for (final Map<String, Object?> source in <Map<String, Object?>>[
+      c.cardJson,
+      if (c.extra['cardRaw'] is Map)
+        (c.extra['cardRaw']! as Map).map((Object? k, Object? v) => MapEntry('$k', v)),
+    ]) {
+      final Map<String, Object?> data =
+          source['data'] is Map ? _stringKeyed(source['data'] as Map) : source;
+      final Object? value = data[key];
+      if (value is String && value.isNotEmpty) return value;
+    }
+    return '';
+  }
+
+  /// Legacy `asterEnhanced` sessions without a preset still feed card directives
+  /// through `extraSystemNotes` (the legacy compiler branch consumes that list).
+  List<String> _legacyCardDirectiveNotes({Character? speaker}) {
     final Character? narrator = _story.settings.narratorCharacterId == null
         ? runtime.worlds.narrator(_story.worldId)
         : runtime.worlds.characterById(_story.settings.narratorCharacterId!);
     final List<Character> targets = <Character>[];
     void addTarget(Character? c) {
-      if (c == null) return;
-      if (targets.any((Character e) => e.id == c.id)) return;
+      if (c == null || targets.any((Character e) => e.id == c.id)) return;
       targets.add(c);
     }
 
     addTarget(narrator);
     addTarget(speaker);
     if (speaker == null) {
-      // Solo/narrator turns have no explicit speaker: still honour card
-      // directives from the most important cast members so a Tavern card's
-      // post_history_instructions / depth_prompt actually reach the model.
       int added = 0;
       for (final Character c in CastDossier.ranked(_cast)) {
         final bool hasDirective =
             ((c.extra['postHistoryInstructions'] as String?)?.trim().isNotEmpty ?? false) ||
-                (c.extra['depthPrompt'] is Map &&
-                    ((c.extra['depthPrompt'] as Map)['prompt'] as String?)?.trim().isNotEmpty ==
-                        true) ||
-                (c.extra['depthPrompt'] is String &&
-                    (c.extra['depthPrompt'] as String).trim().isNotEmpty);
+                c.extra['depthPrompt'] != null;
         if (!hasDirective) continue;
         addTarget(c);
-        added += 1;
-        if (added >= 3) break;
+        if (++added >= 3) break;
       }
     }
     final List<String> notes = <String>[];
     for (final Character c in targets) {
       final String post = (c.extra['postHistoryInstructions'] as String?)?.trim() ?? '';
       if (post.isNotEmpty) notes.add('【角色历史后指令 · ${c.name}】\n$post');
-      final Object? depth = c.extra['depthPrompt'];
-      String depthText = '';
-      if (depth is Map) {
-        depthText = (depth['prompt'] as String?)?.trim() ?? '';
-      } else if (depth is String) {
-        depthText = depth.trim();
-      }
+      final Object? dp = c.extra['depthPrompt'];
+      final String depthText = dp is Map
+          ? (dp['prompt'] as String? ?? '').trim()
+          : dp is String
+              ? dp.trim()
+              : '';
       if (depthText.isNotEmpty) {
         notes.add('【角色深度提示 · ${c.name}】\n${CastDossier.clip(depthText, 400)}');
       }
@@ -3765,28 +3970,8 @@ class StorySession {
     return notes;
   }
 
-  /// Prompt blocks contributed by the story's active Tavern-style preset.
-  ///
-  /// Markers (`worldInfoBefore`, `chatHistory`, …) are positional hints from the
-  /// Tavern format: the compiler already has fixed slots for those sections, so
-  /// they contribute no text here. Disabled blocks are skipped, which is what the
-  /// editor's switches mean. Author's note is appended last so it reads as the
-  /// most recent instruction rather than as world background.
-  List<String> _presetNotes() {
-    final Preset? preset = runtime.presets.defaultFor(_story.id);
-    if (preset == null || !preset.enabled) return const <String>[];
-    final List<String> notes = <String>[];
-    for (final PresetBlock block in preset.blocks) {
-      if (!block.enabled || block.isMarker) continue;
-      final String body = block.content.trim();
-      if (body.isEmpty) continue;
-      notes.add(body);
-    }
-    final String note = preset.authorsNote.trim();
-    if (note.isNotEmpty) notes.add('作者注：$note');
-    // Plugin blocks are injected separately as attributed [PromptNote]s.
-    return notes;
-  }
+  static Map<String, Object?> _stringKeyed(Map<Object?, Object?> raw) =>
+      raw.map((Object? k, Object? v) => MapEntry('$k', v));
 }
 
 class MessageEditImpact {
@@ -3803,6 +3988,22 @@ class MessageEditImpact {
   final int variableEvents;
   final int laterMessages;
   final bool hasSideEffects;
+}
+
+class PromptPreviewBundle {
+  const PromptPreviewBundle({
+    required this.prompt,
+    required this.generation,
+    required this.provider,
+    required this.wireBody,
+    required this.sampling,
+  });
+
+  final CompiledPrompt prompt;
+  final GenerationRequest generation;
+  final ProviderProfile provider;
+  final Map<String, Object?> wireBody;
+  final SamplingPlan sampling;
 }
 
 class _Prepared {

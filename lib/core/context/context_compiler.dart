@@ -5,6 +5,8 @@ import 'package:crypto/crypto.dart';
 
 import '../domain/memory.dart';
 import '../domain/message.dart';
+import '../domain/narrative_segments.dart';
+import '../domain/preset_plan.dart';
 import '../domain/story.dart';
 import '../domain/story_state.dart';
 import '../domain/style.dart';
@@ -37,7 +39,10 @@ enum ContextSection {
   narrative(6, 'threads & memory'),
   lorebook(7, 'lorebook'),
   transcript(8, 'transcript'),
-  ooc(9, 'director note (OOC)');
+  ooc(9, 'director note (OOC)'),
+  character(4, 'character card'),
+  contract(2, 'contract'),
+  prefill(0, 'prefill');
 
   const ContextSection(this.priority, this.label);
 
@@ -86,9 +91,22 @@ class ContextBlock {
     this.pluginId,
     this.traceNote,
     this.diagnosticOnly = false,
+    this.role,
+    this.injectionOrder = 0,
+    this.protectedBlock = false,
   });
 
   final ContextSection section;
+
+  /// Explicit role for structured injection (`system`/`user`/`assistant`).
+  /// Null keeps the legacy behaviour (prefix / depth notes are `system`).
+  final String? role;
+
+  /// SillyTavern `injection_order` within a depth slot (lower goes first).
+  final int injectionOrder;
+
+  /// Lore / card budget-protection flag (structured path uses it directly).
+  final bool protectedBlock;
   final String text;
   final String source;
   final String? messageId;
@@ -158,7 +176,18 @@ class TraceEntry {
     this.candidateKind,
     this.pluginId,
     this.originalSource,
+    this.identifier,
+    this.role,
+    this.depth,
+    this.protectedBlock = false,
+    this.temporarilyDisabled = false,
   });
+
+  final String? identifier;
+  final String? role;
+  final int? depth;
+  final bool protectedBlock;
+  final bool temporarilyDisabled;
 
   final ContextSection section;
   final String source;
@@ -203,6 +232,11 @@ class TraceEntry {
         if (candidateKind != null) 'candidateKind': candidateKind,
         if (pluginId != null) 'pluginId': pluginId,
         if (originalSource != null) 'originalSource': originalSource,
+        if (identifier != null) 'identifier': identifier,
+        if (role != null) 'role': role,
+        if (depth != null) 'depth': depth,
+        if (protectedBlock) 'protectedBlock': true,
+        if (temporarilyDisabled) 'temporarilyDisabled': true,
       };
 
   static TraceEntry fromJson(Map<String, Object?> j) {
@@ -229,6 +263,11 @@ class TraceEntry {
       candidateKind: j['candidateKind']?.toString(),
       pluginId: j['pluginId']?.toString(),
       originalSource: j['originalSource']?.toString(),
+      identifier: j['identifier']?.toString(),
+      role: j['role']?.toString(),
+      depth: (j['depth'] as num?)?.toInt(),
+      protectedBlock: j['protectedBlock'] == true,
+      temporarilyDisabled: j['temporarilyDisabled'] == true,
     );
   }
 }
@@ -289,8 +328,9 @@ class GenerationTrace {
   final int cacheableTokens;
   final int volatileTokens;
 
-  int tokensFor(BlockDecision d) =>
-      entries.where((TraceEntry e) => e.decision == d).fold(0, (int a, TraceEntry e) => a + e.tokens);
+  int tokensFor(BlockDecision d) => entries
+      .where((TraceEntry e) => e.decision == d)
+      .fold(0, (int a, TraceEntry e) => a + e.tokens);
 
   int get usedTokens => tokensFor(BlockDecision.kept);
 
@@ -328,7 +368,8 @@ class GenerationTrace {
       reservedOutputTokens: (j['reservedOutputTokens'] as num?)?.toInt() ?? 0,
       entries: parsed,
       warnings: <String>[
-        for (final Object? w in (j['warnings'] is List ? j['warnings']! as List : const <Object?>[]))
+        for (final Object? w
+            in (j['warnings'] is List ? j['warnings']! as List : const <Object?>[]))
           w.toString(),
       ],
       prefixHash: (j['prefixHash'] ?? '').toString(),
@@ -357,8 +398,9 @@ class GenerationTrace {
       final List<TraceEntry> kept = entries
           .where((TraceEntry e) => e.section == s && e.decision == BlockDecision.kept)
           .toList(growable: false);
-      final int dropped =
-          entries.where((TraceEntry e) => e.section == s && e.decision != BlockDecision.kept).length;
+      final int dropped = entries
+          .where((TraceEntry e) => e.section == s && e.decision != BlockDecision.kept)
+          .length;
       if (kept.isEmpty && dropped == 0) continue;
       final int t = kept.fold(0, (int a, TraceEntry e) => a + e.tokens);
       b.writeln('- ${s.label}: ${kept.length} kept (${t}t), $dropped trimmed/dropped');
@@ -368,6 +410,125 @@ class GenerationTrace {
     }
     return b.toString().trimRight();
   }
+}
+
+/// One row in the real-time prompt structure panel (including rows that were
+/// disabled, dropped by budget or never sent).
+class CompiledPromptItem {
+  const CompiledPromptItem({
+    required this.identifier,
+    required this.label,
+    required this.source,
+    required this.kind,
+    required this.role,
+    required this.text,
+    required this.tokens,
+    this.originalTokens,
+    this.depth,
+    this.injectionOrder,
+    required this.decision,
+    this.reason,
+    this.protectedBlock = false,
+    this.temporarilyDisabled = false,
+    this.messageId,
+    this.seq,
+    this.name,
+  });
+
+  final String identifier;
+  final String label;
+  final String source;
+  final String kind;
+  final String role;
+  final String text;
+  final int tokens;
+  final int? originalTokens;
+  final int? depth;
+  final int? injectionOrder;
+  final BlockDecision decision;
+  final String? reason;
+  final bool protectedBlock;
+  final bool temporarilyDisabled;
+  final String? messageId;
+  final int? seq;
+  final String? name;
+
+  PromptMessage toMessage() => PromptMessage(role, text, name: name);
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'identifier': identifier,
+        'label': label,
+        'source': source,
+        'kind': kind,
+        'role': role,
+        'text': text,
+        'tokens': tokens,
+        if (originalTokens != null) 'originalTokens': originalTokens,
+        if (depth != null) 'depth': depth,
+        if (injectionOrder != null) 'injectionOrder': injectionOrder,
+        'decision': decision.name,
+        if (reason != null) 'reason': reason,
+        if (protectedBlock) 'protectedBlock': true,
+        if (temporarilyDisabled) 'temporarilyDisabled': true,
+        if (messageId != null) 'messageId': messageId,
+        if (seq != null) 'seq': seq,
+        if (name != null) 'name': name,
+      };
+
+  static CompiledPromptItem fromJson(Map<String, Object?> j) => CompiledPromptItem(
+        identifier: (j['identifier'] ?? '').toString(),
+        label: (j['label'] ?? '').toString(),
+        source: (j['source'] ?? '').toString(),
+        kind: (j['kind'] ?? '').toString(),
+        role: (j['role'] ?? 'system').toString(),
+        text: (j['text'] ?? '').toString(),
+        tokens: (j['tokens'] as num?)?.toInt() ?? 0,
+        originalTokens: (j['originalTokens'] as num?)?.toInt(),
+        depth: (j['depth'] as num?)?.toInt(),
+        injectionOrder: (j['injectionOrder'] as num?)?.toInt(),
+        decision: BlockDecision.values.firstWhere(
+          (BlockDecision d) => d.name == j['decision']?.toString(),
+          orElse: () => BlockDecision.dropped,
+        ),
+        reason: j['reason']?.toString(),
+        protectedBlock: j['protectedBlock'] == true,
+        temporarilyDisabled: j['temporarilyDisabled'] == true,
+        messageId: j['messageId']?.toString(),
+        seq: (j['seq'] as num?)?.toInt(),
+        name: j['name']?.toString(),
+      );
+}
+
+/// Raw SillyTavern character-card prompt fields, supplied by the session layer
+/// so `ContextCompiler` stays pure Dart and never guesses card fields from
+/// character background / creator notes.
+class CharacterPromptFields {
+  const CharacterPromptFields({
+    required this.name,
+    this.description = '',
+    this.personality = '',
+    this.scenario = '',
+    this.mesExample = '',
+    this.systemPrompt = '',
+    this.postHistoryInstructions = '',
+    this.depthPrompt = '',
+    this.depthPromptDepth,
+    this.depthPromptRole,
+    this.postHistoryDepth,
+    this.postHistoryRole,
+  });
+  final String name;
+  final String description;
+  final String personality;
+  final String scenario;
+  final String mesExample;
+  final String systemPrompt;
+  final String postHistoryInstructions;
+  final String depthPrompt;
+  final int? depthPromptDepth;
+  final String? depthPromptRole;
+  final int? postHistoryDepth;
+  final String? postHistoryRole;
 }
 
 /// A structured system note contributed by a plugin (or a feature with plugin
@@ -444,7 +605,28 @@ class CompileRequest {
     this.awayCharacterIds = const <String>{},
     this.promptNotes = const <PromptNote>[],
     this.memoryDiagnostics = const <MemoryTraceCandidate>[],
+    this.presetPlan,
+    this.primaryCard,
+    this.disabledPresetBlockIds = const <String>{},
+    this.disabledBlockSources = const <String>{},
+    this.providerNativePrefill = false,
   });
+
+  /// Resolved preset prompt-order plan. Non-null switches the compiler to the
+  /// structured (`prompt_order` + marker anchors + depth pool) assembly path.
+  final PresetPromptPlan? presetPlan;
+
+  /// Primary character card prompt fields (SillyTavern semantics).
+  final CharacterPromptFields? primaryCard;
+
+  /// In-memory temporary disables by preset block identifier (never persisted).
+  final Set<String> disabledPresetBlockIds;
+
+  /// In-memory temporary disables by source / identifier for non-preset blocks.
+  final Set<String> disabledBlockSources;
+
+  /// Whether the provider natively supports assistant prefill (e.g. Anthropic).
+  final bool providerNativePrefill;
 
   final Story story;
   final World world;
@@ -510,10 +692,21 @@ class CompiledPrompt {
     required this.messages,
     required this.trace,
     required this.stateRevision,
+    this.items = const <CompiledPromptItem>[],
+    this.missingMarkers = const <String>[],
+    this.prefillText = '',
+    this.prefillMapped = false,
   });
 
   final List<PromptMessage> messages;
   final GenerationTrace trace;
+
+  /// Ordered panel rows; `kept`/`trimmed` rows map 1:1 onto [messages] in the
+  /// structured path.
+  final List<CompiledPromptItem> items;
+  final List<String> missingMarkers;
+  final String prefillText;
+  final bool prefillMapped;
 
   /// Revision the model was told about, so a patch built on a different revision
   /// can be rejected rather than applied to a state the model never saw.
@@ -547,12 +740,15 @@ class CompiledPrompt {
 /// transcript from newest backwards, because the tail is what matters. The
 /// transcript is the only section allowed to be partially included.
 class ContextCompiler {
-  const ContextCompiler({TokenEstimator estimator = const TokenEstimator()}) : _estimator = estimator;
+  const ContextCompiler({TokenEstimator estimator = const TokenEstimator()})
+      : _estimator = estimator;
 
   final TokenEstimator _estimator;
 
-
   CompiledPrompt compile(CompileRequest req) {
+    if (req.presetPlan != null || req.settings.promptMode == PromptMode.tavernCompat) {
+      return _compileStructured(req);
+    }
     final int budget = req.settings.maxContextTokens;
     final int reserved = req.settings.reservedOutputTokens;
     final int limit = math.max(200, budget - reserved);
@@ -597,8 +793,7 @@ class ContextCompiler {
         note: 'one-off direction, kept out of the transcript',
       ));
       if (inputTokens + noteTokens > limit) {
-        warnings.add(
-            'player input and director note alone use ${inputTokens + noteTokens}t '
+        warnings.add('player input and director note alone use ${inputTokens + noteTokens}t '
             'of the ${limit}t input budget');
       }
     }
@@ -609,26 +804,25 @@ class ContextCompiler {
     // optional blocks compete, so memory/lore/plugin blocks can never evict the
     // whole recent conversation. The reserve only applies when there is a
     // transcript to protect; an empty history should not idle budget.
-    final bool hasTranscript = req.transcript.any((Message m) =>
-        m.includeInPrompt && !m.deleted && m.content.trim().isNotEmpty);
-    final int transcriptReserve = hasTranscript
-        ? (limit * req.settings.effectiveTranscriptReserveRatio).round()
-        : 0;
+    final bool hasTranscript = req.transcript.any(
+        (Message m) => m.includeInPrompt && !m.deleted && cleanNaturalProse(m.content).isNotEmpty);
+    final int transcriptReserve =
+        hasTranscript ? (limit * req.settings.effectiveTranscriptReserveRatio).round() : 0;
     final int optionalCeiling = math.max(used, limit - transcriptReserve);
     final Map<String, int> categoryCaps = <String, int>{
       if (req.settings.memoryBudgetRatio > 0)
         'memory': (limit * req.settings.memoryBudgetRatio).round(),
-      if (req.settings.loreBudgetRatio > 0)
-        'lore': (limit * req.settings.loreBudgetRatio).round(),
+      if (req.settings.loreBudgetRatio > 0) 'lore': (limit * req.settings.loreBudgetRatio).round(),
       if (req.settings.pluginBudgetRatio > 0)
         'plugin': (limit * req.settings.pluginBudgetRatio).round(),
     };
     final Map<String, int> categoryUsed = <String, int>{};
 
-    final int stateLeafCount = groupState(req.state)
-        .fold<int>(0, (int sum, StateGroup g) => sum + g.leaves.length);
+    final int stateLeafCount =
+        groupState(req.state).fold<int>(0, (int sum, StateGroup g) => sum + g.leaves.length);
     if (stateLeafCount > 60) {
-      warnings.add('state snapshot truncated to 60/$stateLeafCount leaves (priority: scene, speaker, inventory)');
+      warnings.add(
+          'state snapshot truncated to 60/$stateLeafCount leaves (priority: scene, speaker, inventory)');
     }
 
     final List<ContextBlock> blocks = <ContextBlock>[
@@ -676,8 +870,7 @@ class ContextCompiler {
         ));
         continue;
       }
-      final int effectiveCeiling =
-          b.required ? limit : math.min(ceiling, used + groupRoom);
+      final int effectiveCeiling = b.required ? limit : math.min(ceiling, used + groupRoom);
       if (used + t <= effectiveCeiling) {
         used += t;
         if (group != null) categoryUsed[group] = groupUsed + t;
@@ -790,7 +983,7 @@ class ContextCompiler {
 
     for (int i = transcript.length - 1; i >= 0; i -= 1) {
       final Message m = transcript[i];
-      final String text = m.content.trim();
+      final String text = cleanNaturalProse(m.content);
       if (text.isEmpty) continue;
       final int t = _estimator.estimate(text);
       if (used + t <= limit) {
@@ -837,7 +1030,7 @@ class ContextCompiler {
       // make the model think two scenes happened back to back.
       for (int j = i - 1; j >= 0; j -= 1) {
         final Message older = transcript[j];
-        final String olderText = older.content.trim();
+        final String olderText = cleanNaturalProse(older.content);
         if (olderText.isEmpty) continue;
         transcriptEntries.add(TraceEntry(
           section: ContextSection.transcript,
@@ -901,14 +1094,66 @@ class ContextCompiler {
         reservedOutputTokens: reserved,
         entries: entries,
         warnings: warnings,
-        prefixHash: prefix.isEmpty
-            ? ''
-            : sha256.convert(utf8.encode(prefix)).toString().substring(0, 16),
+        prefixHash:
+            prefix.isEmpty ? '' : sha256.convert(utf8.encode(prefix)).toString().substring(0, 16),
         cacheableTokens: cacheableTokens,
         volatileTokens: math.max(0, totalTokens - cacheableTokens),
       ),
       stateRevision: req.state.revision,
+      items: _legacyItems(messages, entries, inputText),
     );
+  }
+
+  List<CompiledPromptItem> _legacyItems(
+    List<PromptMessage> messages,
+    List<TraceEntry> entries,
+    String inputText,
+  ) {
+    final List<CompiledPromptItem> out = <CompiledPromptItem>[];
+    for (int i = 0; i < messages.length; i += 1) {
+      final PromptMessage m = messages[i];
+      final bool isPlayer =
+          m.role == 'user' && inputText.isNotEmpty && m.content.contains(inputText);
+      final String kind = isPlayer
+          ? 'playerInput'
+          : m.role == 'system'
+              ? (i == 0 ? 'preset' : 'ooc')
+              : 'history';
+      out.add(CompiledPromptItem(
+        identifier: 'legacy.$i',
+        label: isPlayer ? 'playerInput' : (i == 0 ? 'staticPrefix' : '${m.role}#$i'),
+        source: isPlayer ? 'player' : 'message.$i',
+        kind: kind,
+        role: m.role,
+        text: m.content,
+        tokens: _estimator.estimate(m.content),
+        decision: BlockDecision.kept,
+        name: m.name,
+      ));
+    }
+    for (final TraceEntry e in entries) {
+      if (e.decision != BlockDecision.dropped) continue;
+      if ((e.originalTokens ?? 0) <= 0 && e.candidateKind != 'lore') continue;
+      out.add(CompiledPromptItem(
+        identifier: e.id ?? e.source,
+        label: e.source,
+        source: e.source,
+        kind: e.section == ContextSection.lorebook
+            ? 'lore'
+            : (e.candidateKind == 'memory' || e.source.startsWith('mem.'))
+                ? 'memory'
+                : (e.candidateKind == 'plugin' ? 'plugin' : 'preset'),
+        role: e.section.isSystem ? 'system' : 'assistant',
+        text: e.note ?? '',
+        tokens: 0,
+        originalTokens: e.originalTokens,
+        decision: BlockDecision.dropped,
+        reason: e.reason ?? e.note,
+        messageId: e.messageId,
+        seq: e.seq,
+      ));
+    }
+    return out;
   }
 
   int _compare(ContextBlock a, ContextBlock b) {
@@ -1028,6 +1273,9 @@ class ContextCompiler {
   MacroContext _macroContext(CompileRequest req, {required bool withTime}) {
     final Character? speaker = req.activeSpeaker;
     String charName = speaker?.name.trim() ?? '';
+    if (charName.isEmpty && req.primaryCard != null) {
+      charName = req.primaryCard!.name.trim();
+    }
     if (charName.isEmpty) {
       final Character? narrator = req.narrator ?? _findNarrator(req.characters);
       charName = narrator?.name.trim() ?? '';
@@ -1244,9 +1492,8 @@ class ContextCompiler {
       if (text.isEmpty) continue;
       final String pluginId = note.pluginId ?? '';
       final String pluginSource = note.source.trim();
-      final String pluginTag = pluginId.isEmpty
-          ? ''
-          : (pluginSource.isEmpty ? pluginId : '$pluginId:$pluginSource');
+      final String pluginTag =
+          pluginId.isEmpty ? '' : (pluginSource.isEmpty ? pluginId : '$pluginId:$pluginSource');
       final String noteSource = note.source.trim();
       final String noteKey = noteSource.isEmpty ? '$i' : '$noteSource.$i';
       out.add(ContextBlock(
@@ -1269,9 +1516,7 @@ class ContextCompiler {
   ///
   /// `at_depth` entries travel as ordinary budgeted blocks but render as their
   /// own `system` message inside the transcript, so `_renderPrefix` skips them.
-  List<ContextBlock> _loreBlocks(CompileRequest req, MacroContext ctx, List<String> warnings) {
-    if (req.lore.isEmpty) return const <ContextBlock>[];
-
+  LoreScanResult _scanLore(CompileRequest req) {
     // Scan the same text the model will see once: recent transcript, player
     // input, and (optionally) state/scene/present names/memory summaries so a
     // location or NPC named only in the state panel still triggers lore.
@@ -1294,8 +1539,7 @@ class ContextCompiler {
         extra.write(' ${m.content}');
       }
     }
-
-    final LoreScanResult scan = scanLore(
+    return scanLore(
       entries: req.lore,
       recent: req.transcript,
       playerInput: req.playerInput,
@@ -1303,6 +1547,11 @@ class ContextCompiler {
       seedSeq: _seedSeq(req),
       extraText: extra.toString(),
     );
+  }
+
+  List<ContextBlock> _loreBlocks(CompileRequest req, MacroContext ctx, List<String> warnings) {
+    if (req.lore.isEmpty) return const <ContextBlock>[];
+    final LoreScanResult scan = _scanLore(req);
 
     final List<ContextBlock> out = <ContextBlock>[];
     void add(List<LoreEntry> entries, int slot, {int? atDepth}) {
@@ -1317,6 +1566,9 @@ class ContextCompiler {
           required: e.constant && e.priority >= 5,
           budgetGroup: 'lore',
           text: applyMacros('[${e.title}]\n${e.content}', ctx),
+          role: e.injectionRole,
+          injectionOrder: e.insertionOrder,
+          protectedBlock: e.budgetProtected,
         ));
       }
     }
@@ -1362,12 +1614,10 @@ class ContextCompiler {
     final Set<String> seenHashes = <String>{};
 
     String renderBody(MemoryRecord m, {bool withSeq = false}) {
-      final String statusTag = m.needsConfirmation
-          ? (m.status == MemoryStatus.pending ? '【待确认】' : '【存在冲突版本】')
-          : '';
-      final String seq = withSeq && m.fromSeq != null
-          ? '（seq ${m.fromSeq}-${m.toSeq ?? m.fromSeq}）'
-          : '';
+      final String statusTag =
+          m.needsConfirmation ? (m.status == MemoryStatus.pending ? '【待确认】' : '【存在冲突版本】') : '';
+      final String seq =
+          withSeq && m.fromSeq != null ? '（seq ${m.fromSeq}-${m.toSeq ?? m.fromSeq}）' : '';
       final String content = m.content.trim().replaceAll('\n', '\n  ');
       return applyMacros('· $statusTag$content$seq', ctx);
     }
@@ -1477,7 +1727,8 @@ class ContextCompiler {
     b.writeln('你是一部互动小说的叙述引擎。规则：');
     b.writeln('1. 只输出故事文本，不要解释、不要道歉、不要提及规则或模型。');
     b.writeln('2. 不替玩家角色做决定、不写玩家角色的内心独白。');
-    b.writeln('3. 保持 ${req.settings.narratorVoice == NarratorVoice.secondPerson ? '第二人称' : '第三人称'} 视角。');
+    b.writeln(
+        '3. 保持 ${req.settings.narratorVoice == NarratorVoice.secondPerson ? '第二人称' : '第三人称'} 视角。');
     // Craft rules aimed at the recurring complaints about model RP prose:
     // metronome sentences, told-not-shown emotions, recycled imagery, and
     // endings that summarize instead of handing the beat back to the player.
@@ -1487,7 +1738,8 @@ class ContextCompiler {
     int n = 7;
     b.writeln('$n. 角色一致性优先：姓名、别名、身份、外貌、关系、目标、禁区与口吻须与前文和档案一致，核心角色不可被配角顶替；冲突时以世界规则、世界大纲和已提交状态为准。');
     n += 1;
-    b.writeln('$n. 信息权限：每个角色只知道其知识范围与亲眼所见，不得让配角全知；冲突时按「当前状态快照 > 正史/角色设定 > 场景与剧情摘要」的优先级判断，较新的已提交状态覆盖旧摘要。');
+    b.writeln(
+        '$n. 信息权限：每个角色只知道其知识范围与亲眼所见，不得让配角全知；冲突时按「当前状态快照 > 正史/角色设定 > 场景与剧情摘要」的优先级判断，较新的已提交状态覆盖旧摘要。');
     n += 1;
     b.writeln('$n. 已离场/不在场的角色不主动出场、不隔空喊话；需要其出现时先用合理理由让其返回，或以电话/传讯等符合世界观的方式交代。');
     n += 1;
@@ -1506,10 +1758,14 @@ class ContextCompiler {
   }
 
   String _outputContract(CompileRequest req) {
+    final String state = _stateOnlyContract(req);
     final String cast = _castContract(req);
-    final String examplePath = req.characters.isEmpty
-        ? 'scene.weather'
-        : 'characters.${req.characters.first.id}.mood';
+    return '$state${cast.isEmpty ? '' : '\n\n$cast'}';
+  }
+
+  String _stateOnlyContract(CompileRequest req) {
+    final String examplePath =
+        req.characters.isEmpty ? 'scene.weather' : 'characters.${req.characters.first.id}.mood';
     final String revisionLine = req.settings.contextLayoutMode == ContextLayoutMode.cacheFriendly
         ? '当前状态版本见下方状态快照（请以其中的 v 版本为 baseRevision）。'
         : '当前状态版本：${req.state.revision}（请以此为 baseRevision）。';
@@ -1524,7 +1780,7 @@ class ContextCompiler {
 path 只能使用字母、数字、下划线与短横线组成的层级路径。
 角色状态请使用规范前缀 `characters.<角色ID>`（例如 `characters.<id>.mood`），旧的名字路径仍可读取但不要新写。
 $revisionLine
-若没有事实变化，不要输出代码块。${cast.isEmpty ? '' : '\n\n$cast'}''';
+若没有事实变化，不要输出代码块。''';
   }
 
   String _castContract(CompileRequest req) {
@@ -1561,7 +1817,8 @@ $revisionLine
 
     final Character? narrator = req.narrator;
     if (narrator != null) {
-      b.writeln('\n叙述者：${narrator.name}${narrator.persona.isEmpty ? '' : ' — ${narrator.persona}'}');
+      b.writeln(
+          '\n叙述者：${narrator.name}${narrator.persona.isEmpty ? '' : ' — ${narrator.persona}'}');
     }
     if (req.persona != null) {
       final Persona p = req.persona!;
@@ -1580,9 +1837,7 @@ $revisionLine
         if (isAway(c)) {
           return '【离场/不在场】${CastDossier.compact(c)}（本回合不主动出场）';
         }
-        return full
-            ? CastDossier.full(c, withExamples: withExamples)
-            : CastDossier.compact(c);
+        return full ? CastDossier.full(c, withExamples: withExamples) : CastDossier.compact(c);
       }
 
       if (speaker != null && cast.any((Character c) => c.id == speaker.id)) {
@@ -1723,6 +1978,1607 @@ $revisionLine
     return '# 本回合视角角色当前状态（${speaker.name}，以状态为准，覆盖旧摘要）\n'
         '${lines.take(20).join('\n')}';
   }
+
+  // ---------------------------------------------------------- structured path
+
+  static const Set<String> _kMarkerIds = <String>{
+    'worldInfoBefore',
+    'charDescription',
+    'charPersonality',
+    'scenario',
+    'worldInfoAfter',
+    'dialogueExamples',
+    'mesExamples',
+    'personaDescription',
+    'chatHistory',
+  };
+
+  static const List<String> _kMissingCheckOrder = <String>[
+    'worldInfoBefore',
+    'charDescription',
+    'charPersonality',
+    'scenario',
+    'worldInfoAfter',
+    'dialogueExamples',
+    'personaDescription',
+    'chatHistory',
+  ];
+
+  static const List<String> _kContentMarkerOrder = <String>[
+    'worldInfoBefore',
+    'charDescription',
+    'charPersonality',
+    'scenario',
+    'worldInfoAfter',
+    'dialogueExamples',
+    'personaDescription',
+  ];
+
+  static bool _isChatMarkerBlock(PresetPromptBlock b) =>
+      b.identifier == 'chatHistory' || b.markerKey == 'chatHistory';
+
+  static bool _isMarkerBlock(PresetPromptBlock b) =>
+      b.isMarker || _isChatMarkerBlock(b) || _kMarkerIds.contains(b.identifier);
+
+  static String _markerKeyOf(PresetPromptBlock b) {
+    if (_isChatMarkerBlock(b)) return 'chatHistory';
+    final String k = b.marker.isNotEmpty ? b.marker : b.identifier;
+    if (k == 'mesExamples') return 'dialogueExamples';
+    return k;
+  }
+
+  static String _validRole(String? role) {
+    final String r = (role ?? '').trim().toLowerCase();
+    if (r == 'system' || r == 'user' || r == 'assistant') return r;
+    return 'system';
+  }
+
+  static String _resolveRole(String? primary, String? fallback) {
+    if (primary != null && primary.trim().isNotEmpty) return _validRole(primary);
+    return _validRole(fallback);
+  }
+
+  static PresetPromptPlan _defaultTavernPlan() {
+    const List<String> markers = <String>[
+      'worldInfoBefore',
+      'charDescription',
+      'charPersonality',
+      'scenario',
+      'worldInfoAfter',
+      'dialogueExamples',
+      'personaDescription',
+      'chatHistory',
+    ];
+    final List<PresetPromptBlock> blocks = <PresetPromptBlock>[
+      const PresetPromptBlock(
+        identifier: 'main',
+        name: 'Main Prompt',
+        content: 'You are a roleplay narrator. Continue the story naturally.',
+      ),
+      for (final String m in markers)
+        PresetPromptBlock(
+          identifier: m,
+          name: m,
+          isMarker: true,
+          marker: m,
+        ),
+      const PresetPromptBlock(
+        identifier: 'jailbreak',
+        name: 'Post-History Instructions',
+        content: '',
+      ),
+    ];
+    return PresetPromptPlan(
+      blocks: blocks,
+      promptOrder: <String>[for (final PresetPromptBlock b in blocks) b.identifier],
+    );
+  }
+
+  /// Structured `prompt_order` + marker anchor + chat-depth assembly.
+  ///
+  /// Fixed fallback rules (documented so placement is predictable):
+  /// - Missing `worldInfoBefore` / `chatHistory` are always reported in
+  ///   `missingMarkers`; the other standard content markers are reported when
+  ///   absent and their content is non-empty.
+  /// - `worldRules` sits after `worldInfoBefore` lore (or right after `main`
+  ///   when `worldInfoBefore` is absent). `stateSnapshot` / `stateDynamic` sit
+  ///   right after `scenario`; memories sit right after `worldInfoAfter`.
+  /// - Content of missing markers is emitted in built-in marker order in a
+  ///   fallback prefix band immediately before `chatHistory` (never duplicated).
+  /// - When `chatHistory` is absent, the chat sequence is placed after inline
+  ///   prefix blocks and immediately before the first `jailbreak` block (or at
+  ///   the end of `plan.blocks` inline items when there is no `jailbreak`).
+  /// - Chat history is not merged: kept/trimmed transcript messages are emitted
+  ///   one by one, with the newest player input as the last base chat message.
+  ///   Depth items anchor into that complete base chat sequence at
+  ///   `max(0, chatLen - depth)` (clamped to 0 = chat front when depth exceeds
+  ///   history length), ordered by ascending `injectionOrder` at equal depth.
+  CompiledPrompt _compileStructured(CompileRequest req) {
+    final StorySettings s = req.settings;
+    final int budget = s.maxContextTokens;
+    final int reserved = s.reservedOutputTokens;
+    final int limit = math.max(200, budget - reserved);
+    final bool isAster = s.promptMode == PromptMode.asterEnhanced;
+    final PresetPromptPlan plan = req.presetPlan ?? _defaultTavernPlan();
+    final CharacterPromptFields? card = req.primaryCard;
+
+    final List<String> warnings = <String>[];
+    final List<TraceEntry> entries = <TraceEntry>[];
+    final MacroContext prefixCtx = _macroContext(req, withTime: false);
+    final MacroContext tailCtx = _macroContext(req, withTime: true);
+
+    String cleanMacro(String raw, MacroContext ctx) => applyMacros(raw, ctx).trim();
+
+    final String inputText = cleanMacro(req.playerInput, tailCtx);
+    final String noteText = cleanMacro(req.directorNote ?? '', tailCtx);
+    final String oocText = noteText.isEmpty ? '' : '【OOC】$noteText';
+
+    int seqCounter = 0;
+    final List<_StructuredCandidate> allCandidates = <_StructuredCandidate>[];
+
+    _StructuredCandidate make({
+      required String identifier,
+      required String label,
+      required String source,
+      required String kind,
+      required String role,
+      required String text,
+      required ContextSection section,
+      required int budgetPriority,
+      String? name,
+      String? messageId,
+      int? seq,
+      bool protectedBlock = false,
+      String? budgetGroup,
+      String? pluginId,
+      String? candidateKind,
+      bool atDepth = false,
+      int? depth,
+      int? injectionOrder,
+      String? compactText,
+      bool trimOnBudget = false,
+      String? traceNote,
+      BlockDecision? preDecision,
+      String? preReason,
+      bool temporarilyDisabled = false,
+      String? rawText,
+      String? markerSlotKey,
+    }) {
+      final _StructuredCandidate c = _StructuredCandidate(
+        identifier: identifier,
+        label: label,
+        source: source,
+        kind: kind,
+        role: role,
+        text: text,
+        section: section,
+        budgetPriority: budgetPriority,
+        seqId: seqCounter++,
+        name: name,
+        messageId: messageId,
+        seq: seq,
+        protectedBlock: protectedBlock,
+        budgetGroup: budgetGroup,
+        pluginId: pluginId,
+        candidateKind: candidateKind,
+        atDepth: atDepth,
+        depth: depth,
+        injectionOrder: injectionOrder,
+        compactText: compactText,
+        trimOnBudget: trimOnBudget,
+        traceNote: traceNote,
+        preDecision: preDecision,
+        preReason: preReason,
+        temporarilyDisabled: temporarilyDisabled,
+        rawText: rawText,
+        markerSlotKey: markerSlotKey,
+      );
+      allCandidates.add(c);
+      return c;
+    }
+
+    // Lore scan + scan-skip diagnostics (trace only, so skipped keywords do not
+    // flood the prompt structure panel).
+    final LoreScanResult loreScan = _scanLore(req);
+    for (final LoreSkip skip in loreScan.skipped) {
+      if (skip.reason == 'probability_miss') {
+        warnings.add('lore "${skip.title}" was rolled out (probability)');
+      }
+      entries.add(TraceEntry(
+        section: ContextSection.lorebook,
+        source: 'lore.scan:${skip.title}',
+        decision: BlockDecision.dropped,
+        tokens: 0,
+        originalTokens: 0,
+        note: skip.reason,
+        reason: skip.reason,
+        candidateKind: 'lore',
+      ));
+    }
+
+    // Marker presence / first marker metadata / disabled marker slots.
+    final Map<String, PresetPromptBlock> firstMarkerByKey = <String, PresetPromptBlock>{};
+    final Set<String> presentKeys = <String>{};
+    final Set<String> disabledMarkerKeys = <String>{};
+    for (final PresetPromptBlock b in plan.blocks) {
+      if (!_isMarkerBlock(b)) continue;
+      final String key = _markerKeyOf(b);
+      presentKeys.add(key);
+      firstMarkerByKey.putIfAbsent(key, () => b);
+      final bool markerOff = !b.enabled || req.disabledPresetBlockIds.contains(b.identifier);
+      if (markerOff && key != 'chatHistory') disabledMarkerKeys.add(key);
+    }
+    final bool hasChatMarker = presentKeys.contains('chatHistory');
+
+    String markerRole(String key) => _validRole(firstMarkerByKey[key]?.role ?? 'system');
+    String markerLabel(String key) {
+      final String? name = firstMarkerByKey[key]?.name;
+      return name == null || name.trim().isEmpty ? key : name;
+    }
+
+    List<_StructuredCandidate> buildLore(
+      List<LoreEntry> list, {
+      required MacroContext ctx,
+      bool atDepth = false,
+      int? fixedDepth,
+      int? fixedOrder,
+      String? slotKey,
+    }) {
+      final List<_StructuredCandidate> out = <_StructuredCandidate>[];
+      for (final LoreEntry e in list) {
+        final String text = cleanMacro('[${e.title}]\n${e.content}', ctx);
+        final int? d = atDepth ? (fixedDepth ?? (e.depth < 0 ? 0 : e.depth)) : null;
+        out.add(make(
+          identifier: e.id.trim().isEmpty ? 'lore.${e.title}' : 'lore.${e.id}',
+          label: e.title,
+          source: 'lore:${e.title}',
+          kind: 'lore',
+          role: _validRole(e.injectionRole),
+          text: text,
+          section: ContextSection.lorebook,
+          budgetPriority: e.constant ? 32 : 50 - e.priority.clamp(0, 10),
+          protectedBlock: e.budgetProtected,
+          budgetGroup: 'lore',
+          candidateKind: 'lore',
+          atDepth: d != null,
+          depth: d,
+          injectionOrder: fixedOrder ?? e.insertionOrder,
+          traceNote: e.constant ? 'constant lore' : null,
+          preDecision: text.isEmpty ? BlockDecision.dropped : null,
+          preReason: text.isEmpty ? 'empty' : null,
+          markerSlotKey: slotKey,
+        ));
+      }
+      return out;
+    }
+
+    final String cardDesc = cleanMacro(card?.description ?? '', prefixCtx);
+    final String cardPers = cleanMacro(card?.personality ?? '', prefixCtx);
+    final String cardScenarioOnly = cleanMacro(card?.scenario ?? '', prefixCtx);
+    final List<String> worldScenarioParts = <String>[
+      if (req.world.premise.trim().isNotEmpty) cleanMacro(req.world.premise, prefixCtx),
+      if (req.world.setting.trim().isNotEmpty) cleanMacro(req.world.setting, prefixCtx),
+    ]..removeWhere((String e) => e.isEmpty);
+    final String worldScenario = worldScenarioParts.join('\n\n');
+    final String scenarioText = <String>[
+      if (cardScenarioOnly.isNotEmpty) cardScenarioOnly,
+      if (worldScenario.isNotEmpty) worldScenario,
+    ].join('\n\n');
+    final String cardMes = cleanMacro(card?.mesExample ?? '', prefixCtx);
+    final String personaDesc = cleanMacro(req.persona?.description ?? '', prefixCtx);
+    final String cardSys = cleanMacro(card?.systemPrompt ?? '', prefixCtx);
+    final String cardPostHist = cleanMacro(card?.postHistoryInstructions ?? '', tailCtx);
+    final String cardDepth = cleanMacro(card?.depthPrompt ?? '', tailCtx);
+    final String worldRulesText = cleanMacro(req.world.rules, prefixCtx);
+
+    // Marker content groups.
+    final Map<String, List<_StructuredCandidate>> groups = <String, List<_StructuredCandidate>>{};
+    groups['worldInfoBefore'] = buildLore(
+      loreScan.beforeChar,
+      ctx: prefixCtx,
+      slotKey: 'worldInfoBefore',
+    );
+    groups['charDescription'] = <_StructuredCandidate>[
+      if (cardDesc.isNotEmpty)
+        make(
+          identifier: 'charDescription',
+          label: markerLabel('charDescription'),
+          source: 'card.description',
+          kind: 'character',
+          role: markerRole('charDescription'),
+          text: cardDesc,
+          section: ContextSection.worldFacts,
+          budgetPriority: 20,
+          markerSlotKey: 'charDescription',
+        ),
+    ];
+    groups['charPersonality'] = <_StructuredCandidate>[
+      if (cardPers.isNotEmpty)
+        make(
+          identifier: 'charPersonality',
+          label: markerLabel('charPersonality'),
+          source: 'card.personality',
+          kind: 'character',
+          role: markerRole('charPersonality'),
+          text: cardPers,
+          section: ContextSection.worldFacts,
+          budgetPriority: 5,
+          protectedBlock: true,
+          markerSlotKey: 'charPersonality',
+        ),
+    ];
+    groups['scenario'] = <_StructuredCandidate>[
+      if (scenarioText.isNotEmpty)
+        make(
+          identifier: 'scenario',
+          label: markerLabel('scenario'),
+          source: 'scenario',
+          kind: 'world',
+          role: markerRole('scenario'),
+          text: scenarioText,
+          section: ContextSection.worldFacts,
+          budgetPriority: 22,
+          traceNote: 'scenario 固定规则：角色卡 scenario 在前，世界 premise/setting 补充在后',
+          markerSlotKey: 'scenario',
+        ),
+    ];
+    groups['worldInfoAfter'] = buildLore(
+      loreScan.afterChar,
+      ctx: prefixCtx,
+      slotKey: 'worldInfoAfter',
+    );
+    groups['dialogueExamples'] = <_StructuredCandidate>[
+      if (cardMes.isNotEmpty)
+        make(
+          identifier: 'dialogueExamples',
+          label: markerLabel('dialogueExamples'),
+          source: 'card.mesExample',
+          kind: 'character',
+          role: markerRole('dialogueExamples'),
+          text: cardMes,
+          section: ContextSection.worldFacts,
+          budgetPriority: 19,
+          protectedBlock: true,
+          markerSlotKey: 'dialogueExamples',
+        ),
+    ];
+    groups['personaDescription'] = <_StructuredCandidate>[
+      if (personaDesc.isNotEmpty)
+        make(
+          identifier: 'personaDescription',
+          label: markerLabel('personaDescription'),
+          source: 'persona.description',
+          kind: 'character',
+          role: markerRole('personaDescription'),
+          text: personaDesc,
+          section: ContextSection.worldFacts,
+          budgetPriority: 23,
+          markerSlotKey: 'personaDescription',
+        ),
+    ];
+
+    // Explicit after-main group: card system prompt (merge mode) is immediately
+    // adjacent to main; optional Aster guardrails / style guide follow it.
+    final bool replaceMainMode = s.cardSystemPromptMode == 'replaceMain' && cardSys.isNotEmpty;
+    final List<_StructuredCandidate> afterMainList = <_StructuredCandidate>[];
+    if (cardSys.isNotEmpty && !replaceMainMode) {
+      afterMainList.add(make(
+        identifier: 'cardSystemPrompt',
+        label: 'cardSystemPrompt',
+        source: 'card.systemPrompt',
+        kind: 'character',
+        role: 'system',
+        text: cardSys,
+        section: ContextSection.guardrails,
+        budgetPriority: 5,
+        protectedBlock: true,
+        traceNote: 'cardSystemPromptMode=${s.cardSystemPromptMode}',
+      ));
+    }
+    if (isAster) {
+      afterMainList.add(make(
+        identifier: 'aster_guardrails',
+        label: 'guardrails',
+        source: 'aster.guardrails',
+        kind: 'aster',
+        role: 'system',
+        text: cleanMacro(_guardrails(req), prefixCtx),
+        section: ContextSection.guardrails,
+        budgetPriority: 18,
+        traceNote: 'Aster enhanced guardrails (optional, non-required)',
+      ));
+      if (req.style != null) {
+        final String styleText = cleanMacro(_styleGuide(req.style!), prefixCtx);
+        if (styleText.isNotEmpty) {
+          afterMainList.add(make(
+            identifier: 'styleGuide',
+            label: 'styleGuide',
+            source: 'style',
+            kind: 'style',
+            role: 'system',
+            text: styleText,
+            section: ContextSection.styleGuide,
+            budgetPriority: 24,
+            traceNote: 'Aster style guide (optional, non-required)',
+          ));
+        }
+      }
+    }
+    final _StructuredCandidate? worldRulesCandidate = worldRulesText.isEmpty
+        ? null
+        : make(
+            identifier: 'worldRules',
+            label: 'worldRules',
+            source: 'worldRules',
+            kind: 'world',
+            role: 'system',
+            text: worldRulesText,
+            section: ContextSection.worldFacts,
+            budgetPriority: 26,
+            traceNote: 'worldRules optional slot (after worldInfoBefore)',
+          );
+    if (worldRulesCandidate != null) {
+      if (presentKeys.contains('worldInfoBefore')) {
+        groups['worldInfoBefore']!.add(worldRulesCandidate);
+      } else {
+        afterMainList.add(worldRulesCandidate);
+      }
+    }
+    groups['afterMainGroup'] = afterMainList;
+
+    final String stateSnapText = cleanMacro(_stateSnapshot(req), prefixCtx);
+    final String dynStateText = cleanMacro(_dynamicSpeakerState(req), prefixCtx);
+    groups['stateExtras'] = <_StructuredCandidate>[
+      if (stateSnapText.isNotEmpty)
+        make(
+          identifier: 'stateSnapshot',
+          label: 'stateSnapshot',
+          source: 'state',
+          kind: 'state',
+          role: 'system',
+          text: stateSnapText,
+          section: ContextSection.stateSnapshot,
+          budgetPriority: 42,
+          traceNote: 'state snapshot optional slot after scenario',
+        ),
+      if (dynStateText.isNotEmpty)
+        make(
+          identifier: 'stateDynamic',
+          label: 'stateDynamic',
+          source: 'state.dynamic',
+          kind: 'state',
+          role: 'system',
+          text: dynStateText,
+          section: ContextSection.stateSnapshot,
+          budgetPriority: 43,
+        ),
+    ];
+
+    final List<_StructuredCandidate> afterWorldExtras = <_StructuredCandidate>[];
+    if (isAster) {
+      final String worldFactsText = cleanMacro(_worldFacts(req), prefixCtx);
+      if (worldFactsText.isNotEmpty) {
+        afterWorldExtras.add(make(
+          identifier: 'worldFacts',
+          label: 'worldFacts',
+          source: 'world',
+          kind: 'world',
+          role: 'system',
+          text: worldFactsText,
+          section: ContextSection.worldFacts,
+          budgetPriority: 38,
+          traceNote: 'Aster world facts + cast dossier (optional)',
+        ));
+      }
+      final String knowledgeText = cleanMacro(_knowledgeBlock(req), prefixCtx);
+      if (knowledgeText.isNotEmpty) {
+        afterWorldExtras.add(make(
+          identifier: 'knowledge',
+          label: 'knowledge',
+          source: 'knowledge.${req.activeSpeaker?.name ?? 'narrator'}',
+          kind: 'world',
+          role: 'system',
+          text: knowledgeText,
+          section: ContextSection.worldFacts,
+          budgetPriority: 36,
+        ));
+      }
+      final String outlineText = cleanMacro(req.outlineDigest, prefixCtx);
+      if (outlineText.isNotEmpty) {
+        afterWorldExtras.add(make(
+          identifier: 'outlineDigest',
+          label: 'outlineDigest',
+          source: 'outline',
+          kind: 'outline',
+          role: 'system',
+          text: outlineText,
+          section: ContextSection.narrative,
+          budgetPriority: 41,
+          trimOnBudget: true,
+        ));
+      }
+      final String threadsText = cleanMacro(req.threadsDigest, prefixCtx);
+      if (threadsText.isNotEmpty) {
+        afterWorldExtras.add(make(
+          identifier: 'threads',
+          label: 'threads',
+          source: 'threads',
+          kind: 'memory',
+          role: 'system',
+          text: threadsText,
+          section: ContextSection.narrative,
+          budgetGroup: 'memory',
+          budgetPriority: 44,
+          trimOnBudget: true,
+        ));
+      }
+    }
+    // Memories already had macros applied inside `_memoryBlocks`; do not rescan.
+    final List<ContextBlock> memBlocks = _memoryBlocks(req, prefixCtx);
+    for (int i = 0; i < memBlocks.length; i += 1) {
+      final ContextBlock mb = memBlocks[i];
+      if (mb.diagnosticOnly) continue;
+      final String text = mb.text.trim();
+      afterWorldExtras.add(make(
+        identifier: '${mb.source}#$i',
+        label: mb.source,
+        source: mb.source,
+        kind: 'memory',
+        role: 'system',
+        text: text,
+        section: ContextSection.narrative,
+        budgetGroup: mb.budgetGroup ?? 'memory',
+        candidateKind: 'memory',
+        budgetPriority: 60,
+        traceNote: mb.traceNote,
+        preDecision: text.isEmpty ? BlockDecision.dropped : null,
+        preReason: text.isEmpty ? 'empty' : null,
+      ));
+    }
+    groups['afterWorldExtras'] = afterWorldExtras;
+
+    // Apply marker-disabled suppression to mapped slot contents before budget.
+    if (disabledMarkerKeys.isNotEmpty) {
+      for (final List<_StructuredCandidate> list in groups.values) {
+        for (final _StructuredCandidate c in list) {
+          if (c.markerSlotKey != null && disabledMarkerKeys.contains(c.markerSlotKey)) {
+            c.preDecision = BlockDecision.dropped;
+            c.preReason = 'marker_disabled';
+          }
+        }
+      }
+    }
+
+    // Depth injection pool (anchors into base chat sequence).
+    final List<_StructuredCandidate> depthCandidates = <_StructuredCandidate>[];
+
+    final String authorsNoteText = cleanMacro(plan.authorsNote, tailCtx);
+    if (authorsNoteText.isNotEmpty) {
+      depthCandidates.add(make(
+        identifier: 'authors_note',
+        label: 'authors_note',
+        source: 'preset.authors_note',
+        kind: 'authorNote',
+        role: _validRole(plan.authorsNoteRole),
+        text: authorsNoteText,
+        section: ContextSection.narrative,
+        budgetPriority: 25,
+        atDepth: true,
+        depth: plan.authorsNoteDepth < 0 ? 0 : plan.authorsNoteDepth,
+        injectionOrder: 0,
+        traceNote: 'preset authors_note depth injection',
+      ));
+    }
+    if (cardPostHist.isNotEmpty) {
+      depthCandidates.add(make(
+        identifier: 'cardPostHistory',
+        label: 'post_history_instructions',
+        source: 'card.post_history_instructions',
+        kind: 'character',
+        role: _resolveRole(card?.postHistoryRole, s.authorNoteRole),
+        text: cardPostHist,
+        section: ContextSection.guardrails,
+        budgetPriority: 5,
+        protectedBlock: true,
+        atDepth: true,
+        depth: (card?.postHistoryDepth ?? s.authorNoteDepth) < 0
+            ? 0
+            : (card?.postHistoryDepth ?? s.authorNoteDepth),
+        injectionOrder: 40,
+        traceNote: 'card post_history_instructions (protected)',
+      ));
+    }
+    if (cardDepth.isNotEmpty) {
+      depthCandidates.add(make(
+        identifier: 'cardDepthPrompt',
+        label: 'depth_prompt',
+        source: 'card.depth_prompt',
+        kind: 'character',
+        role: _resolveRole(card?.depthPromptRole, s.authorNoteRole),
+        text: cardDepth,
+        section: ContextSection.narrative,
+        budgetPriority: 25,
+        atDepth: true,
+        depth: (card?.depthPromptDepth ?? s.authorNoteDepth) < 0
+            ? 0
+            : (card?.depthPromptDepth ?? s.authorNoteDepth),
+        injectionOrder: 30,
+        traceNote: 'card depth_prompt',
+      ));
+    }
+    for (final int d in loreScan.depths) {
+      depthCandidates.addAll(buildLore(
+        loreScan.atDepth[d]!,
+        ctx: tailCtx,
+        atDepth: true,
+        fixedDepth: d < 0 ? 0 : d,
+      ));
+    }
+    // Fixed rule: before_authors_note lore lands just before authors_note and
+    // after_authors_note lore just after authors_note at authorNoteDepth.
+    depthCandidates.addAll(buildLore(
+      loreScan.beforeNote,
+      ctx: tailCtx,
+      atDepth: true,
+      fixedDepth: s.authorNoteDepth < 0 ? 0 : s.authorNoteDepth,
+      fixedOrder: -10,
+    ));
+    depthCandidates.addAll(buildLore(
+      loreScan.afterNote,
+      ctx: tailCtx,
+      atDepth: true,
+      fixedDepth: s.authorNoteDepth < 0 ? 0 : s.authorNoteDepth,
+      fixedOrder: 10,
+    ));
+
+    // Plugin notes as named, non-required, plugin-budgeted depth blocks.
+    for (int i = 0; i < req.promptNotes.length; i += 1) {
+      final PromptNote note = req.promptNotes[i];
+      final String text = cleanMacro(note.text, tailCtx);
+      if (text.isEmpty) continue;
+      final String pluginSource = note.source.trim();
+      final String noteKey = pluginSource.isEmpty ? '$i' : '$pluginSource.$i';
+      final String source = 'note.$noteKey';
+      final String pluginId = note.pluginId ?? '';
+      final String pluginTag =
+          pluginId.isEmpty ? '' : (pluginSource.isEmpty ? pluginId : '$pluginId:$pluginSource');
+      depthCandidates.add(make(
+        identifier: source,
+        label: (note.pluginName?.trim().isNotEmpty ?? false)
+            ? note.pluginName!.trim()
+            : (pluginSource.isNotEmpty ? pluginSource : 'plugin'),
+        source: source,
+        kind: 'plugin',
+        role: 'system',
+        text: text,
+        section: ContextSection.narrative,
+        budgetGroup: 'plugin',
+        candidateKind: 'plugin',
+        pluginId: note.pluginId,
+        budgetPriority: 55,
+        atDepth: true,
+        depth: s.authorNoteDepth < 0 ? 0 : s.authorNoteDepth,
+        injectionOrder: 20 + note.order,
+        traceNote: pluginTag.isEmpty ? null : 'plugin=$pluginTag',
+      ));
+    }
+
+    // State / cast contracts: independent switches, never protected, compactable.
+    final bool stateWritesOn = s.allowModelStateWrites && s.stateWriteMode != StateWriteMode.off;
+    final int contractDepth = s.authorNoteDepth < 0 ? 0 : s.authorNoteDepth;
+    final String contractRole = _validRole(s.authorNoteRole);
+    final String stateFullText = cleanMacro(_stateOnlyContract(req), tailCtx);
+    if (stateWritesOn) {
+      depthCandidates.add(make(
+        identifier: 'state_contract',
+        label: 'state_contract',
+        source: 'state.contract',
+        kind: 'contract',
+        role: contractRole,
+        text: stateFullText,
+        section: ContextSection.outputContract,
+        budgetPriority: 80,
+        atDepth: true,
+        depth: contractDepth,
+        injectionOrder: 100,
+        compactText: cleanMacro(
+          '若本回合改变世界事实，在正文后附 ```state {"ops":[...]}```（baseRevision ${req.state.revision}）。',
+          tailCtx,
+        ),
+        traceNote: 'optional state contract (non-required, non-protected)',
+      ));
+    } else {
+      depthCandidates.add(make(
+        identifier: 'state_contract',
+        label: 'state_contract',
+        source: 'state.contract',
+        kind: 'contract',
+        role: contractRole,
+        text: stateFullText,
+        section: ContextSection.outputContract,
+        budgetPriority: 80,
+        atDepth: true,
+        depth: contractDepth,
+        injectionOrder: 100,
+        preDecision: BlockDecision.dropped,
+        preReason: 'state_off',
+        traceNote: 'state writes disabled; contract not injected',
+      ));
+    }
+    if (s.characterIntakeMode != CharacterIntakeMode.off) {
+      final String castText = cleanMacro(_castContract(req), tailCtx);
+      if (castText.isNotEmpty) {
+        depthCandidates.add(make(
+          identifier: 'cast_contract',
+          label: 'cast_contract',
+          source: 'cast.contract',
+          kind: 'contract',
+          role: contractRole,
+          text: castText,
+          section: ContextSection.outputContract,
+          budgetPriority: 82,
+          atDepth: true,
+          depth: contractDepth,
+          injectionOrder: 110,
+          compactText: cleanMacro(
+            '若剧情首次出现值得保留的新角色，在正文后附 ```cast {"create":[...]}```。',
+            tailCtx,
+          ),
+          traceNote: 'optional cast contract (non-required, non-protected)',
+        ));
+      }
+    }
+
+    // Prompt-order inline candidates and preset atDepth candidates.
+    final Map<int, List<_StructuredCandidate>> orderCandidates =
+        <int, List<_StructuredCandidate>>{};
+    final bool hasMainBlock = plan.blocks.any(
+      (PresetPromptBlock b) => !_isMarkerBlock(b) && b.identifier == 'main',
+    );
+    final Set<String> warnedCustomMarkers = <String>{};
+
+    for (int pIdx = 0; pIdx < plan.blocks.length; pIdx += 1) {
+      final PresetPromptBlock b = plan.blocks[pIdx];
+      if (_isMarkerBlock(b)) {
+        final String key = _markerKeyOf(b);
+        if (key != 'chatHistory' && !groups.containsKey(key)) {
+          final String text = cleanMacro(b.content, prefixCtx);
+          orderCandidates[pIdx] = <_StructuredCandidate>[
+            make(
+              identifier: b.identifier,
+              label: b.name.isEmpty ? b.identifier : b.name,
+              source: 'preset.${b.identifier}',
+              kind: 'preset',
+              role: _validRole(b.role),
+              text: text,
+              rawText: b.content,
+              section: ContextSection.worldFacts,
+              budgetPriority: 99,
+              preDecision: BlockDecision.dropped,
+              preReason: 'unhandled_marker',
+              traceNote: 'unhandled custom marker ${b.markerKey}',
+            ),
+          ];
+          if (warnedCustomMarkers.add(key)) {
+            warnings.add('预设包含未识别的 marker「${b.markerKey}」，已忽略（不注入 marker 文本）');
+          }
+        }
+        continue;
+      }
+
+      final bool afterChat = chatAfterPlanIndex(plan, pIdx);
+      final String macroText = cleanMacro(b.content, afterChat ? tailCtx : prefixCtx);
+      final String identifier = b.identifier;
+      final String label = replaceMainMode && identifier == 'main'
+          ? (b.name.isEmpty ? 'main' : b.name)
+          : (b.name.isEmpty ? b.identifier : b.name);
+      String text = macroText;
+      String source = 'preset.${b.identifier}';
+      String kind = 'preset';
+      final String role = _validRole(b.role);
+      bool protectedBlock = b.effectiveProtected;
+      String traceNote = b.systemPrompt ? 'systemPrompt: true' : '';
+
+      if (replaceMainMode && identifier == 'main') {
+        text = cardSys;
+        source = 'card.systemPrompt';
+        kind = 'character';
+        protectedBlock = b.effectiveProtected;
+        traceNote = <String>[
+          'replaceMain: card.systemPrompt replaces main text',
+          if (b.systemPrompt) 'systemPrompt: true',
+        ].join('; ');
+      }
+
+      BlockDecision? preDecision;
+      String? preReason;
+      String? rawText;
+      if (!b.enabled) {
+        preDecision = BlockDecision.dropped;
+        preReason = 'disabled';
+        rawText = b.content;
+      } else if (text.trim().isEmpty) {
+        preDecision = BlockDecision.dropped;
+        preReason = 'empty';
+      }
+
+      final _StructuredCandidate c = make(
+        identifier: identifier,
+        label: label,
+        source: source,
+        kind: kind,
+        role: role,
+        text: text,
+        rawText: rawText,
+        section: identifier == 'main' || identifier == 'jailbreak'
+            ? ContextSection.guardrails
+            : ContextSection.worldFacts,
+        budgetPriority: 15,
+        protectedBlock: protectedBlock,
+        atDepth: b.atDepth,
+        depth: b.atDepth ? (b.depth < 0 ? 0 : b.depth) : null,
+        injectionOrder: b.injectionOrder,
+        traceNote: traceNote.isEmpty ? null : traceNote,
+        preDecision: preDecision,
+        preReason: preReason,
+      );
+      if (b.atDepth && preDecision == null) {
+        depthCandidates.add(c);
+      } else {
+        // Disabled / empty atDepth blocks still show at their prompt_order row.
+        orderCandidates[pIdx] = <_StructuredCandidate>[c];
+      }
+    }
+
+    // Missing marker diagnostics.
+    final Set<String> missingSet = <String>{};
+    if (!presentKeys.contains('worldInfoBefore')) missingSet.add('worldInfoBefore');
+    if (!hasChatMarker) missingSet.add('chatHistory');
+    if (!presentKeys.contains('charDescription') && cardDesc.isNotEmpty) {
+      missingSet.add('charDescription');
+    }
+    if (!presentKeys.contains('charPersonality') && cardPers.isNotEmpty) {
+      missingSet.add('charPersonality');
+    }
+    if (!presentKeys.contains('scenario') && scenarioText.isNotEmpty) {
+      missingSet.add('scenario');
+    }
+    if (!presentKeys.contains('worldInfoAfter') && loreScan.afterChar.isNotEmpty) {
+      missingSet.add('worldInfoAfter');
+    }
+    if (!presentKeys.contains('dialogueExamples') && cardMes.isNotEmpty) {
+      missingSet.add('dialogueExamples');
+    }
+    if (!presentKeys.contains('personaDescription') && personaDesc.isNotEmpty) {
+      missingSet.add('personaDescription');
+    }
+    final List<String> missingMarkers = <String>[
+      for (final String k in _kMissingCheckOrder)
+        if (missingSet.contains(k)) k,
+    ];
+    for (final String m in missingMarkers) {
+      warnings.add('预设缺少 $m marker，已按默认位置放置');
+    }
+
+    int? chatFallbackIdx;
+    if (!hasChatMarker) {
+      for (int i = 0; i < plan.blocks.length; i += 1) {
+        final PresetPromptBlock b = plan.blocks[i];
+        if (!_isMarkerBlock(b) && b.identifier == 'jailbreak') {
+          chatFallbackIdx = i;
+          break;
+        }
+      }
+    }
+
+    // Prefill aggregation & policy.
+    final List<String> prefillParts = <String>[];
+    for (final PresetPromptBlock b in plan.blocks) {
+      if (_isMarkerBlock(b)) continue;
+      if (!b.enabled) continue;
+      if (req.disabledPresetBlockIds.contains(b.identifier) ||
+          req.disabledBlockSources.contains('preset.${b.identifier}') ||
+          req.disabledBlockSources.contains(b.identifier)) {
+        continue;
+      }
+      final String p = cleanMacro(b.prefill, tailCtx);
+      if (p.isNotEmpty) prefillParts.add(p);
+    }
+    final String topPrefill = cleanMacro(plan.prefill, tailCtx);
+    if (topPrefill.isNotEmpty) prefillParts.add(topPrefill);
+    final String effectivePrefill = prefillParts.where((String p) => p.isNotEmpty).join('\n');
+
+    final String policy = s.prefillPolicy.trim();
+    final bool policyOff = policy == 'off' || policy == 'none' || policy == 'disable';
+    final bool policyNativeOnly = policy == 'nativeOnly' || policy == 'keepRaw';
+    bool prefillActive = false;
+    bool prefillMapped = false;
+    String prefillText = '';
+    _StructuredCandidate? prefillCandidate;
+
+    if (policyOff) {
+      if (effectivePrefill.isNotEmpty) {
+        prefillCandidate = make(
+          identifier: 'prefill',
+          label: 'prefill',
+          source: 'preset.prefill',
+          kind: 'prefill',
+          role: 'assistant',
+          text: effectivePrefill,
+          section: ContextSection.prefill,
+          budgetPriority: 1,
+          preDecision: BlockDecision.dropped,
+          preReason: 'prefill_policy_off',
+          traceNote: 'prefill disabled by prefillPolicy=$policy',
+        );
+      }
+    } else if (policyNativeOnly) {
+      if (req.providerNativePrefill) {
+        if (effectivePrefill.isNotEmpty) {
+          prefillActive = true;
+          prefillText = effectivePrefill;
+          prefillMapped = false;
+          prefillCandidate = make(
+            identifier: 'prefill',
+            label: 'prefill',
+            source: 'preset.prefill',
+            kind: 'prefill',
+            role: 'assistant',
+            text: effectivePrefill,
+            section: ContextSection.prefill,
+            budgetPriority: 1,
+            traceNote: 'prefill native assistant',
+          );
+        }
+      } else {
+        prefillCandidate = make(
+          identifier: 'prefill',
+          label: 'prefill',
+          source: 'preset.prefill',
+          kind: 'prefill',
+          role: 'assistant',
+          text: effectivePrefill,
+          section: ContextSection.prefill,
+          budgetPriority: 1,
+          preDecision: BlockDecision.dropped,
+          preReason: 'prefill_not_supported',
+          traceNote: 'provider does not support native prefill',
+        );
+      }
+    } else {
+      if (effectivePrefill.isNotEmpty) {
+        prefillActive = true;
+        prefillText = effectivePrefill;
+        prefillMapped = !req.providerNativePrefill;
+        prefillCandidate = make(
+          identifier: 'prefill',
+          label: 'prefill',
+          source: 'preset.prefill',
+          kind: 'prefill',
+          role: 'assistant',
+          text: effectivePrefill,
+          section: ContextSection.prefill,
+          budgetPriority: 1,
+          traceNote: prefillMapped ? 'prefill_compat_mapped' : 'prefill native assistant',
+        );
+        if (prefillMapped) {
+          warnings.add('prefill 兼容映射：已映射为末尾 assistant 消息');
+        }
+      }
+    }
+
+    // Special reserved candidates.
+    final _StructuredCandidate? playerCandidate = inputText.isNotEmpty
+        ? make(
+            identifier: 'playerInput',
+            label: 'playerInput',
+            source: 'player',
+            kind: 'playerInput',
+            role: 'user',
+            text: inputText,
+            section: ContextSection.playerInput,
+            budgetPriority: 0,
+            name: _userName(req),
+          )
+        : null;
+    final _StructuredCandidate? directorCandidate = oocText.isNotEmpty
+        ? make(
+            identifier: 'directorNote',
+            label: 'directorNote',
+            source: 'director',
+            kind: 'ooc',
+            role: 'system',
+            text: oocText,
+            section: ContextSection.ooc,
+            budgetPriority: 1,
+            traceNote: 'one-off direction, kept out of the transcript',
+          )
+        : null;
+
+    final List<_StructuredCandidate> transcriptCandidates = <_StructuredCandidate>[];
+    for (final Message m in req.transcript) {
+      if (!m.includeInPrompt || m.deleted) continue;
+      final String clean = cleanNaturalProse(m.content);
+      if (clean.isEmpty) continue;
+      final _Piece piece = _Piece.of(m, req, clean);
+      transcriptCandidates.add(make(
+        identifier: m.id.isNotEmpty ? m.id : 'msg.${m.seq}',
+        label: '#${m.seq}',
+        source: 'msg.${m.seq}',
+        kind: 'history',
+        role: piece.role,
+        text: clean,
+        section: ContextSection.transcript,
+        budgetPriority: 50,
+        name: piece.name,
+        messageId: m.id,
+        seq: m.seq,
+      ));
+    }
+
+    final List<_StructuredCandidate> unlistedCandidates = <_StructuredCandidate>[
+      for (final PresetPromptBlock b in plan.unlistedBlocks)
+        make(
+          identifier: b.identifier,
+          label: b.name.isEmpty ? b.identifier : b.name,
+          source: 'preset.${b.identifier}',
+          kind: 'preset',
+          role: _validRole(b.role),
+          text: cleanMacro(b.content, prefixCtx),
+          rawText: b.content,
+          section: ContextSection.narrative,
+          budgetPriority: 99,
+          protectedBlock: b.effectiveProtected,
+          injectionOrder: b.injectionOrder,
+          preDecision: BlockDecision.dropped,
+          preReason: 'not_in_prompt_order',
+          traceNote: 'not in prompt_order',
+        ),
+    ];
+
+    _StructuredCandidate? cardSysStartCandidate;
+    if (!hasMainBlock && cardSys.isNotEmpty && replaceMainMode) {
+      cardSysStartCandidate = make(
+        identifier: 'cardSystemPrompt',
+        label: 'cardSystemPrompt',
+        source: 'card.systemPrompt',
+        kind: 'character',
+        role: 'system',
+        text: cardSys,
+        section: ContextSection.guardrails,
+        budgetPriority: 5,
+        protectedBlock: true,
+        traceNote: 'replaceMain: no main block, prepended',
+      );
+    }
+
+    final Set<_StructuredCandidate> nonOptional = <_StructuredCandidate>{
+      if (playerCandidate != null) playerCandidate,
+      if (directorCandidate != null) directorCandidate,
+      if (prefillCandidate != null) prefillCandidate,
+      ...transcriptCandidates,
+    };
+
+    bool isTempDisabled(_StructuredCandidate c) {
+      if (c.section == ContextSection.playerInput ||
+          c.section == ContextSection.transcript ||
+          c.section == ContextSection.ooc) {
+        return false;
+      }
+      if (req.disabledPresetBlockIds.contains(c.identifier)) return true;
+      if (req.disabledBlockSources.contains(c.source) ||
+          req.disabledBlockSources.contains(c.identifier)) {
+        return true;
+      }
+      return false;
+    }
+
+    final Map<_StructuredCandidate, _StructuredDecision> results =
+        <_StructuredCandidate, _StructuredDecision>{};
+    int used = 0;
+
+    // 1. Player input reserved first, never trimmed.
+    final int inputTokens = _estimator.estimate(inputText);
+    if (playerCandidate != null) {
+      results[playerCandidate] = _StructuredDecision(
+        decision: BlockDecision.kept,
+        text: inputText,
+        tokens: inputTokens,
+      );
+      used += inputTokens;
+    } else {
+      entries.add(const TraceEntry(
+        section: ContextSection.playerInput,
+        source: 'player',
+        decision: BlockDecision.kept,
+        tokens: 0,
+        identifier: 'playerInput',
+        role: 'user',
+      ));
+    }
+    if (inputTokens > limit * 0.6) {
+      warnings.add('player input is very large (${inputTokens}t); reply quality may degrade');
+    }
+
+    // 2. Director note reserved next (rendered after tail blocks, before prefill).
+    int noteTokens = 0;
+    if (directorCandidate != null) {
+      noteTokens = _estimator.estimate(oocText);
+      results[directorCandidate] = _StructuredDecision(
+        decision: BlockDecision.kept,
+        text: oocText,
+        tokens: noteTokens,
+      );
+      used += noteTokens;
+    }
+    if (inputTokens + noteTokens > limit) {
+      warnings.add(
+        'player input and director note alone use ${inputTokens + noteTokens}t '
+        'of the ${limit}t input budget',
+      );
+    }
+
+    // 2.5 Active prefill reserved so policy-mandated prefill is never evicted.
+    if (prefillCandidate != null && prefillActive) {
+      final int pt = _estimator.estimate(effectivePrefill);
+      results[prefillCandidate] = _StructuredDecision(
+        decision: BlockDecision.kept,
+        text: effectivePrefill,
+        tokens: pt,
+      );
+      used += pt;
+    }
+
+    // 3. Protected blocks reserved up front regardless of prompt_order position.
+    final List<_StructuredCandidate> protectedList = <_StructuredCandidate>[
+      for (final _StructuredCandidate c in allCandidates)
+        if (!nonOptional.contains(c) &&
+            c.protectedBlock &&
+            c.preDecision == null &&
+            !isTempDisabled(c))
+          c,
+    ]..sort((_StructuredCandidate a, _StructuredCandidate b) => a.seqId.compareTo(b.seqId));
+    for (final _StructuredCandidate c in protectedList) {
+      final int t = _estimator.estimate(c.text);
+      results[c] = _StructuredDecision(
+        decision: BlockDecision.kept,
+        text: c.text,
+        tokens: t,
+      );
+      used += t;
+    }
+    if (used > limit) {
+      warnings.add(
+        'protected blocks overflow budget: $used / $limit tokens（受保护内容超预算，已完整保留）',
+      );
+    }
+
+    // 4. Optional ceiling carves out transcript reserve without touching protected.
+    final bool hasTranscript = transcriptCandidates.isNotEmpty;
+    final int transcriptReserve =
+        hasTranscript ? (limit * s.effectiveTranscriptReserveRatio).round() : 0;
+    final int optionalCeiling = math.max(used, limit - transcriptReserve);
+    final Map<String, int> categoryCaps = <String, int>{
+      if (s.memoryBudgetRatio > 0) 'memory': (limit * s.memoryBudgetRatio).round(),
+      if (s.loreBudgetRatio > 0) 'lore': (limit * s.loreBudgetRatio).round(),
+      if (s.pluginBudgetRatio > 0) 'plugin': (limit * s.pluginBudgetRatio).round(),
+    };
+    final Map<String, int> categoryUsed = <String, int>{};
+
+    final List<_StructuredCandidate> optionalList = <_StructuredCandidate>[
+      for (final _StructuredCandidate c in allCandidates)
+        if (!nonOptional.contains(c) &&
+            !c.protectedBlock &&
+            c.preDecision == null &&
+            !isTempDisabled(c))
+          c,
+    ]..sort((_StructuredCandidate a, _StructuredCandidate b) {
+        final int p = a.budgetPriority.compareTo(b.budgetPriority);
+        return p != 0 ? p : a.seqId.compareTo(b.seqId);
+      });
+
+    for (final _StructuredCandidate c in optionalList) {
+      final int t = _estimator.estimate(c.text);
+      final String? group = c.budgetGroup;
+      final int? cap = group == null ? null : categoryCaps[group];
+      final int? groupRoom = cap == null ? null : cap - (categoryUsed[group] ?? 0);
+      final int baseRoom = math.min(optionalCeiling, limit) - used;
+      final String capReason = groupRoom != null && group != null && groupRoom < baseRoom
+          ? 'category_cap:$group'
+          : 'budget';
+      final int room = groupRoom == null ? baseRoom : math.min(baseRoom, groupRoom);
+      void charge(int tokens) {
+        used += tokens;
+        if (group != null) categoryUsed[group] = (categoryUsed[group] ?? 0) + tokens;
+      }
+
+      if (room <= 0) {
+        results[c] = _StructuredDecision(
+          decision: BlockDecision.dropped,
+          text: c.text,
+          tokens: 0,
+          originalTokens: t,
+          reason: capReason,
+          note: group != null ? '$group budget: $capReason' : null,
+        );
+        continue;
+      }
+      if (t <= room) {
+        charge(t);
+        results[c] = _StructuredDecision(
+          decision: BlockDecision.kept,
+          text: c.text,
+          tokens: t,
+        );
+        continue;
+      }
+      final String? compact = c.compactText;
+      if (compact != null && compact.trim().isNotEmpty) {
+        final int ct = _estimator.estimate(compact);
+        if (ct > 0 && ct <= room) {
+          charge(ct);
+          results[c] = _StructuredDecision(
+            decision: BlockDecision.trimmed,
+            text: compact,
+            tokens: ct,
+            originalTokens: t,
+            reason: capReason,
+            note: 'contract compacted to fit budget ($room left)',
+          );
+          continue;
+        }
+      }
+      if (c.trimOnBudget && room > 120) {
+        final String cut = _estimator.truncateTail(c.text, room);
+        final int cutTokens = _estimator.estimate(cut);
+        if (cutTokens > 0) {
+          charge(cutTokens);
+          results[c] = _StructuredDecision(
+            decision: BlockDecision.trimmed,
+            text: cut,
+            tokens: cutTokens,
+            originalTokens: t,
+            reason: 'budget',
+            note: 'budget remaining $room',
+          );
+          continue;
+        }
+      }
+      results[c] = _StructuredDecision(
+        decision: BlockDecision.dropped,
+        text: c.text,
+        tokens: 0,
+        originalTokens: t,
+        reason: capReason,
+        note: group != null ? '$group budget: $capReason' : null,
+      );
+    }
+
+    // Pre-decided rows (disabled / state_off / temporarily_disabled / empty / etc.).
+    for (final _StructuredCandidate c in allCandidates) {
+      if (results.containsKey(c)) continue;
+      final bool td = c.preDecision == null && isTempDisabled(c);
+      final String reason = c.preDecision != null
+          ? (c.preReason ?? 'disabled')
+          : (td ? 'temporarily_disabled' : (c.text.trim().isEmpty ? 'empty' : 'budget'));
+      final String originalText = c.rawText ?? c.text;
+      results[c] = _StructuredDecision(
+        decision: BlockDecision.dropped,
+        text: originalText,
+        tokens: 0,
+        originalTokens: _estimator.estimate(originalText),
+        reason: reason,
+        temporarilyDisabled: td || c.temporarilyDisabled,
+        note: c.preReason == 'marker_disabled' ? 'marker disabled by user/preset' : null,
+      );
+    }
+
+    // 5. Transcript newest-first; trim one boundary message then drop older.
+    bool transcriptCut = false;
+    for (int i = transcriptCandidates.length - 1; i >= 0; i -= 1) {
+      final _StructuredCandidate c = transcriptCandidates[i];
+      final int t = _estimator.estimate(c.text);
+      if (!transcriptCut && used + t <= limit) {
+        used += t;
+        results[c] = _StructuredDecision(
+          decision: BlockDecision.kept,
+          text: c.text,
+          tokens: t,
+        );
+        continue;
+      }
+      final int room = limit - used;
+      if (!transcriptCut && room > 120) {
+        final String cut = _estimator.truncateTail(c.text, room);
+        final int cutTokens = _estimator.estimate(cut);
+        if (cutTokens > 0) {
+          used += cutTokens;
+          results[c] = _StructuredDecision(
+            decision: BlockDecision.trimmed,
+            text: cut,
+            tokens: cutTokens,
+            originalTokens: t,
+            reason: 'budget',
+            note: 'budget remaining $room',
+          );
+          transcriptCut = true;
+          continue;
+        }
+      }
+      results[c] = _StructuredDecision(
+        decision: BlockDecision.dropped,
+        text: c.text,
+        tokens: 0,
+        originalTokens: t,
+        reason: 'budget',
+      );
+      transcriptCut = true;
+    }
+
+    // Base chat sequence = surviving transcript (unmerged) + player input.
+    bool isLive(_StructuredCandidate c) {
+      final BlockDecision d = results[c]!.decision;
+      return d == BlockDecision.kept || d == BlockDecision.trimmed;
+    }
+
+    final List<_StructuredCandidate> baseCandidates = <_StructuredCandidate>[
+      for (final _StructuredCandidate c in transcriptCandidates)
+        if (isLive(c)) c,
+      if (playerCandidate != null) playerCandidate,
+    ];
+    final int baseChatLen = baseCandidates.length;
+    final List<_StructuredCandidate> baseOrderAll = <_StructuredCandidate>[
+      ...transcriptCandidates,
+      if (playerCandidate != null) playerCandidate,
+    ];
+
+    final Map<int, List<_StructuredCandidate>> byPos = <int, List<_StructuredCandidate>>{};
+    for (final _StructuredCandidate c in depthCandidates) {
+      final int d = (c.depth ?? 0) < 0 ? 0 : (c.depth ?? 0);
+      int pos = baseChatLen - d;
+      if (pos < 0) pos = 0;
+      if (pos > baseChatLen) pos = baseChatLen;
+      final _StructuredDecision r = results[c]!;
+      r.position = pos;
+      if (isLive(c) && d > baseChatLen) {
+        r.depthOverflow = true;
+        final String who = c.kind == 'preset'
+            ? '预设块 ${c.identifier}'
+            : (c.identifier == 'authors_note' ? '作者注' : '${c.label}（${c.identifier}）');
+        warnings.add('$who depth 超出历史长度，已放在 chatHistory 最前');
+      }
+      (byPos[pos] ??= <_StructuredCandidate>[]).add(c);
+    }
+    for (final List<_StructuredCandidate> list in byPos.values) {
+      list.sort((_StructuredCandidate a, _StructuredCandidate b) {
+        final int byOrder = (a.injectionOrder ?? 0).compareTo(b.injectionOrder ?? 0);
+        return byOrder != 0 ? byOrder : a.seqId.compareTo(b.seqId);
+      });
+    }
+
+    // Render ordered items + matching trace entries. `messages` is derived from
+    // kept/trimmed items afterwards, so the 1:1 identity holds by construction.
+    final Set<_StructuredCandidate> emittedRows = <_StructuredCandidate>{};
+    final List<CompiledPromptItem> orderedItems = <CompiledPromptItem>[];
+
+    void emitCandidate(_StructuredCandidate c) {
+      if (!emittedRows.add(c)) return;
+      final _StructuredDecision d = results[c]!;
+      final bool live = isLive(c);
+      final String itemText = live ? d.text : (c.rawText ?? d.text);
+      final int itemTokens = live ? d.tokens : 0;
+      final int? origTokens = live
+          ? (d.decision == BlockDecision.trimmed ? (d.originalTokens ?? itemTokens) : null)
+          : (d.originalTokens ?? _estimator.estimate(itemText));
+      final String? itemReason =
+          d.reason ?? (d.depthOverflow && live ? 'depth_exceeds_history_front' : null);
+      final int? itemDepth = c.atDepth ? (c.depth ?? 0) : null;
+      final bool td = d.temporarilyDisabled || c.temporarilyDisabled;
+      final List<String> notes = <String>[
+        if (c.traceNote != null && c.traceNote!.isNotEmpty) c.traceNote!,
+        if (d.note != null && d.note!.isNotEmpty) d.note!,
+        if (d.depthOverflow && live) 'depth_exceeds_history_front',
+      ];
+      final String? note = notes.isEmpty ? null : notes.join('; ');
+      orderedItems.add(CompiledPromptItem(
+        identifier: c.identifier,
+        label: c.label,
+        source: c.source,
+        kind: c.kind,
+        role: c.role,
+        text: itemText,
+        tokens: itemTokens,
+        originalTokens: origTokens,
+        depth: itemDepth,
+        injectionOrder: c.injectionOrder,
+        decision: d.decision,
+        reason: itemReason,
+        protectedBlock: c.protectedBlock,
+        temporarilyDisabled: td,
+        messageId: c.messageId,
+        seq: c.seq,
+        name: c.name,
+      ));
+      entries.add(TraceEntry(
+        section: c.section,
+        source: c.source,
+        decision: d.decision,
+        tokens: itemTokens,
+        originalTokens: origTokens,
+        messageId: c.messageId,
+        seq: c.seq,
+        note: note,
+        reason: live ? (d.decision == BlockDecision.trimmed ? d.reason : null) : d.reason,
+        candidateKind: c.candidateKind,
+        pluginId: c.pluginId,
+        identifier: c.identifier,
+        role: c.role,
+        depth: itemDepth,
+        protectedBlock: c.protectedBlock,
+        temporarilyDisabled: td,
+      ));
+    }
+
+    final Set<String> emittedGroups = <String>{};
+    void emitGroup(String key) {
+      if (!emittedGroups.add(key)) return;
+      for (final _StructuredCandidate c in groups[key] ?? const <_StructuredCandidate>[]) {
+        emitCandidate(c);
+      }
+    }
+
+    bool chatEmitted = false;
+    void emitChatWithMissingPrefix() {
+      if (chatEmitted) return;
+      chatEmitted = true;
+      for (final String key in _kContentMarkerOrder) {
+        if (!presentKeys.contains(key)) {
+          emitGroup(key);
+          if (key == 'scenario') emitGroup('stateExtras');
+          if (key == 'worldInfoAfter') emitGroup('afterWorldExtras');
+        }
+      }
+      int baseIdx = 0;
+      for (final _StructuredCandidate c in baseOrderAll) {
+        if (isLive(c)) {
+          for (final _StructuredCandidate dc in byPos[baseIdx] ?? const <_StructuredCandidate>[]) {
+            emitCandidate(dc);
+          }
+          emitCandidate(c);
+          baseIdx += 1;
+        } else {
+          emitCandidate(c);
+        }
+      }
+      for (final _StructuredCandidate dc in byPos[baseChatLen] ?? const <_StructuredCandidate>[]) {
+        emitCandidate(dc);
+      }
+    }
+
+    bool afterMainEmitted = false;
+    void emitAfterMainOnce() {
+      if (afterMainEmitted) return;
+      afterMainEmitted = true;
+      emitGroup('afterMainGroup');
+    }
+
+    if (cardSysStartCandidate != null) emitCandidate(cardSysStartCandidate);
+    if (!hasMainBlock) emitAfterMainOnce();
+
+    for (int pIdx = 0; pIdx < plan.blocks.length; pIdx += 1) {
+      if (!hasChatMarker && chatFallbackIdx == pIdx) emitChatWithMissingPrefix();
+      final PresetPromptBlock b = plan.blocks[pIdx];
+      if (_isMarkerBlock(b)) {
+        final String key = _markerKeyOf(b);
+        if (key == 'chatHistory') {
+          emitChatWithMissingPrefix();
+        } else if (groups.containsKey(key)) {
+          emitGroup(key);
+          if (key == 'scenario') emitGroup('stateExtras');
+          if (key == 'worldInfoAfter') emitGroup('afterWorldExtras');
+        } else {
+          for (final _StructuredCandidate c
+              in orderCandidates[pIdx] ?? const <_StructuredCandidate>[]) {
+            emitCandidate(c);
+          }
+        }
+        continue;
+      }
+      for (final _StructuredCandidate c
+          in orderCandidates[pIdx] ?? const <_StructuredCandidate>[]) {
+        emitCandidate(c);
+      }
+      if (b.identifier == 'main' && !b.atDepth) emitAfterMainOnce();
+    }
+    if (!hasChatMarker) emitChatWithMissingPrefix();
+    emitAfterMainOnce();
+    emitGroup('stateExtras');
+    emitGroup('afterWorldExtras');
+
+    // Director note goes after post-history tail blocks and before prefill.
+    if (directorCandidate != null) emitCandidate(directorCandidate);
+    if (prefillCandidate != null) emitCandidate(prefillCandidate);
+    for (final _StructuredCandidate c in unlistedCandidates) {
+      emitCandidate(c);
+    }
+    // Safety net: any candidate not placed above still appears once.
+    for (final _StructuredCandidate c in allCandidates) {
+      emitCandidate(c);
+    }
+
+    // Recall / lore scan diagnostics not represented in panel rows.
+    for (final MemoryTraceCandidate c in req.memoryDiagnostics) {
+      if (c.selected) continue;
+      entries.add(TraceEntry(
+        section: ContextSection.narrative,
+        source: c.shared ? 'mem.shared.${c.layer.name}' : 'mem.${c.layer.name}',
+        decision: BlockDecision.dropped,
+        tokens: 0,
+        originalTokens: 0,
+        note: c.reason,
+        id: c.id,
+        score: c.score,
+        reason: c.reason,
+        candidateKind: 'memory',
+        originalSource: c.shared ? 'shared' : 'story',
+      ));
+    }
+
+    final List<PromptMessage> messages = <PromptMessage>[
+      for (final CompiledPromptItem item in orderedItems)
+        if (item.decision == BlockDecision.kept || item.decision == BlockDecision.trimmed)
+          item.toMessage(),
+    ];
+
+    final StringBuffer prefixBuf = StringBuffer();
+    for (final PromptMessage m in messages) {
+      if (m.role != 'system') break;
+      if (prefixBuf.isNotEmpty) prefixBuf.write('\n\n');
+      prefixBuf.write(m.content);
+    }
+    final String prefixText = prefixBuf.toString();
+    final int cacheableTokens = prefixText.isEmpty ? 0 : _estimator.estimate(prefixText);
+    final int totalTokens = messages.fold(
+      0,
+      (int a, PromptMessage m) => a + _estimator.estimate(m.content),
+    );
+    if (totalTokens > limit * 0.9 && used <= limit) {
+      warnings.add('context is nearly full: $totalTokens / $limit tokens');
+    }
+
+    return CompiledPrompt(
+      messages: messages,
+      trace: GenerationTrace(
+        budgetTokens: budget,
+        reservedOutputTokens: reserved,
+        entries: entries,
+        warnings: warnings,
+        prefixHash: prefixText.isEmpty
+            ? ''
+            : sha256.convert(utf8.encode(prefixText)).toString().substring(0, 16),
+        cacheableTokens: cacheableTokens,
+        volatileTokens: math.max(0, totalTokens - cacheableTokens),
+      ),
+      stateRevision: req.state.revision,
+      items: orderedItems,
+      missingMarkers: missingMarkers,
+      prefillText: prefillText,
+      prefillMapped: prefillMapped,
+    );
+  }
+
+  static bool chatAfterPlanIndex(PresetPromptPlan plan, int pIdx) {
+    int chatIdx = -1;
+    for (int i = 0; i < plan.blocks.length; i += 1) {
+      if (_isChatMarkerBlock(plan.blocks[i])) {
+        chatIdx = i;
+        break;
+      }
+    }
+    if (chatIdx >= 0) return pIdx > chatIdx;
+    final PresetPromptBlock b = plan.blocks[pIdx];
+    return b.identifier == 'jailbreak' || b.identifier == 'postHistory';
+  }
 }
 
 /// One transcript message on its way to the wire, after role mapping and budget
@@ -1746,6 +3602,88 @@ class _Piece {
   final String role;
   final String? name;
   final String content;
+}
+
+class _StructuredCandidate {
+  _StructuredCandidate({
+    required this.identifier,
+    required this.label,
+    required this.source,
+    required this.kind,
+    required this.role,
+    required this.text,
+    required this.section,
+    required this.budgetPriority,
+    required this.seqId,
+    this.name,
+    this.messageId,
+    this.seq,
+    this.protectedBlock = false,
+    this.budgetGroup,
+    this.pluginId,
+    this.candidateKind,
+    this.atDepth = false,
+    this.depth,
+    this.injectionOrder,
+    this.compactText,
+    this.trimOnBudget = false,
+    this.traceNote,
+    this.preDecision,
+    this.preReason,
+    this.temporarilyDisabled = false,
+    this.rawText,
+    this.markerSlotKey,
+  });
+
+  final String identifier;
+  final String label;
+  final String source;
+  final String kind;
+  final String role;
+  final String text;
+  final ContextSection section;
+  final int budgetPriority;
+  final int seqId;
+  final String? name;
+  final String? messageId;
+  final int? seq;
+  final bool protectedBlock;
+  final String? budgetGroup;
+  final String? pluginId;
+  final String? candidateKind;
+  final bool atDepth;
+  final int? depth;
+  final int? injectionOrder;
+  final String? compactText;
+  final bool trimOnBudget;
+  final String? traceNote;
+  BlockDecision? preDecision;
+  String? preReason;
+  final bool temporarilyDisabled;
+  final String? rawText;
+  final String? markerSlotKey;
+}
+
+class _StructuredDecision {
+  _StructuredDecision({
+    required this.decision,
+    required this.text,
+    required this.tokens,
+    this.originalTokens,
+    this.reason,
+    this.note,
+    this.temporarilyDisabled = false,
+  });
+
+  final BlockDecision decision;
+  final String text;
+  final int tokens;
+  final int? originalTokens;
+  final String? reason;
+  final String? note;
+  final bool temporarilyDisabled;
+  int position = 0;
+  bool depthOverflow = false;
 }
 
 /// Rendering the style guide is a pure function so the editor can preview

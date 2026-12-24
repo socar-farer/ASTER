@@ -214,8 +214,8 @@ void main() {
 
     await expectLater(
       session.appendOpening('   \n  '),
-      throwsA(isA<AppException>()
-          .having((AppException e) => e.kind, 'kind', FailureKind.badRequest)),
+      throwsA(
+          isA<AppException>().having((AppException e) => e.kind, 'kind', FailureKind.badRequest)),
       reason: '空开场白没有意义，必须明确拒绝而不是写入一条空消息',
     );
     expect(ctx.rt.messages.countInBranch(ctx.branchId), 0, reason: '被拒绝的开场白不能留下半条消息');
@@ -227,8 +227,7 @@ void main() {
     final Message first = await session.appendOpening('第一段开场。');
     final Message second = await session.appendOpening('第二段开场。');
 
-    expect(<int>[first.seq, second.seq], <int>[1, 2],
-        reason: '连续追加必须按时间线递增 seq，不能覆盖前一条');
+    expect(<int>[first.seq, second.seq], <int>[1, 2], reason: '连续追加必须按时间线递增 seq，不能覆盖前一条');
     expect(session.headVersion, 2, reason: '每条开场白都是一次提交，head_version 应逐条 +1');
     expect(first.role, MessageRole.narrator, reason: '未指定角色的是旁白');
     expect(second.role, MessageRole.narrator, reason: '未指定角色时第二条同样是旁白');
@@ -237,9 +236,8 @@ void main() {
 
   test('appendOpening：characterId 非空时消息归属该角色', () async {
     final StorySession session = ctx.openSession();
-    final Character lin = ctx.rt.worlds
-        .characters(ctx.worldId)
-        .firstWhere((Character c) => c.name == '林合');
+    final Character lin =
+        ctx.rt.worlds.characters(ctx.worldId).firstWhere((Character c) => c.name == '林合');
 
     final Message opening = await session.appendOpening('林合：「别站在雨里。」', characterId: lin.id);
 
@@ -283,13 +281,11 @@ void main() {
     final String system = _systemText(prompt);
     expect(system, contains('保持冷硬的短句。'), reason: 'enabled 的预设块必须进入系统文本');
     expect(system, contains('不要描写超自然现象。'), reason: '多个 enabled 块都必须注入');
-    expect(system, isNot(contains('这条被禁用的块不应出现。')),
-        reason: 'disabled 块必须被跳过，否则编辑器里的开关就是摆设');
-    expect(system, isNot(contains('marker 块的内容不应直接注入。')),
-        reason: 'marker 块只表示位置，不能把占位符自身的内容当成指令');
+    expect(system, isNot(contains('这条被禁用的块不应出现。')), reason: 'disabled 块必须被跳过，否则编辑器里的开关就是摆设');
+    expect(system, isNot(contains('marker 块的内容不应直接注入。')), reason: 'marker 块只表示位置，不能把占位符自身的内容当成指令');
   });
 
-  test('预设注入：作者注以「作者注：」出现在系统文本，且排在预设块之后', () async {
+  test('预设注入：作者注按配置 role 深度注入聊天，不再拍平成「作者注：」前缀', () async {
     final StorySession session = ctx.openSession();
     ctx.rt.presets.upsert(Preset(
       id: 'preset-2',
@@ -298,15 +294,23 @@ void main() {
       createdAt: _t0,
       updatedAt: _t0,
       authorsNote: '雨天要写得更冷。',
+      authorsNoteDepth: 2,
       blocks: const <PresetBlock>[
         PresetBlock(identifier: 'tone', name: '语气', content: '保持冷硬的短句。'),
       ],
     ));
 
-    final String system = _systemText(session.preview('我推门进去。'));
-    expect(system, contains('作者注：雨天要写得更冷。'),
-        reason: '作者注必须带明确前缀，模型才能把它当作最新指令');
-    expect(system.indexOf('保持冷硬的短句。'), lessThan(system.indexOf('作者注：')),
-        reason: '作者注应排在预设块之后，读起来像最新补充而不是背景设定');
+    final CompiledPrompt compiled = session.preview('我推门进去。');
+    expect(compiled.messages.any((PromptMessage m) => m.content.contains('保持冷硬的短句。')), isTrue);
+    final List<PromptMessage> noteMessages = compiled.messages
+        .where((PromptMessage m) => m.content.contains('雨天要写得更冷。'))
+        .toList(growable: false);
+    expect(noteMessages, isNotEmpty, reason: '作者注仍须送达模型');
+    expect(noteMessages.single.content, isNot(contains('作者注：')),
+        reason: 'P-01 要求作者注独立深度注入，不再拼进 extraSystemNotes 前缀');
+    final PromptMessage noteMsg = noteMessages.single;
+    expect(compiled.messages.indexOf(noteMsg),
+        lessThan(compiled.messages.indexWhere((PromptMessage m) => m.content.contains('我推门进去。'))),
+        reason: '无更长历史时深度注入位于当轮玩家输入之前/附近，而非静态前缀尾部');
   });
 }
