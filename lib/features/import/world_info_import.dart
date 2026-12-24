@@ -136,6 +136,9 @@ Future<void> exportWorldInfo(BuildContext context, {required String worldId}) as
           selectiveLogic: entry.selectiveLogic,
           caseSensitive: entry.caseSensitive,
           matchWholeWords: entry.matchWholeWords,
+          useRegex: entry.useRegex,
+          injectionRole: entry.injectionRole,
+          budgetProtected: entry.budgetProtected,
           worldview: entry.id == WorldDao.worldviewId(worldId),
         ),
     ],
@@ -188,8 +191,8 @@ LoreWriteResult writeLoreEntries(
     if (title.isEmpty) continue;
     final LoreEntry? previous = byTitle[title];
     if (previous != null) overwritten++;
-    final String id = previous?.id ??
-        (entry.worldview ? WorldDao.worldviewId(worldId) : runtime.newId());
+    final String id =
+        previous?.id ?? (entry.worldview ? WorldDao.worldviewId(worldId) : runtime.newId());
     writtenIds.add(id);
     runtime.worlds.upsertLore(
       LoreEntry(
@@ -212,6 +215,9 @@ LoreWriteResult writeLoreEntries(
         selectiveLogic: entry.selectiveLogic,
         matchWholeWords: entry.matchWholeWords,
         caseSensitive: entry.caseSensitive,
+        useRegex: entry.useRegex,
+        injectionRole: entry.injectionRole,
+        budgetProtected: entry.budgetProtected,
         characterId: characterId ?? previous?.characterId,
         sourceKind: characterId != null ? kLoreSourceCard : kLoreSourceImport,
         sourceRef: sourceRef ?? previous?.sourceRef ?? '',

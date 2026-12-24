@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
 import '../../core/domain/world.dart';
+import '../../core/services/app_runtime.dart';
 import '../../core/tavern/character_card.dart';
 import '../../l10n/strings.dart';
 import '../art/art.dart';
@@ -46,6 +47,12 @@ class CardImportDecision {
     required this.useAlternateGreetings,
     this.importEmbeddedBook = true,
     this.worldId,
+    this.existingPersonaId,
+    this.newPersonaName = '',
+    this.newPersonaDescription = '',
+    this.injectCreatorNotes = false,
+    this.writeScenarioToWorldSetting = false,
+    this.cardSystemPromptMode = 'mergeWithMain',
   });
 
   final bool useAlternateGreetings;
@@ -55,6 +62,18 @@ class CardImportDecision {
 
   /// `null` means "create a world named after the card".
   final String? worldId;
+
+  /// Existing Persona chosen in the preview (null = create a clean Persona).
+  final String? existingPersonaId;
+
+  final String newPersonaName;
+  final String newPersonaDescription;
+
+  /// Opt-in only: author notes are never injected unless the user enables this.
+  final bool injectCreatorNotes;
+
+  final bool writeScenarioToWorldSetting;
+  final String cardSystemPromptMode;
 }
 
 Future<CardImportDecision?> showCardPreviewSheet(
@@ -97,16 +116,44 @@ class _CardPreviewSheetState extends ConsumerState<_CardPreviewSheet> {
   late bool _useAlternates;
   bool _importBook = true;
   String? _worldId;
+  bool _injectCreatorNotes = false;
+  bool _writeScenarioToSetting = false;
+  String _cardSystemPromptMode = 'mergeWithMain';
+  String _personaChoice = 'new';
+  late final TextEditingController _personaNameController;
+  late final TextEditingController _personaDescController;
 
   @override
   void initState() {
     super.initState();
+    final AppStrings s = ref.read(stringsProvider);
+    final AppRuntime runtime = ref.read(runtimeProvider);
     final CharacterCard card = widget.item.card;
     _useAlternates = card.alternateGreetings.any((String g) => g.trim().isNotEmpty);
     final String? preferred = widget.preferredWorldId;
     if (preferred != null && widget.worlds.any((World w) => w.id == preferred)) {
       _worldId = preferred;
     }
+    _personaNameController = TextEditingController(text: s['importM3.defaultPersonaName']);
+    _personaDescController = TextEditingController(text: '');
+    final List<Persona> pool = _personaPool(runtime);
+    _personaChoice = pool.isEmpty ? 'new' : 'existing:${pool.first.id}';
+  }
+
+  @override
+  void dispose() {
+    _personaNameController.dispose();
+    _personaDescController.dispose();
+    super.dispose();
+  }
+
+  List<Persona> _personaPool(AppRuntime runtime) {
+    if (_worldId != null) return runtime.worlds.personas(_worldId!);
+    final List<Persona> all = <Persona>[];
+    for (final World w in widget.worlds) {
+      all.addAll(runtime.worlds.personas(w.id));
+    }
+    return all;
   }
 
   @override
@@ -244,7 +291,8 @@ class _CardPreviewSheetState extends ConsumerState<_CardPreviewSheet> {
                   ],
                   if (card.systemPrompt.trim().isNotEmpty ||
                       card.postHistoryInstructions.trim().isNotEmpty ||
-                      (card.depthPrompt?['prompt']?.toString().trim().isNotEmpty ?? false)) ...<Widget>[
+                      (card.depthPrompt?['prompt']?.toString().trim().isNotEmpty ??
+                          false)) ...<Widget>[
                     const SizedBox(height: 12),
                     Text(s['import.promptFields'], style: theme.textTheme.labelMedium),
                   ],
@@ -277,6 +325,145 @@ class _CardPreviewSheetState extends ConsumerState<_CardPreviewSheet> {
                       title: Text(s['import.importBook'], style: theme.textTheme.bodyMedium),
                       controlAffinity: ListTileControlAffinity.leading,
                     ),
+                  const SizedBox(height: 16),
+                  Text(s['importM3.fieldMappingTitle'], style: theme.textTheme.titleSmall),
+                  const SizedBox(height: 8),
+                  _MappingLine(
+                    label: 'description → charDescription',
+                    detail: s['importM3.mapToCardDescription'],
+                    preview: card.description,
+                  ),
+                  _MappingLine(
+                    label: 'personality → charPersonality',
+                    detail: s['importM3.mapToPersonality'],
+                    preview: card.personality,
+                  ),
+                  _MappingLine(
+                    label: 'scenario → scenario',
+                    detail: s['importM3.mapToScenario'],
+                    preview: card.scenario,
+                  ),
+                  _MappingLine(
+                    label: 'mes_example → dialogueExamples',
+                    detail: s.t('importM3.mapToMesExample', <String, Object?>{
+                      'blocks': '${_exampleBlockCount(card.messageExample)}',
+                      'chars': '${card.messageExample.length}',
+                    }),
+                    preview: card.messageExample,
+                  ),
+                  _MappingLine(
+                    label: 'system_prompt / post_history_instructions',
+                    detail: s['importM3.mapToCardPrompts'],
+                    preview: card.systemPrompt.isNotEmpty
+                        ? card.systemPrompt
+                        : card.postHistoryInstructions,
+                  ),
+                  if (card.depthPrompt != null)
+                    _MappingLine(
+                      label: 'extensions.depth_prompt → @depth',
+                      detail: s.t('importM3.mapToDepthPrompt', <String, Object?>{
+                        'depth': '${card.depthPrompt!['depth'] ?? 4}',
+                        'role': '${card.depthPrompt!['role'] ?? 'system'}',
+                      }),
+                      preview: '${card.depthPrompt!['prompt'] ?? ''}',
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: InputDecorator(
+                      decoration: InputDecoration(
+                        isDense: true,
+                        labelText: s['settings.cardSystemPromptMode'],
+                      ),
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<String>(
+                          isExpanded: true,
+                          value: _cardSystemPromptMode,
+                          items: <DropdownMenuItem<String>>[
+                            DropdownMenuItem<String>(
+                              value: 'mergeWithMain',
+                              child: Text(s['settings.cardSystemPromptMode.merge']),
+                            ),
+                            DropdownMenuItem<String>(
+                              value: 'replaceMain',
+                              child: Text(s['settings.cardSystemPromptMode.replace']),
+                            ),
+                          ],
+                          onChanged: (String? v) {
+                            if (v != null) setState(() => _cardSystemPromptMode = v);
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (card.creatorNotes.trim().isNotEmpty) ...<Widget>[
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: _injectCreatorNotes,
+                      onChanged: (bool? v) => setState(() => _injectCreatorNotes = v ?? false),
+                      title:
+                          Text(s['importM3.injectCreatorNotes'], style: theme.textTheme.bodyMedium),
+                      subtitle: Text(s['importM3.injectCreatorNotesHint']),
+                      controlAffinity: ListTileControlAffinity.leading,
+                    ),
+                  ],
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: _writeScenarioToSetting,
+                    onChanged: (bool? v) => setState(() => _writeScenarioToSetting = v ?? false),
+                    title:
+                        Text(s['importM3.writeScenarioToWorld'], style: theme.textTheme.bodyMedium),
+                    subtitle: Text(s['importM3.writeScenarioToWorldHint']),
+                    controlAffinity: ListTileControlAffinity.leading,
+                  ),
+                  const Divider(height: 16),
+                  Text(s['importM3.bindPersonaTitle'], style: theme.textTheme.titleSmall),
+                  const SizedBox(height: 8),
+                  InputDecorator(
+                    decoration: InputDecoration(
+                      labelText: s['importM3.bindPersonaLabel'],
+                      helperText: s['importM3.bindPersonaHint'],
+                    ),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        isExpanded: true,
+                        value: _personaChoice,
+                        items: <DropdownMenuItem<String>>[
+                          DropdownMenuItem<String>(
+                            value: 'new',
+                            child: Text(s['importM3.newCleanPersonaOption'],
+                                overflow: TextOverflow.ellipsis),
+                          ),
+                          for (final Persona p in _personaPool(ref.read(runtimeProvider)))
+                            DropdownMenuItem<String>(
+                              value: 'existing:${p.id}',
+                              child: Text('${p.name} · ${_worldTitleOf(p.worldId)}',
+                                  overflow: TextOverflow.ellipsis),
+                            ),
+                        ],
+                        onChanged: (String? value) =>
+                            setState(() => _personaChoice = value ?? 'new'),
+                      ),
+                    ),
+                  ),
+                  if (_personaChoice == 'new') ...<Widget>[
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: _personaNameController,
+                      decoration: InputDecoration(
+                        labelText: s['importM3.newPersonaNameLabel'],
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: _personaDescController,
+                      minLines: 2,
+                      maxLines: 4,
+                      decoration: InputDecoration(
+                        labelText: s['importM3.newPersonaDescLabel'],
+                        hintText: s['importM3.newPersonaDescHint'],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 16),
                   Text(s['import.landing'], style: theme.textTheme.titleSmall),
                   const SizedBox(height: 4),
@@ -316,7 +503,11 @@ class _CardPreviewSheetState extends ConsumerState<_CardPreviewSheet> {
                                   child: Text(world.title, overflow: TextOverflow.ellipsis),
                                 ),
                             ],
-                            onChanged: (String? id) => setState(() => _worldId = id),
+                            onChanged: (String? id) => setState(() {
+                              _worldId = id;
+                              final List<Persona> pool = _personaPool(ref.read(runtimeProvider));
+                              _personaChoice = pool.isEmpty ? 'new' : 'existing:${pool.first.id}';
+                            }),
                           ),
                         ),
                       ),
@@ -341,6 +532,14 @@ class _CardPreviewSheetState extends ConsumerState<_CardPreviewSheet> {
                       useAlternateGreetings: _useAlternates,
                       importEmbeddedBook: _importBook,
                       worldId: _worldId,
+                      existingPersonaId: _personaChoice.startsWith('existing:')
+                          ? _personaChoice.substring('existing:'.length)
+                          : null,
+                      newPersonaName: _personaNameController.text.trim(),
+                      newPersonaDescription: _personaDescController.text,
+                      injectCreatorNotes: _injectCreatorNotes,
+                      writeScenarioToWorldSetting: _writeScenarioToSetting,
+                      cardSystemPromptMode: _cardSystemPromptMode,
                     ),
                   ),
                   icon: const Icon(Icons.download_outlined, size: 18),
@@ -349,6 +548,58 @@ class _CardPreviewSheetState extends ConsumerState<_CardPreviewSheet> {
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  String _worldTitleOf(String worldId) {
+    for (final World w in widget.worlds) {
+      if (w.id == worldId) return w.title;
+    }
+    return '';
+  }
+
+  static int _exampleBlockCount(String raw) {
+    if (raw.trim().isEmpty) return 0;
+    final int n = raw
+        .split(RegExp(r'<START>', caseSensitive: false))
+        .where((String e) => e.trim().isNotEmpty)
+        .length;
+    return n == 0 ? 1 : n;
+  }
+}
+
+class _MappingLine extends StatelessWidget {
+  const _MappingLine({
+    required this.label,
+    required this.detail,
+    required this.preview,
+  });
+
+  final String label;
+  final String detail;
+  final String preview;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(label, style: theme.textTheme.labelMedium),
+          Text(detail,
+              style:
+                  theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+          if (preview.trim().isNotEmpty)
+            Text(
+              preview.replaceAll('\n', ' ').trim(),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall,
+            ),
         ],
       ),
     );

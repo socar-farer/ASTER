@@ -518,6 +518,10 @@ class LoreEntry {
 
   bool get isImported => sourceKind != kLoreSourceManual;
 
+  /// True when any trigger key is matched as a regular expression (either
+  /// because [useRegex] is on or because the key is written `/pattern/flags`).
+  bool get usesRegexKeys => keys.any((String k) => isLoreRegexKey(k, useRegex: useRegex));
+
   LoreEntry copyWith({
     String? title,
     String? content,
@@ -641,6 +645,43 @@ class LoreEntry {
 const String kLoreSourceManual = 'manual';
 const String kLoreSourceCard = 'card';
 const String kLoreSourceImport = 'import';
+
+/// Parses a `/pattern/flags` literal key. The closing `/` must be unescaped,
+/// followed only by flags in `gims`, and `pattern` must be non-empty.
+///
+/// Returns null for ordinary text (including paths like `/usr/bin` whose tail
+/// is not a flags suffix), which callers then treat as literal keys unless
+/// `useRegex` is explicitly enabled.
+({String pattern, bool ignoreCase})? loreRegexDelimitedParts(String key) {
+  final String k = key.trim();
+  if (k.length < 3 || !k.startsWith('/')) return null;
+  int close = -1;
+  for (int i = k.length - 1; i >= 1; i--) {
+    if (k.codeUnitAt(i) != 0x2f) continue; // '/'
+    int backslashes = 0;
+    for (int j = i - 1; j >= 0 && k.codeUnitAt(j) == 0x5c; j--) {
+      backslashes++;
+    }
+    if (backslashes.isEven) {
+      close = i;
+      break;
+    }
+  }
+  if (close <= 1 || close >= k.length) return null;
+  final String flags = k.substring(close + 1);
+  if (!RegExp(r'^[gims]*$').hasMatch(flags)) return null;
+  final String pattern = k.substring(1, close);
+  if (pattern.isEmpty) return null;
+  return (pattern: pattern, ignoreCase: flags.contains('i'));
+}
+
+/// Whether [key] should be matched as a regular expression: explicit
+/// [useRegex] on the entry, or a standalone `/pattern/` / `/pattern/i` literal.
+bool isLoreRegexKey(String key, {bool useRegex = false}) {
+  final String k = key.trim();
+  if (k.isEmpty) return false;
+  return useRegex || loreRegexDelimitedParts(k) != null;
+}
 
 /// One belief held by one character ("knows", "suspects", "believes falsely").
 class KnowledgeEntry {

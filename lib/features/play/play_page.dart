@@ -599,12 +599,20 @@ class _PlayPageState extends ConsumerState<PlayPage> {
                               cast: cast,
                               settings: readingSettings,
                               strings: s,
-                              displayTransform: (String text) =>
-                                  ref.read(runtimeProvider).pluginManager.displayText(
-                                        text,
-                                        storyId: widget.storyId,
-                                        worldId: state.session?.story.worldId,
-                                      ),
+                              displayTransform: (String text) {
+                                final int depth =
+                                    (state.messages.length - 1 - listIndex).clamp(0, 10000);
+                                final String withRegex = session?.applyDisplayRegex(
+                                      text,
+                                      depth: depth,
+                                    ) ??
+                                    text;
+                                return ref.read(runtimeProvider).pluginManager.displayText(
+                                      withRegex,
+                                      storyId: widget.storyId,
+                                      worldId: state.session?.story.worldId,
+                                    );
+                              },
                               onLongPressAt: (int? segment) => unawaited(
                                 _showMessageMenu(
                                   message,
@@ -617,6 +625,14 @@ class _PlayPageState extends ConsumerState<PlayPage> {
                           else
                             _MessageBubble(
                               message: message,
+                              displayContent: systemNote
+                                  ? message.content
+                                  : session?.applyDisplayRegex(
+                                        message.content,
+                                        depth:
+                                            (state.messages.length - 1 - listIndex).clamp(0, 10000),
+                                      ) ??
+                                      message.content,
                               character: speaker,
                               strings: s,
                               onLongPress: () => _showMessageMenu(message, controller, s),
@@ -1588,11 +1604,15 @@ class _MessageBubble extends StatelessWidget {
     required this.message,
     required this.strings,
     required this.onLongPress,
+    this.displayContent,
     this.character,
     this.onAvatarLongPress,
   });
 
   final Message message;
+
+  /// Display-only text after `display` regex rules; DB `message.content` is unchanged.
+  final String? displayContent;
   final Character? character;
   final AppStrings strings;
   final VoidCallback onLongPress;
@@ -1609,7 +1629,7 @@ class _MessageBubble extends StatelessWidget {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 10),
         child: Text(
-          message.content,
+          displayContent ?? message.content,
           textAlign: TextAlign.center,
           style: Theme.of(context).textTheme.labelSmall?.copyWith(
                 color: scheme.onSurfaceVariant,
@@ -1642,7 +1662,7 @@ class _MessageBubble extends StatelessWidget {
                 ),
               ),
             SelectableText(
-              message.content,
+              displayContent ?? message.content,
               style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                     color: isPlayer ? scheme.onSecondaryContainer : scheme.onSurface,
                     height: isPlayer ? 1.45 : 1.68,

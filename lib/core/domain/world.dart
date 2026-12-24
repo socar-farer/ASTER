@@ -235,6 +235,97 @@ class Character {
     return out;
   }
 
+  /// SillyTavern `description` (who this character is). Not the player Persona;
+  /// [persona] is only the last-resort fallback for hand-built app characters.
+  String get cardDescription {
+    final String value = _tavernField('cardDescription', 'description');
+    return value.isNotEmpty ? value : persona;
+  }
+
+  /// SillyTavern `personality`. Independent of [speechStyle] (an app-side speech
+  /// style supplement that legacy imports filled with a personality excerpt);
+  /// never falls back to [speechStyle].
+  String get cardPersonality => _tavernField('cardPersonality', 'personality');
+
+  /// SillyTavern `scenario`.
+  String get cardScenario => _tavernField('scenario', 'scenario');
+
+  /// Full original SillyTavern `mes_example`, keeping `<START>` markers,
+  /// `{{char}}:` / `{{user}}:` prefixes and line breaks verbatim.
+  String get mesExampleRaw => _tavernField('messageExample', 'mes_example', trimResult: false);
+
+  /// SillyTavern `system_prompt`.
+  String get cardSystemPrompt => _tavernField('systemPrompt', 'system_prompt');
+
+  /// SillyTavern `post_history_instructions`.
+  String get postHistoryInstructions =>
+      _tavernField('postHistoryInstructions', 'post_history_instructions');
+
+  String get depthPromptText {
+    final Object? dp = extra['depthPrompt'];
+    if (dp is Map) {
+      final Object? prompt = dp['prompt'];
+      return prompt is String ? prompt : '';
+    }
+    if (dp is String) return dp;
+    return '';
+  }
+
+  int? get depthPromptDepth {
+    final Object? dp = extra['depthPrompt'];
+    if (dp is Map && dp['depth'] is num) return (dp['depth']! as num).toInt();
+    return null;
+  }
+
+  String? get depthPromptRole {
+    final Object? dp = extra['depthPrompt'];
+    if (dp is Map) {
+      final Object? role = dp['role'];
+      if (role == 'system' || role == 'user' || role == 'assistant') {
+        return role as String;
+      }
+    }
+    return null;
+  }
+
+  /// SillyTavern `creator_notes` (author notes for readers).
+  String get creatorNotesText => _tavernField('creatorNotes', 'creator_notes');
+
+  /// Author notes are never injected into prompts unless explicitly opted in.
+  bool get injectCreatorNotes => extra['injectCreatorNotes'] == true;
+
+  /// All alternate greetings from the source card / extras, preserved in order.
+  List<String> get allAlternateGreetings {
+    final Object? fromExtra = extra['alternateGreetings'];
+    final Object? raw = fromExtra is List ? fromExtra : _fromRawData('alternate_greetings');
+    if (raw is List) {
+      return raw.map((Object? e) => e.toString()).toList(growable: false);
+    }
+    return const <String>[];
+  }
+
+  String _tavernField(String extraKey, String cardKey, {bool trimResult = true}) {
+    for (final Object? candidate in <Object?>[
+      extra[extraKey],
+      _dataField(extra['cardRaw'], cardKey),
+      _dataField(cardJson, cardKey),
+    ]) {
+      if (candidate is String && candidate.trim().isNotEmpty) {
+        return trimResult ? candidate.trim() : candidate;
+      }
+    }
+    return '';
+  }
+
+  Object? _fromRawData(String key) => _dataField(extra['cardRaw'], key);
+
+  static Object? _dataField(Object? source, String key) {
+    if (source is! Map) return null;
+    final Object? inner = source['data'];
+    if (inner is Map) return inner[key];
+    return source[key];
+  }
+
   Character copyWith({
     String? name,
     String? role,
@@ -335,6 +426,123 @@ class Character {
         'extra': jsonEncode(extra),
         'card_json': jsonEncode(cardJson),
       };
+
+  /// Updates first-class SillyTavern fields in [extra], [persona] (for
+  /// [description]), [cardJson] and `extra['cardRaw']` together while keeping
+  /// unknown fields and nested `extensions` keys intact. `null` leaves a field
+  /// unchanged; pass `''` to explicitly clear a string field.
+  Character withTavernCardFields({
+    String? description,
+    String? personality,
+    String? scenario,
+    String? mesExample,
+    String? systemPrompt,
+    String? postHistoryInstructions,
+    String? creatorNotes,
+    bool? injectCreatorNotes,
+    Map<String, Object?>? depthPrompt,
+    List<String>? alternateGreetings,
+  }) {
+    final Map<String, Object?> nextExtra = _deepCopyMap(extra);
+
+    void putExtra(String key, Object? value) {
+      if (value != null) nextExtra[key] = value;
+    }
+
+    putExtra('cardDescription', description);
+    putExtra('cardPersonality', personality);
+    putExtra('scenario', scenario);
+    putExtra('messageExample', mesExample);
+    putExtra('systemPrompt', systemPrompt);
+    putExtra('postHistoryInstructions', postHistoryInstructions);
+    putExtra('creatorNotes', creatorNotes);
+    putExtra('injectCreatorNotes', injectCreatorNotes);
+    if (depthPrompt != null) nextExtra['depthPrompt'] = _deepCopyMap(depthPrompt);
+    if (alternateGreetings != null) {
+      nextExtra['alternateGreetings'] = List<String>.of(alternateGreetings);
+    }
+
+    final Map<String, Object?> updates = <String, Object?>{
+      if (description != null) 'description': description,
+      if (personality != null) 'personality': personality,
+      if (scenario != null) 'scenario': scenario,
+      if (mesExample != null) 'mes_example': mesExample,
+      if (systemPrompt != null) 'system_prompt': systemPrompt,
+      if (postHistoryInstructions != null) 'post_history_instructions': postHistoryInstructions,
+      if (creatorNotes != null) 'creator_notes': creatorNotes,
+      if (alternateGreetings != null) 'alternate_greetings': List<String>.of(alternateGreetings),
+    };
+
+    final Object? rawSource = extra['cardRaw'];
+    final Map<String, Object?> baseRaw =
+        rawSource is Map && rawSource.isNotEmpty ? _deepCopyMap(rawSource) : _deepCopyMap(cardJson);
+    final Map<String, Object?> updatedRaw = _patchCardMap(baseRaw, updates, depthPrompt);
+    nextExtra['cardRaw'] = updatedRaw;
+
+    final Map<String, Object?> nextCardJson = cardJson.isNotEmpty
+        ? _patchCardMap(_deepCopyMap(cardJson), updates, depthPrompt)
+        : _deepCopyMap(updatedRaw);
+
+    return copyWith(
+      persona: description ?? persona,
+      extra: nextExtra,
+      cardJson: nextCardJson,
+    );
+  }
+
+  static Map<String, Object?> _patchCardMap(
+    Map<String, Object?> map,
+    Map<String, Object?> updates,
+    Map<String, Object?>? depthPrompt,
+  ) {
+    final Object? inner = map['data'];
+    if (inner is Map) {
+      final Map<String, Object?> data = _deepCopyMap(inner);
+      _applyCardFields(data, updates, depthPrompt);
+      map['data'] = data;
+      // Mirror legacy top-level duplicates only when already present.
+      for (final String key in updates.keys) {
+        if (map.containsKey(key)) map[key] = _deepCopyValue(updates[key]);
+      }
+      final Object? topExtRaw = map['extensions'];
+      if (depthPrompt != null && topExtRaw is Map) {
+        final Map<String, Object?> topExt = _deepCopyMap(topExtRaw);
+        topExt['depth_prompt'] = _deepCopyMap(depthPrompt);
+        map['extensions'] = topExt;
+      }
+      return map;
+    }
+    _applyCardFields(map, updates, depthPrompt);
+    return map;
+  }
+
+  static void _applyCardFields(
+    Map<String, Object?> data,
+    Map<String, Object?> updates,
+    Map<String, Object?>? depthPrompt,
+  ) {
+    data.addAll(_deepCopyMap(updates));
+    if (depthPrompt != null) {
+      final Object? existing = data['extensions'];
+      final Map<String, Object?> ext =
+          existing is Map ? _deepCopyMap(existing) : <String, Object?>{};
+      ext['depth_prompt'] = _deepCopyMap(depthPrompt);
+      data['extensions'] = ext;
+    }
+  }
+
+  static Map<String, Object?> _deepCopyMap(Map<Object?, Object?> source) => <String, Object?>{
+        for (final MapEntry<Object?, Object?> entry in source.entries)
+          entry.key.toString(): _deepCopyValue(entry.value),
+      };
+
+  static Object? _deepCopyValue(Object? value) {
+    if (value is Map) return _deepCopyMap(value);
+    if (value is List) {
+      return <Object?>[for (final Object? item in value) _deepCopyValue(item)];
+    }
+    return value;
+  }
 }
 
 /// The player's in-world identity. Kept separate from [Character] because it is

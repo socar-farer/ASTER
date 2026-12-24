@@ -370,6 +370,7 @@ class StorySession {
         missingMarkers: retry.missingMarkers,
         prefillText: retry.prefillText,
         prefillMapped: retry.prefillMapped,
+        macroSnapshot: retry.macroSnapshot,
       );
       if (retry.trace.totalInputTokens >= compiled.trace.totalInputTokens) {
         compiled = noted;
@@ -593,6 +594,130 @@ class StorySession {
       ..addAll(ids);
   }
 
+  /// In-memory-only lore probability bypass for the next compile preview/send.
+  final Set<String> _temporaryIgnoreLoreProbabilityIds = <String>{};
+
+  Set<String> get temporaryIgnoreLoreProbabilityIds =>
+      Set<String>.unmodifiable(_temporaryIgnoreLoreProbabilityIds);
+
+  void setTemporaryIgnoreLoreProbabilityIds(Set<String> ids) {
+    _temporaryIgnoreLoreProbabilityIds
+      ..clear()
+      ..addAll(ids);
+  }
+
+  MacroSnapshot? _lastMacroSnapshot;
+
+  /// Last compile's macro snapshot (resolved variables, seed and unknowns).
+  MacroSnapshot? get lastMacroSnapshot => _lastMacroSnapshot;
+
+  /// Advanced option: reroll random/roll macro seed for the next turn without
+  /// touching stored history or branch variables.
+  void rerollMacroSeed() {
+    final Map<String, Object?> extra = Map<String, Object?>.of(_story.settings.extraSettings);
+    final int current = _intVal(extra['macroSeedReroll'], 0);
+    extra['macroSeedReroll'] = current + 1;
+    runtime.stories.updateSettings(
+      _story.id,
+      _story.settings.copyWith(extraSettings: extra),
+    );
+    load();
+  }
+
+  String? _lastMacroTimeKey;
+  DateTime? _lastMacroTime;
+
+  DateTime _macroClockFor(String key, DateTime fallback) {
+    if (_lastMacroTimeKey == key && _lastMacroTime != null) return _lastMacroTime!;
+    _lastMacroTimeKey = key;
+    _lastMacroTime = fallback;
+    return fallback;
+  }
+
+  /// Picks one of the imported opening greetings before play starts.
+  ///
+  /// If no message exists yet, appends it as an ordinary opening. While the
+  /// branch still has only opening messages and zero player turns, choosing a
+  /// different greeting adds/switches a **Swipe candidate on the same message**
+  /// instead of appending extra bubbles or touching later prose.
+  Future<Message> selectOpeningGreeting(String text, {String? characterId}) async {
+    final String trimmed = text.trim();
+    if (trimmed.isEmpty) {
+      throw AppException(FailureKind.badRequest, '开场白不能为空');
+    }
+    load();
+    final List<Message> tail = runtime.messages.tail(branchId: branch.id, limit: 20);
+    final int userCount = tail.where((Message m) => m.role == MessageRole.user).length;
+    Message? first;
+    if (userCount == 0) {
+      for (final Message m in tail) {
+        if (!m.deleted) {
+          first = m;
+          break;
+        }
+      }
+      if (first != null) {
+        final List<Message> allVisible = tail.where((Message m) => !m.deleted).toList();
+        if (allVisible.length != 1 || allVisible.first.seq != 1) first = null;
+      }
+    }
+    if (first == null || userCount > 0) {
+      final Message m = await appendOpening(trimmed, characterId: characterId);
+      _recordFirstSwipe(m, m.segments, null, runtime.clock.nowUtc());
+      return m;
+    }
+    final Message opening = first;
+    final String body = cleanNaturalProse(trimmed);
+    final String content = body.isEmpty ? trimmed : body;
+    final List<NarrativeSegment> segments =
+        SegmentParser(defaultSpeaker: characterId).parse(trimmed).segments;
+    final List<MessageSwipe> existing = runtime.swipes.forMessage(opening.id);
+    int targetIndex = -1;
+    for (int i = 0; i < existing.length; i += 1) {
+      if (existing[i].content == content) {
+        targetIndex = i;
+        break;
+      }
+    }
+    if (targetIndex < 0) {
+      final int slot = existing.isEmpty
+          ? 0
+          : existing.map((MessageSwipe s) => s.swipeIndex).reduce(math.max) + 1;
+      final int currentActive = opening.activeSwipeIndex;
+      if (existing.isEmpty) {
+        // Seed slot 0 with the original opening before adding the new candidate.
+        _recordFirstSwipe(opening, opening.segments, null, runtime.clock.nowUtc());
+      }
+      final int insertAt = existing.isEmpty ? 1 : slot;
+      runtime.swipes.insert(MessageSwipe(
+        id: runtime.newId(),
+        messageId: opening.id,
+        branchId: opening.branchId,
+        swipeIndex: insertAt,
+        content: content,
+        segments: segments,
+        meta: const <String, Object?>{'rawProseAvailable': true},
+        createdAt: runtime.clock.nowUtc(),
+      ));
+      targetIndex = existing.isEmpty ? 1 : existing.length;
+      // Resolve actual ordered slot index (swipe_index may differ from position).
+      final List<MessageSwipe> after = runtime.swipes.forMessage(opening.id);
+      for (int i = 0; i < after.length; i += 1) {
+        if (after[i].swipeIndex == insertAt) {
+          targetIndex = i;
+          break;
+        }
+      }
+      if (currentActive != targetIndex) {
+        await swipeTo(opening.id, targetIndex);
+      }
+    } else {
+      await swipeTo(opening.id, targetIndex);
+    }
+    load();
+    return runtime.messages.byId(opening.id)!;
+  }
+
   /// Everything the next request would contain, without sending it.
   ///
   /// This backs the "preview what will be sent" affordance the doc asks for; it
@@ -725,6 +850,11 @@ class StorySession {
         traceId: runtime.newId(),
         traceJson: jsonEncode(<String, Object?>{
           ...prepped.prompt.trace.toJson(),
+          if (prepped.variableMutations.isNotEmpty)
+            'variableMutations': prepped.variableMutations
+                .map((MacroMutation m) => m.toJson())
+                .toList(growable: false),
+          'macroSeed': prepped.prompt.macroSnapshot?.seed ?? 0,
           if (scenePlan != null) 'scenePlan': scenePlan.toJson(),
         }),
         status: TurnStatus.drafting,
@@ -1840,7 +1970,8 @@ class StorySession {
     // History stores natural prose, never a UI segment rendering. Segments are
     // display metadata only and are recomputed from that exact text on edit.
     final String cleaned = cleanNaturalProse(prose);
-    final String rendered = _applyRegex(cleaned, RegexStage.output);
+    // P-04: output/prompt/display regex never mutates stored DB content.
+    final String rendered = cleaned;
     final int seq = runtime.messages.nextSeq(branch.id);
     final Branch current = runtime.stories.branchById(branch.id) ?? branch;
     final int expectedVersion = baseVersionOverride ?? turn.baseVersion;
@@ -1989,15 +2120,29 @@ class StorySession {
       case final PrecheckPass pass:
         final StoryState next =
             pass.applyPatch ? runtime.patchEngine.apply(_state, effective) : _state;
-        final CommitOutcome outcome = runtime.turns.commit(
-          request: request,
-          pass: pass,
-          nextState: next,
-          snapshotId: runtime.newId(),
-          patchRecordId: runtime.newId(),
-          now: now,
-          newSnapshotId: runtime.newId,
-        );
+        // Outer transaction (savepoint nesting inside TurnDao) binds persistent
+        // macro setvar mutations, progress_events inverse log and snapshots to
+        // the exact commit that persists this assistant message. Cancelled or
+        // failed turns never enter here and leave branch_variables untouched.
+        final CommitOutcome outcome = runtime.db.write(() {
+          final CommitOutcome committed = runtime.turns.commit(
+            request: request,
+            pass: pass,
+            nextState: next,
+            snapshotId: runtime.newId(),
+            patchRecordId: runtime.newId(),
+            now: now,
+            newSnapshotId: runtime.newId,
+          );
+          _applyTurnVariableMutations(
+            turn: turn,
+            branchId: branch.id,
+            replySeq: reply.seq,
+            version: committed.version,
+            now: now,
+          );
+          return committed;
+        });
         runtime.turns.upsert(turn.copyWith(
           status: TurnStatus.committed,
           messageIds: reuseReply == null ? <String>[reply.id] : <String>[reply.id],
@@ -2013,7 +2158,8 @@ class StorySession {
         ));
         _state = next;
         _branch = runtime.stories.branchById(branch.id);
-        _recordFirstSwipe(reply, segments, pass.applyPatch ? outcome.version : null, now);
+        _recordFirstSwipe(reply, segments, pass.applyPatch ? outcome.version : null, now,
+            variableMutations: _turnPersistentMutations(turn));
         if (proposals.isNotEmpty) {
           _afterProposalsCommitted(proposals);
         }
@@ -2072,8 +2218,8 @@ class StorySession {
   /// reader can offer `1 / N` on every assistant message. Kept outside the
   /// commit transaction on purpose: a crash in between costs a re-write of the
   /// mirror, never a half-committed turn.
-  void _recordFirstSwipe(
-      Message reply, List<NarrativeSegment> segments, int? version, DateTime now) {
+  void _recordFirstSwipe(Message reply, List<NarrativeSegment> segments, int? version, DateTime now,
+      {List<MacroMutation> variableMutations = const <MacroMutation>[]}) {
     if (reply.isPlayer) return;
     runtime.db.write(() {
       if (runtime.swipes.count(reply.id) > 0) return;
@@ -2090,8 +2236,13 @@ class StorySession {
           reasoning: reply.reasoning,
           stateSnapshotId: snapshotId,
           stateSnapshotSeq: version == null ? null : reply.seq,
-          meta:
-              reply.meta.isEmpty ? const <String, Object?>{'rawProseAvailable': true} : reply.meta,
+          meta: <String, Object?>{
+            'rawProseAvailable': true,
+            ...reply.meta,
+            if (variableMutations.isNotEmpty)
+              'variableMutations':
+                  variableMutations.map((MacroMutation m) => m.toJson()).toList(growable: false),
+          },
           turnId: reply.turnId,
           createdAt: now,
         ),
@@ -2186,9 +2337,17 @@ class StorySession {
           messageId,
         ],
       );
-      final Map<String, Object?>? vars =
-          runtime.progress.variableSnapshotAt(branchId, message.seq - 1);
-      if (vars != null) runtime.progress.writeVariables(branchId, vars, now);
+      final Map<String, Object?> baseVars =
+          runtime.progress.variableSnapshotAt(branchId, message.seq - 1) ??
+              Map<String, Object?>.of(runtime.progress.variables(branchId));
+      // Apply the selected swipe candidate's own setvar mutations on top of the
+      // pre-turn anchor so two candidates with different presets never leak vars.
+      final Map<String, Object?> candidateVars = Map<String, Object?>.of(baseVars);
+      for (final Map<String, Object?> m in _macroMutationMaps(target.meta['variableMutations'])) {
+        if (m['persistent'] == false) continue;
+        candidateVars['${m['name']}'] = '${m['value'] ?? ''}';
+      }
+      runtime.progress.writeVariables(branchId, candidateVars, now);
       runtime.castProposals.dismissInvalidEvidence(
         _story.id,
         branchId,
@@ -2393,6 +2552,20 @@ class StorySession {
                 ),
           primaryCard: cardFields,
           disabledPresetBlockIds: _temporaryDisabledPresetIds,
+          branchVariables: runtime.progress.variables(branch.id),
+          macroSeed: macroSeedFor(
+            _story.id,
+            branch.id,
+            target.seq,
+            reroll: _intVal(_story.settings.extraSettings['macroSeedReroll'], 0),
+          ),
+          promptRegexRules: _story.settings.regexEnabled
+              ? runtime.regexes.forStory(_story.id)
+              : const <RegexRule>[],
+          loreRegexRules: _story.settings.regexEnabled
+              ? runtime.regexes.forStory(_story.id)
+              : const <RegexRule>[],
+          loreIgnoreProbabilityIds: _temporaryIgnoreLoreProbabilityIds,
           providerNativePrefill:
               provider.capabilities.prefixCompletion || provider.kind == ProviderKind.anthropic,
           extraSystemNotes: <String>[
@@ -2509,7 +2682,8 @@ class StorySession {
       _fail(swipeTurn, error);
       throw error;
     }
-    final String rendered = _applyRegex(cleaned, RegexStage.output);
+    // Swipe candidates also store verbatim natural prose.
+    final String rendered = cleaned;
     final List<NarrativeSegment> segments = _segmentReply(sanitizeProse(rawText), speaker);
     final String content = rendered;
 
@@ -2570,7 +2744,14 @@ class StorySession {
         stateSnapshotId: snapshotId,
         stateSnapshotSeq: target.seq,
         turnId: swipeTurn.id,
-        meta: const <String, Object?>{'rawProseAvailable': true},
+        meta: <String, Object?>{
+          'rawProseAvailable': true,
+          if (compiled.macroSnapshot != null &&
+              compiled.macroSnapshot!.persistentMutations.isNotEmpty)
+            'variableMutations': compiled.macroSnapshot!.persistentMutations
+                .map((MacroMutation m) => m.toJson())
+                .toList(growable: false),
+        },
         createdAt: now,
       );
       runtime.swipes.insert(inserted);
@@ -3057,7 +3238,18 @@ class StorySession {
       if (inverse is! Map) continue;
       final Map<String, Object?> map =
           inverse.map((Object? k, Object? v) => MapEntry<String, Object?>('$k', v));
-      if (map['values'] is Map) {
+      if (map['set'] is Map || map['remove'] is List) {
+        if (map['set'] is Map) {
+          for (final MapEntry<Object?, Object?> entry in (map['set']! as Map).entries) {
+            values['${entry.key}'] = entry.value;
+          }
+        }
+        if (map['remove'] is List) {
+          for (final Object? name in map['remove']! as List) {
+            values.remove('$name');
+          }
+        }
+      } else if (map['values'] is Map) {
         for (final MapEntry<Object?, Object?> entry in (map['values']! as Map).entries) {
           values['${entry.key}'] = entry.value;
         }
@@ -3416,6 +3608,31 @@ class StorySession {
         newId: runtime.newId,
         now: now,
       );
+      // P-03: branch-scoped variables and version snapshots copy at fork point.
+      final Map<String, Object?> varsAtFork =
+          runtime.progress.variableSnapshotAt(fromBranchId, seq) ??
+              runtime.progress.variables(fromBranchId);
+      runtime.progress.writeVariables(created.id, varsAtFork, now);
+      final List<Map<String, Object?>> snaps = runtime.db.query(
+        'SELECT * FROM branch_variable_snapshots WHERE branch_id = ? AND seq_anchor <= ? '
+        'ORDER BY seq_anchor ASC, rowid ASC',
+        <Object?>[fromBranchId, seq],
+      );
+      for (final Map<String, Object?> s in snaps) {
+        runtime.db.db.execute(
+          'INSERT INTO branch_variable_snapshots(id, branch_id, seq_anchor, version_anchor, '
+          'turn_id, variables_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)',
+          <Object?>[
+            runtime.newId(),
+            created.id,
+            s['seq_anchor'],
+            s['version_anchor'] ?? 0,
+            s['turn_id'],
+            s['variables_json'] ?? '{}',
+            s['created_at'] ?? now.millisecondsSinceEpoch,
+          ],
+        );
+      }
     });
     runtime.stories.setActiveBranch(_story.id, created.id);
     load();
@@ -3445,9 +3662,10 @@ class StorySession {
     );
     if (audit) _assertDailyBudget(_story.settings);
 
-    // Retry reuses the stored player line, which already went through the input
-    // rules once; filtering it twice would double-apply substitution rules.
-    final String filtered = inputAlreadyFiltered ? input : _applyRegex(input, RegexStage.input);
+    // P-04: DB keeps the user's verbatim input; input rules only transform the
+    // prompt copy each compile (so retry/group follow-up on a raw stored line
+    // must apply them exactly once on that copy).
+    final String filtered = _applyRegex(input, RegexStage.input);
     // The player's line is built here but only written after the budget and
     // authorization checks pass below: a rejected request must not leave an
     // orphaned bubble that never gets a reply.
@@ -3460,7 +3678,7 @@ class StorySession {
         seq: runtime.messages.nextSeq(branch.id),
         role: MessageRole.user,
         kind: imagePaths.isEmpty ? MessageKind.text : MessageKind.image,
-        content: filtered,
+        content: input,
         imagePaths: imagePaths,
         version: branch.headVersion,
         meta: const <String, Object?>{'rawProseAvailable': true},
@@ -3480,6 +3698,10 @@ class StorySession {
 
     // A follow-up speaker turn has no player input of its own; the last player
     // message is what everyone is reacting to.
+    final DateTime macroNow = _macroClockFor(
+      '${branch.id}|$nextSeq|$filtered|${directorNote ?? ''}',
+      now,
+    );
     final String playerInput = filtered.isNotEmpty
         ? filtered
         : transcript.lastWhereOrNull((Message m) => m.role == MessageRole.user)?.content ??
@@ -3563,6 +3785,20 @@ class StorySession {
               ),
         primaryCard: cardFields,
         disabledPresetBlockIds: disabledPresetBlockIds ?? _temporaryDisabledPresetIds,
+        branchVariables: runtime.progress.variables(branch.id),
+        macroSeed: macroSeedFor(
+          _story.id,
+          branch.id,
+          nextSeq,
+          reroll: _intVal(_story.settings.extraSettings['macroSeedReroll'], 0),
+        ),
+        promptRegexRules: _story.settings.regexEnabled
+            ? runtime.regexes.forStory(_story.id)
+            : const <RegexRule>[],
+        loreRegexRules: _story.settings.regexEnabled
+            ? runtime.regexes.forStory(_story.id)
+            : const <RegexRule>[],
+        loreIgnoreProbabilityIds: _temporaryIgnoreLoreProbabilityIds,
         providerNativePrefill:
             provider.capabilities.prefixCompletion || provider.kind == ProviderKind.anthropic,
         extraSystemNotes: <String>[
@@ -3575,7 +3811,7 @@ class StorySession {
         awayCharacterIds: _story.settings.awayCharacterIds.toSet(),
         memoryDiagnostics: gathered.diagnostics,
         directorNote: directorNote,
-        now: now,
+        now: macroNow,
       ));
     }
 
@@ -3586,6 +3822,7 @@ class StorySession {
       sampling: sampling,
     );
 
+    _lastMacroSnapshot = compiled.macroSnapshot;
     final int estimate = compiled.trace.totalInputTokens;
     _assertFitsWindow(provider, estimate, sampling);
 
@@ -3634,6 +3871,7 @@ class StorySession {
       userMessage: userMessage,
       baseVersion: branch.headVersion,
       requestId: requestId ?? runtime.newId(),
+      variableMutations: compiled.macroSnapshot?.persistentMutations ?? const <MacroMutation>[],
     );
   }
 
@@ -3787,12 +4025,17 @@ class StorySession {
     return profile;
   }
 
-  String _applyRegex(String text, RegexStage stage) {
+  String _applyRegex(String text, RegexStage stage, {int? depth}) {
     if (!_story.settings.regexEnabled) return text;
     final List<RegexRule> rules = runtime.regexes.forStory(_story.id);
     if (rules.isEmpty) return text;
-    return runtime.regexPipeline.apply(rules, text, stage, storyId: _story.id).text;
+    return runtime.regexPipeline.apply(rules, text, stage, storyId: _story.id, depth: depth).text;
   }
+
+  /// Pure display-layer regex over already-stored message text. Never touches
+  /// DB rows and never affects compiler input.
+  String applyDisplayRegex(String text, {int depth = 0}) =>
+      _applyRegex(text, RegexStage.display, depth: depth);
 
   /// Explicit binding wins; otherwise fall back to a profile marked default,
   /// then to a story-scoped one, then to the only profile that exists.
@@ -3862,70 +4105,28 @@ class StorySession {
     if (main == null) return null;
 
     final Character c = main;
-    String extraStr(String key) => (c.extra[key] as String?) ?? '';
-    final String cardDesc =
-        extraStr('cardDescription').trim().isNotEmpty ? extraStr('cardDescription') : c.persona;
-    final String personality = extraStr('cardPersonality').trim().isNotEmpty
-        ? extraStr('cardPersonality')
-        : (extraStr('cardRaw').isEmpty ? c.speechStyle : '');
-
-    String depthPromptText = '';
-    int? depthPromptDepth;
-    String? depthPromptRole;
-    final Object? dp = c.extra['depthPrompt'];
-    if (dp is Map) {
-      depthPromptText = (dp['prompt'] as String?) ?? '';
-      if (dp['depth'] is num) depthPromptDepth = (dp['depth']! as num).toInt();
-      final String? r = dp['role'] as String?;
-      if (r == 'system' || r == 'user' || r == 'assistant') depthPromptRole = r;
-    } else if (dp is String) {
-      depthPromptText = dp;
-    }
-
     final String postHistoryRole = (c.extra['postHistoryRole'] as String?) ?? '';
     final int? postHistoryDepth =
         c.extra['postHistoryDepth'] is num ? (c.extra['postHistoryDepth']! as num).toInt() : null;
-    final String rawDesc = _cardRawString(c, 'description');
-    final String rawPers = _cardRawString(c, 'personality');
-    final String rawScen = _cardRawString(c, 'scenario');
-    final String rawMes = _cardRawString(c, 'mes_example');
-    final String rawSys = _cardRawString(c, 'system_prompt');
-    final String rawPost = _cardRawString(c, 'post_history_instructions');
-
     return CharacterPromptFields(
       name: c.name,
-      description: cardDesc.trim().isNotEmpty ? cardDesc : rawDesc,
-      personality: personality.trim().isNotEmpty ? personality : rawPers,
-      scenario: extraStr('scenario').trim().isNotEmpty ? extraStr('scenario') : rawScen,
-      mesExample:
-          extraStr('messageExample').trim().isNotEmpty ? extraStr('messageExample') : rawMes,
-      systemPrompt: extraStr('systemPrompt').trim().isNotEmpty ? extraStr('systemPrompt') : rawSys,
-      postHistoryInstructions: extraStr('postHistoryInstructions').trim().isNotEmpty
-          ? extraStr('postHistoryInstructions')
-          : rawPost,
-      depthPrompt: depthPromptText,
-      depthPromptDepth: depthPromptDepth,
-      depthPromptRole: depthPromptRole,
+      description: c.cardDescription,
+      personality: c.cardPersonality,
+      scenario: c.cardScenario,
+      mesExample: c.mesExampleRaw,
+      systemPrompt: c.cardSystemPrompt,
+      postHistoryInstructions: c.postHistoryInstructions,
+      depthPrompt: c.depthPromptText,
+      depthPromptDepth: c.depthPromptDepth,
+      depthPromptRole: c.depthPromptRole,
       postHistoryDepth: postHistoryDepth,
       postHistoryRole:
           postHistoryRole == 'system' || postHistoryRole == 'user' || postHistoryRole == 'assistant'
               ? postHistoryRole
               : null,
+      // Explicit opt-in only; default creator_notes never enters the prompt.
+      creatorNotes: c.injectCreatorNotes ? c.creatorNotesText : '',
     );
-  }
-
-  static String _cardRawString(Character c, String key) {
-    for (final Map<String, Object?> source in <Map<String, Object?>>[
-      c.cardJson,
-      if (c.extra['cardRaw'] is Map)
-        (c.extra['cardRaw']! as Map).map((Object? k, Object? v) => MapEntry('$k', v)),
-    ]) {
-      final Map<String, Object?> data =
-          source['data'] is Map ? _stringKeyed(source['data'] as Map) : source;
-      final Object? value = data[key];
-      if (value is String && value.isNotEmpty) return value;
-    }
-    return '';
   }
 
   /// Legacy `asterEnhanced` sessions without a preset still feed card directives
@@ -3970,8 +4171,119 @@ class StorySession {
     return notes;
   }
 
-  static Map<String, Object?> _stringKeyed(Map<Object?, Object?> raw) =>
-      raw.map((Object? k, Object? v) => MapEntry('$k', v));
+  static List<Map<String, Object?>> _macroMutationMaps(Object? raw) {
+    if (raw is! List) return const <Map<String, Object?>>[];
+    return <Map<String, Object?>>[
+      for (final Object? e in raw)
+        if (e is Map) e.map((Object? k, Object? v) => MapEntry<String, Object?>('$k', v)),
+    ];
+  }
+
+  List<MacroMutation> _turnPersistentMutations(Turn turn) {
+    Map<String, Object?> decoded;
+    try {
+      final Object? raw = jsonDecode(turn.traceJson);
+      if (raw is! Map) return const <MacroMutation>[];
+      decoded = raw.map((Object? k, Object? v) => MapEntry('$k', v));
+    } on FormatException {
+      return const <MacroMutation>[];
+    }
+    final List<MacroMutation> out = <MacroMutation>[];
+    for (final Map<String, Object?> m in _macroMutationMaps(decoded['variableMutations'])) {
+      if (m['persistent'] == false) continue;
+      out.add(MacroMutation(
+        name: '${m['name']}',
+        value: '${m['value'] ?? ''}',
+        persistent: true,
+      ));
+    }
+    return out;
+  }
+
+  /// Must be called INSIDE the turn's commit transaction. Applies persistent
+  /// setvar values, writes inverse progress_events and anchor snapshots.
+  void _applyTurnVariableMutations({
+    required Turn turn,
+    required String branchId,
+    required int replySeq,
+    required int version,
+    required DateTime now,
+  }) {
+    // Idempotency guard: one variable application per turn id, even after restart.
+    final int already = runtime.db.scalarInt(
+      'SELECT COUNT(*) FROM progress_events WHERE turn_id = ? AND kind = ?',
+      <Object?>[turn.id, 'variable'],
+    );
+    if (already > 0) return;
+
+    final Map<String, Object?> before = runtime.progress.variables(branchId);
+    // Baseline anchor at seq 0 lets swipe of the very first message restore vars.
+    final int baseSnaps = runtime.db.scalarInt(
+      'SELECT COUNT(*) FROM branch_variable_snapshots WHERE branch_id = ? AND seq_anchor = 0',
+      <Object?>[branchId],
+    );
+    if (baseSnaps == 0) {
+      runtime.db.db.execute(
+        'INSERT INTO branch_variable_snapshots(id, branch_id, seq_anchor, version_anchor, '
+        'turn_id, variables_json, created_at) VALUES(?, ?, 0, 0, NULL, ?, ?)',
+        <Object?>[runtime.newId(), branchId, jsonEncode(before), now.millisecondsSinceEpoch],
+      );
+    }
+
+    final List<MacroMutation> mutations = _turnPersistentMutations(turn);
+    final Map<String, Object?> after = Map<String, Object?>.of(before);
+    final Set<String> touched = <String>{};
+    for (final MacroMutation m in mutations) {
+      after[m.name] = m.value;
+      touched.add(m.name);
+    }
+    final Map<String, Object?> changedAfter = <String, Object?>{};
+    final Map<String, Object?> oldValues = <String, Object?>{};
+    final List<String> removeNames = <String>[];
+    for (final String name in touched) {
+      final Object? newVal = after[name];
+      if (!before.containsKey(name) || before[name] != newVal) {
+        changedAfter[name] = newVal;
+        if (before.containsKey(name)) {
+          oldValues[name] = before[name];
+        } else {
+          removeNames.add(name);
+        }
+      }
+    }
+    runtime.progress.writeVariables(branchId, after, now);
+    if (mutations.isNotEmpty) {
+      runtime.progress.recordEvent(
+        id: runtime.newId(),
+        storyId: _story.id,
+        branchId: branchId,
+        seqAnchor: replySeq,
+        versionAnchor: version,
+        turnId: turn.id,
+        kind: 'variable',
+        payload: <String, Object?>{'values': changedAfter},
+        inverse: <String, Object?>{
+          'set': oldValues,
+          'remove': removeNames,
+          'values': oldValues,
+        },
+        createdAt: now,
+      );
+    }
+    runtime.progress.saveVariableSnapshot(
+      id: runtime.newId(),
+      branchId: branchId,
+      seqAnchor: replySeq,
+      versionAnchor: version,
+      turnId: turn.id,
+      createdAt: now,
+    );
+  }
+
+  static int _intVal(Object? v, [int fallback = 0]) {
+    if (v is num) return v.toInt();
+    return int.tryParse('${v ?? ''}') ?? fallback;
+  }
 }
 
 class MessageEditImpact {
@@ -4015,6 +4327,7 @@ class _Prepared {
     required this.baseVersion,
     required this.requestId,
     this.utilityProvider,
+    this.variableMutations = const <MacroMutation>[],
   });
 
   final CompiledPrompt prompt;
@@ -4027,6 +4340,7 @@ class _Prepared {
   final Message? userMessage;
   final int baseVersion;
   final String requestId;
+  final List<MacroMutation> variableMutations;
 }
 
 class _CommitResult {

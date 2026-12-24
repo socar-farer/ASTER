@@ -318,7 +318,8 @@ void main() {
           p.items.firstWhere((CompiledPromptItem e) => e.source == 'lore:前置词条');
       expect(beforeLoreItem.label, '前置词条');
       expect(beforeLoreItem.kind, 'lore');
-      expect(beforeLoreItem.protectedBlock, isFalse);
+      // P-05: constant lore is protected from silent budget eviction.
+      expect(beforeLoreItem.protectedBlock, isTrue);
 
       // charDescription / charPersonality / scenario / dialogueExamples / personaDescription。
       expect(itemById(p, 'charDescription').text, contains('CARD_DESC完整内容'));
@@ -755,7 +756,9 @@ void main() {
             worldId: 'w1',
             title: '大词条$i',
             content: 'LORE_BULKY_BODY_$i ${List<String>.filled(200, '冗长世界设定文字。').join()}',
-            constant: true,
+            // Non-constant edge lore is what budget pressure drops first; constant
+            // lore is protected under P-05 and covered by dedicated tests.
+            constant: false,
             priority: 2,
             position: kLorePosBeforeChar,
           ),

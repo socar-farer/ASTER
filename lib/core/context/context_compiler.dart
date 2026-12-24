@@ -13,6 +13,7 @@ import '../domain/style.dart';
 import '../domain/world.dart';
 import 'cast_dossier.dart';
 import 'character_state.dart';
+import '../text/regex_pipeline.dart';
 import '../text/token_estimator.dart';
 import 'lorebook.dart';
 import 'macros.dart';
@@ -312,6 +313,9 @@ class GenerationTrace {
     this.prefixHash = '',
     this.cacheableTokens = 0,
     this.volatileTokens = 0,
+    this.loreTargetBudget = 0,
+    this.loreUsedTokens = 0,
+    this.loreProtectedTokens = 0,
   });
 
   final int budgetTokens;
@@ -327,6 +331,11 @@ class GenerationTrace {
   /// (volatile: transcript, tail summaries, player line, director note).
   final int cacheableTokens;
   final int volatileTokens;
+
+  /// P-05 soft target budget for lorebook and actual kept/protected totals.
+  final int loreTargetBudget;
+  final int loreUsedTokens;
+  final int loreProtectedTokens;
 
   int tokensFor(BlockDecision d) => entries
       .where((TraceEntry e) => e.decision == d)
@@ -345,6 +354,9 @@ class GenerationTrace {
         if (prefixHash.isNotEmpty) 'prefixHash': prefixHash,
         'cacheableTokens': cacheableTokens,
         'volatileTokens': volatileTokens,
+        if (loreTargetBudget > 0) 'loreTargetBudget': loreTargetBudget,
+        if (loreUsedTokens > 0) 'loreUsedTokens': loreUsedTokens,
+        if (loreProtectedTokens > 0) 'loreProtectedTokens': loreProtectedTokens,
         'entries': entries.map((TraceEntry e) => e.toJson()).toList(),
         'warnings': warnings,
       };
@@ -375,6 +387,9 @@ class GenerationTrace {
       prefixHash: (j['prefixHash'] ?? '').toString(),
       cacheableTokens: (j['cacheableTokens'] as num?)?.toInt() ?? 0,
       volatileTokens: (j['volatileTokens'] as num?)?.toInt() ?? 0,
+      loreTargetBudget: (j['loreTargetBudget'] as num?)?.toInt() ?? 0,
+      loreUsedTokens: (j['loreUsedTokens'] as num?)?.toInt() ?? 0,
+      loreProtectedTokens: (j['loreProtectedTokens'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -387,6 +402,9 @@ class GenerationTrace {
         prefixHash: prefixHash,
         cacheableTokens: cacheableTokens,
         volatileTokens: volatileTokens,
+        loreTargetBudget: loreTargetBudget,
+        loreUsedTokens: loreUsedTokens,
+        loreProtectedTokens: loreProtectedTokens,
       );
 
   /// Human-readable summary for the "why was this sent?" panel.
@@ -433,6 +451,11 @@ class CompiledPromptItem {
     this.messageId,
     this.seq,
     this.name,
+    this.beforeText,
+    this.regexHitCount = 0,
+    this.regexRuleCount = 0,
+    this.loreEntryId,
+    this.reasonDetail,
   });
 
   final String identifier;
@@ -452,6 +475,13 @@ class CompiledPromptItem {
   final String? messageId;
   final int? seq;
   final String? name;
+
+  /// Pre-regex/pre-filter text for the prompt panel before/after comparison.
+  final String? beforeText;
+  final int regexHitCount;
+  final int regexRuleCount;
+  final String? loreEntryId;
+  final String? reasonDetail;
 
   PromptMessage toMessage() => PromptMessage(role, text, name: name);
 
@@ -473,6 +503,11 @@ class CompiledPromptItem {
         if (messageId != null) 'messageId': messageId,
         if (seq != null) 'seq': seq,
         if (name != null) 'name': name,
+        if (beforeText != null) 'beforeText': beforeText,
+        if (regexHitCount > 0) 'regexHitCount': regexHitCount,
+        if (regexRuleCount > 0) 'regexRuleCount': regexRuleCount,
+        if (loreEntryId != null) 'loreEntryId': loreEntryId,
+        if (reasonDetail != null) 'reasonDetail': reasonDetail,
       };
 
   static CompiledPromptItem fromJson(Map<String, Object?> j) => CompiledPromptItem(
@@ -496,6 +531,11 @@ class CompiledPromptItem {
         messageId: j['messageId']?.toString(),
         seq: (j['seq'] as num?)?.toInt(),
         name: j['name']?.toString(),
+        beforeText: j['beforeText']?.toString(),
+        regexHitCount: (j['regexHitCount'] as num?)?.toInt() ?? 0,
+        regexRuleCount: (j['regexRuleCount'] as num?)?.toInt() ?? 0,
+        loreEntryId: j['loreEntryId']?.toString(),
+        reasonDetail: j['reasonDetail']?.toString(),
       );
 }
 
@@ -516,6 +556,7 @@ class CharacterPromptFields {
     this.depthPromptRole,
     this.postHistoryDepth,
     this.postHistoryRole,
+    this.creatorNotes = '',
   });
   final String name;
   final String description;
@@ -529,6 +570,10 @@ class CharacterPromptFields {
   final String? depthPromptRole;
   final int? postHistoryDepth;
   final String? postHistoryRole;
+
+  /// Opt-in only: session passes creator_notes here ONLY when the user enabled
+  /// 「将作者说明作为提示注入」 (defaults to empty so it never leaks).
+  final String creatorNotes;
 }
 
 /// A structured system note contributed by a plugin (or a feature with plugin
@@ -610,7 +655,22 @@ class CompileRequest {
     this.disabledPresetBlockIds = const <String>{},
     this.disabledBlockSources = const <String>{},
     this.providerNativePrefill = false,
+    this.branchVariables = const <String, Object?>{},
+    this.macroSeed = 0,
+    this.isGroupChat = false,
+    this.loreIgnoreProbabilityIds = const <String>{},
+    this.loreIgnoreAllProbability = false,
+    this.promptRegexRules = const <RegexRule>[],
+    this.loreRegexRules = const <RegexRule>[],
   });
+
+  final Map<String, Object?> branchVariables;
+  final int macroSeed;
+  final bool isGroupChat;
+  final Set<String> loreIgnoreProbabilityIds;
+  final bool loreIgnoreAllProbability;
+  final List<RegexRule> promptRegexRules;
+  final List<RegexRule> loreRegexRules;
 
   /// Resolved preset prompt-order plan. Non-null switches the compiler to the
   /// structured (`prompt_order` + marker anchors + depth pool) assembly path.
@@ -696,6 +756,7 @@ class CompiledPrompt {
     this.missingMarkers = const <String>[],
     this.prefillText = '',
     this.prefillMapped = false,
+    this.macroSnapshot,
   });
 
   final List<PromptMessage> messages;
@@ -707,6 +768,7 @@ class CompiledPrompt {
   final List<String> missingMarkers;
   final String prefillText;
   final bool prefillMapped;
+  final MacroSnapshot? macroSnapshot;
 
   /// Revision the model was told about, so a patch built on a different revision
   /// can be rejected rather than applied to a state the model never saw.
@@ -746,8 +808,13 @@ class ContextCompiler {
   final TokenEstimator _estimator;
 
   CompiledPrompt compile(CompileRequest req) {
+    final MacroRuntimeState macroState = MacroRuntimeState(
+      initialVariables: req.branchVariables,
+      seed: req.macroSeed,
+      now: req.now ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+    );
     if (req.presetPlan != null || req.settings.promptMode == PromptMode.tavernCompat) {
-      return _compileStructured(req);
+      return _compileStructured(req, macroState);
     }
     final int budget = req.settings.maxContextTokens;
     final int reserved = req.settings.reservedOutputTokens;
@@ -758,8 +825,8 @@ class ContextCompiler {
 
     // Static text gets identity macros; time/date stay unresolved here on
     // purpose so the cacheable prefix cannot drift between turns.
-    final MacroContext prefixCtx = _macroContext(req, withTime: false);
-    final MacroContext tailCtx = _macroContext(req, withTime: true);
+    final MacroContext prefixCtx = _macroContext(req, withTime: false, state: macroState);
+    final MacroContext tailCtx = _macroContext(req, withTime: true, state: macroState);
 
     final String inputText = applyMacros(req.playerInput, tailCtx).trim();
     final String noteText = applyMacros(req.directorNote ?? '', tailCtx).trim();
@@ -1101,6 +1168,7 @@ class ContextCompiler {
       ),
       stateRevision: req.state.revision,
       items: _legacyItems(messages, entries, inputText),
+      macroSnapshot: macroState.toSnapshot(),
     );
   }
 
@@ -1270,7 +1338,8 @@ class ContextCompiler {
 
   // --------------------------------------------------------------- macro ctx
 
-  MacroContext _macroContext(CompileRequest req, {required bool withTime}) {
+  MacroContext _macroContext(CompileRequest req,
+      {required bool withTime, MacroRuntimeState? state}) {
     final Character? speaker = req.activeSpeaker;
     String charName = speaker?.name.trim() ?? '';
     if (charName.isEmpty && req.primaryCard != null) {
@@ -1294,6 +1363,22 @@ class ContextCompiler {
       persona: personaDesc.isEmpty ? (personaName.isEmpty ? '玩家' : personaName) : personaDesc,
       time: now == null ? null : _hhmm(now),
       date: now == null ? null : _ymd(now),
+      weekday: now == null
+          ? null
+          : <String>[
+              'Monday',
+              'Tuesday',
+              'Wednesday',
+              'Thursday',
+              'Friday',
+              'Saturday',
+              'Sunday'
+            ][now.weekday - 1],
+      seed: req.macroSeed,
+      now: now,
+      state: state,
+      isGroup: req.isGroupChat,
+      explicitSpeaker: req.activeSpeaker != null,
     );
   }
 
@@ -1546,6 +1631,8 @@ class ContextCompiler {
       scanDepth: req.settings.lorebookScanDepth,
       seedSeq: _seedSeq(req),
       extraText: extra.toString(),
+      ignoreProbabilityIds: req.loreIgnoreProbabilityIds,
+      ignoreAllProbability: req.loreIgnoreAllProbability,
     );
   }
 
@@ -2093,7 +2180,7 @@ $revisionLine
   ///   Depth items anchor into that complete base chat sequence at
   ///   `max(0, chatLen - depth)` (clamped to 0 = chat front when depth exceeds
   ///   history length), ordered by ascending `injectionOrder` at equal depth.
-  CompiledPrompt _compileStructured(CompileRequest req) {
+  CompiledPrompt _compileStructured(CompileRequest req, [MacroRuntimeState? sharedMacroState]) {
     final StorySettings s = req.settings;
     final int budget = s.maxContextTokens;
     final int reserved = s.reservedOutputTokens;
@@ -2104,13 +2191,87 @@ $revisionLine
 
     final List<String> warnings = <String>[];
     final List<TraceEntry> entries = <TraceEntry>[];
-    final MacroContext prefixCtx = _macroContext(req, withTime: false);
-    final MacroContext tailCtx = _macroContext(req, withTime: true);
+    final MacroRuntimeState macroState = sharedMacroState ??
+        MacroRuntimeState(
+          initialVariables: req.branchVariables,
+          seed: req.macroSeed,
+          now: req.now ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        );
+    final MacroContext prefixCtx = _macroContext(req, withTime: false, state: macroState);
+    final MacroContext tailCtx = _macroContext(req, withTime: true, state: macroState);
 
-    String cleanMacro(String raw, MacroContext ctx) => applyMacros(raw, ctx).trim();
+    String cleanMacro(String raw, MacroContext ctx, [String blockLabel = '']) =>
+        applyMacrosDetailed(raw, ctx, block: blockLabel).text.trim();
 
-    final String inputText = cleanMacro(req.playerInput, tailCtx);
-    final String noteText = cleanMacro(req.directorNote ?? '', tailCtx);
+    // Prompt regex rules run ONLY on compile copies (never DB content).
+    const RegexPipeline regexPipeline = RegexPipeline();
+    final Map<String, String> regexMacroMap = <String, String>{
+      'char': prefixCtx.char,
+      'user': prefixCtx.user,
+      'world': prefixCtx.world,
+      'persona': prefixCtx.persona,
+    };
+    final List<RegexRule> explicitPromptRegex = req.promptRegexRules
+        .where((RegexRule r) =>
+            r.enabled &&
+            r.isExecutable &&
+            r.placement.trim().isNotEmpty &&
+            r.executionStage == RegexStage.prompt)
+        .toList(growable: false);
+    final List<RegexRule> legacyOutputRegex = req.promptRegexRules
+        .where((RegexRule r) =>
+            r.enabled &&
+            r.isExecutable &&
+            r.placement.trim().isEmpty &&
+            r.stage == RegexStage.output &&
+            !r.promptOnly)
+        .toList(growable: false);
+    ({String text, int hits, int ruleCount}) applyPromptRegex(String input, int depth,
+        {bool isEdited = false}) {
+      String cur = input;
+      int hits = 0;
+      final Set<String> hitIds = <String>{};
+      for (final (List<RegexRule> list, RegexStage stage) in <(List<RegexRule>, RegexStage)>[
+        (explicitPromptRegex, RegexStage.prompt),
+        (legacyOutputRegex, RegexStage.output),
+      ]) {
+        if (list.isEmpty) continue;
+        final List<RegexRule> filtered =
+            isEdited ? list.where((RegexRule r) => r.runOnEdit).toList(growable: false) : list;
+        if (filtered.isEmpty) continue;
+        final RegexApplication res = regexPipeline.apply(
+          filtered,
+          cur,
+          stage,
+          storyId: req.story.id,
+          depth: depth,
+          macroValues: regexMacroMap,
+        );
+        cur = res.text;
+        for (final RegexHit h in res.hits) {
+          hits += h.count;
+          hitIds.add(h.ruleId);
+        }
+        for (final MapEntry<String, String> f in res.failures.entries) {
+          if (res.timedOutIds.contains(f.key)) {
+            final String msg = '正则超时已跳过 (${f.key})';
+            if (!warnings.contains(msg)) warnings.add(msg);
+          }
+        }
+      }
+      return (text: cur, hits: hits, ruleCount: hitIds.length);
+    }
+
+    final Map<_StructuredCandidate, ({String before, int hits, int rules})> regexMeta =
+        <_StructuredCandidate, ({String before, int hits, int rules})>{};
+    final Map<_StructuredCandidate, String> loreIdByCandidate = <_StructuredCandidate, String>{};
+    final Map<_StructuredCandidate, String> detailByCandidate = <_StructuredCandidate, String>{};
+
+    final String inputMacroText = cleanMacro(req.playerInput, tailCtx, 'playerInput');
+    final ({String text, int hits, int ruleCount}) inputRegexResult =
+        applyPromptRegex(inputMacroText, 0);
+    final String inputText = inputRegexResult.text;
+    final String noteText = cleanMacro(req.directorNote ?? '', tailCtx, 'directorNote');
     final String oocText = noteText.isEmpty ? '' : '【OOC】$noteText';
 
     int seqCounter = 0;
@@ -2143,6 +2304,7 @@ $revisionLine
       bool temporarilyDisabled = false,
       String? rawText,
       String? markerSlotKey,
+      String? loreEntryId,
     }) {
       final _StructuredCandidate c = _StructuredCandidate(
         identifier: identifier,
@@ -2174,6 +2336,7 @@ $revisionLine
         markerSlotKey: markerSlotKey,
       );
       allCandidates.add(c);
+      if (loreEntryId != null) loreIdByCandidate[c] = loreEntryId;
       return c;
     }
 
@@ -2194,6 +2357,33 @@ $revisionLine
         reason: skip.reason,
         candidateKind: 'lore',
       ));
+      LoreEntry? sourceEntry;
+      for (final LoreEntry e in req.lore) {
+        if (e.id == skip.id) {
+          sourceEntry = e;
+          break;
+        }
+      }
+      final _StructuredCandidate skipCandidate = make(
+        identifier: 'lore.${skip.id}',
+        label: skip.title,
+        source: 'lore.scan:${skip.title}',
+        kind: 'lore',
+        role: _validRole(sourceEntry?.injectionRole ?? 'system'),
+        text: '',
+        rawText: sourceEntry?.content ?? '',
+        section: ContextSection.lorebook,
+        budgetPriority: 99,
+        preDecision: BlockDecision.dropped,
+        preReason: skip.reason,
+        candidateKind: 'lore',
+        loreEntryId: skip.id,
+        traceNote: skip.reason,
+      );
+      if (skip.roll != null || skip.probability != null) {
+        detailByCandidate[skipCandidate] =
+            'roll=${skip.roll ?? '—'} / threshold=${skip.probability ?? '—'}';
+      }
     }
 
     // Marker presence / first marker metadata / disabled marker slots.
@@ -2226,8 +2416,20 @@ $revisionLine
     }) {
       final List<_StructuredCandidate> out = <_StructuredCandidate>[];
       for (final LoreEntry e in list) {
-        final String text = cleanMacro('[${e.title}]\n${e.content}', ctx);
         final int? d = atDepth ? (fixedDepth ?? (e.depth < 0 ? 0 : e.depth)) : null;
+        String loreBody = e.content;
+        if (req.loreRegexRules.isNotEmpty) {
+          final List<RegexRule> worldRules = req.loreRegexRules
+              .where((RegexRule r) => r.enabled && r.isExecutable)
+              .toList(growable: false);
+          if (worldRules.isNotEmpty) {
+            loreBody = regexPipeline
+                .apply(worldRules, loreBody, RegexStage.worldInfo,
+                    storyId: req.story.id, depth: d ?? 0, macroValues: regexMacroMap)
+                .text;
+          }
+        }
+        final String text = cleanMacro('[${e.title}]\n$loreBody', ctx, 'lore:${e.title}');
         out.add(make(
           identifier: e.id.trim().isEmpty ? 'lore.${e.title}' : 'lore.${e.id}',
           label: e.title,
@@ -2236,9 +2438,12 @@ $revisionLine
           role: _validRole(e.injectionRole),
           text: text,
           section: ContextSection.lorebook,
-          budgetPriority: e.constant ? 32 : 50 - e.priority.clamp(0, 10),
-          protectedBlock: e.budgetProtected,
+          budgetPriority: (e.constant || e.budgetProtected) ? 8 : 50 - e.priority.clamp(0, 10),
+          // P-05: constant and budget_protected lore never fall under the hard
+          // 20% lore cap; loreBudgetRatio is only a soft target for other lore.
+          protectedBlock: e.budgetProtected || e.constant,
           budgetGroup: 'lore',
+          loreEntryId: e.id,
           candidateKind: 'lore',
           atDepth: d != null,
           depth: d,
@@ -2327,21 +2532,15 @@ $revisionLine
       ctx: prefixCtx,
       slotKey: 'worldInfoAfter',
     );
-    groups['dialogueExamples'] = <_StructuredCandidate>[
-      if (cardMes.isNotEmpty)
-        make(
-          identifier: 'dialogueExamples',
-          label: markerLabel('dialogueExamples'),
-          source: 'card.mesExample',
-          kind: 'character',
-          role: markerRole('dialogueExamples'),
-          text: cardMes,
-          section: ContextSection.worldFacts,
-          budgetPriority: 19,
-          protectedBlock: true,
-          markerSlotKey: 'dialogueExamples',
-        ),
-    ];
+    groups['dialogueExamples'] = _buildDialogueExampleCandidates(
+      rawMesExample: card?.mesExample ?? '',
+      ctx: prefixCtx,
+      cleanMacro: cleanMacro,
+      req: req,
+      make: make,
+      label: markerLabel('dialogueExamples'),
+      role: markerRole('dialogueExamples'),
+    );
     groups['personaDescription'] = <_StructuredCandidate>[
       if (personaDesc.isNotEmpty)
         make(
@@ -2373,6 +2572,22 @@ $revisionLine
         budgetPriority: 5,
         protectedBlock: true,
         traceNote: 'cardSystemPromptMode=${s.cardSystemPromptMode}',
+      ));
+    }
+    // Opt-in author notes (already filtered by session flag): named optional
+    // slot right after cardSystemPrompt, never on by default.
+    final String cardCreatorNotes = cleanMacro(card?.creatorNotes ?? '', tailCtx, 'creatorNotes');
+    if (cardCreatorNotes.isNotEmpty) {
+      afterMainList.add(make(
+        identifier: 'creatorNotes',
+        label: 'creator_notes',
+        source: 'card.creatorNotes',
+        kind: 'character',
+        role: 'system',
+        text: cardCreatorNotes,
+        section: ContextSection.character,
+        budgetPriority: 40,
+        traceNote: 'opt-in creator_notes injection',
       ));
     }
     if (isAster) {
@@ -2981,6 +3196,13 @@ $revisionLine
             name: _userName(req),
           )
         : null;
+    if (playerCandidate != null && (inputRegexResult.hits > 0 || inputText != inputMacroText)) {
+      regexMeta[playerCandidate] = (
+        before: inputMacroText,
+        hits: inputRegexResult.hits,
+        rules: inputRegexResult.ruleCount,
+      );
+    }
     final _StructuredCandidate? directorCandidate = oocText.isNotEmpty
         ? make(
             identifier: 'directorNote',
@@ -2996,24 +3218,36 @@ $revisionLine
         : null;
 
     final List<_StructuredCandidate> transcriptCandidates = <_StructuredCandidate>[];
-    for (final Message m in req.transcript) {
-      if (!m.includeInPrompt || m.deleted) continue;
+    final List<Message> cleanTranscript = <Message>[
+      for (final Message m in req.transcript)
+        if (m.includeInPrompt && !m.deleted && cleanNaturalProse(m.content).isNotEmpty) m,
+    ];
+    final int chatLenForDepth = cleanTranscript.length + (inputText.isNotEmpty ? 1 : 0);
+    for (int ti = 0; ti < cleanTranscript.length; ti += 1) {
+      final Message m = cleanTranscript[ti];
       final String clean = cleanNaturalProse(m.content);
-      if (clean.isEmpty) continue;
-      final _Piece piece = _Piece.of(m, req, clean);
-      transcriptCandidates.add(make(
+      final int logicalDepth = chatLenForDepth - 1 - ti;
+      final ({String text, int hits, int ruleCount}) rRes =
+          applyPromptRegex(clean, logicalDepth, isEdited: m.edited);
+      final _Piece piece = _Piece.of(m, req, rRes.text);
+      final _StructuredCandidate tc = make(
         identifier: m.id.isNotEmpty ? m.id : 'msg.${m.seq}',
         label: '#${m.seq}',
         source: 'msg.${m.seq}',
         kind: 'history',
         role: piece.role,
-        text: clean,
+        text: rRes.text,
         section: ContextSection.transcript,
         budgetPriority: 50,
         name: piece.name,
         messageId: m.id,
         seq: m.seq,
-      ));
+        traceNote: rRes.ruleCount > 0 ? 'prompt_regex_rules=${rRes.ruleCount}' : null,
+      );
+      if (rRes.hits > 0 || rRes.text != clean) {
+        regexMeta[tc] = (before: clean, hits: rRes.hits, rules: rRes.ruleCount);
+      }
+      transcriptCandidates.add(tc);
     }
 
     final List<_StructuredCandidate> unlistedCandidates = <_StructuredCandidate>[
@@ -3398,6 +3632,11 @@ $revisionLine
         messageId: c.messageId,
         seq: c.seq,
         name: c.name,
+        beforeText: regexMeta[c]?.before,
+        regexHitCount: regexMeta[c]?.hits ?? 0,
+        regexRuleCount: regexMeta[c]?.rules ?? 0,
+        loreEntryId: loreIdByCandidate[c],
+        reasonDetail: detailByCandidate[c],
       ));
       entries.add(TraceEntry(
         section: c.section,
@@ -3546,6 +3785,23 @@ $revisionLine
       warnings.add('context is nearly full: $totalTokens / $limit tokens');
     }
 
+    int loreUsed = 0;
+    int loreProtectedSum = 0;
+    for (final CompiledPromptItem item in orderedItems) {
+      if (item.kind != 'lore') continue;
+      if (item.decision != BlockDecision.kept && item.decision != BlockDecision.trimmed) {
+        continue;
+      }
+      loreUsed += item.tokens;
+      if (item.protectedBlock) loreProtectedSum += item.tokens;
+    }
+    final int loreTarget = categoryCaps['lore'] ?? 0;
+    if (loreTarget > 0 && loreUsed > loreTarget) {
+      warnings.add(
+        '世界书目标预算 $loreTarget / 实际使用 $loreUsed（含保护条目 $loreProtectedSum），已优先保留关键条目',
+      );
+    }
+
     return CompiledPrompt(
       messages: messages,
       trace: GenerationTrace(
@@ -3558,13 +3814,131 @@ $revisionLine
             : sha256.convert(utf8.encode(prefixText)).toString().substring(0, 16),
         cacheableTokens: cacheableTokens,
         volatileTokens: math.max(0, totalTokens - cacheableTokens),
+        loreTargetBudget: loreTarget,
+        loreUsedTokens: loreUsed,
+        loreProtectedTokens: loreProtectedSum,
       ),
       stateRevision: req.state.revision,
       items: orderedItems,
       missingMarkers: missingMarkers,
       prefillText: prefillText,
       prefillMapped: prefillMapped,
+      macroSnapshot: macroState.toSnapshot(),
     );
+  }
+
+  /// P-06: split `mes_example` on `<START>` into complete multi-turn example
+  /// blocks. Core top-3 relevant blocks travel in the protected main example
+  /// candidate; remaining whole blocks compete as separate non-trimmable units.
+  List<_StructuredCandidate> _buildDialogueExampleCandidates({
+    required String rawMesExample,
+    required MacroContext ctx,
+    required String Function(String, MacroContext, [String]) cleanMacro,
+    required CompileRequest req,
+    required _StructuredCandidate Function({
+      required String identifier,
+      required String label,
+      required String source,
+      required String kind,
+      required String role,
+      required String text,
+      required ContextSection section,
+      required int budgetPriority,
+      String? name,
+      String? messageId,
+      int? seq,
+      bool protectedBlock,
+      String? budgetGroup,
+      String? pluginId,
+      String? candidateKind,
+      bool atDepth,
+      int? depth,
+      int? injectionOrder,
+      String? compactText,
+      bool trimOnBudget,
+      String? traceNote,
+      BlockDecision? preDecision,
+      String? preReason,
+      bool temporarilyDisabled,
+      String? rawText,
+      String? markerSlotKey,
+      String? loreEntryId,
+    }) make,
+    required String label,
+    required String role,
+  }) {
+    final List<String> parts = rawMesExample
+        .split(RegExp(r'<START>', caseSensitive: false))
+        .map((String s) => s.trim())
+        .where((String s) => s.isNotEmpty)
+        .toList(growable: false);
+    if (parts.isEmpty) return const <_StructuredCandidate>[];
+
+    final String contextText =
+        '${req.playerInput}\n${req.transcript.reversed.take(4).map((Message m) => m.content).join('\n')}';
+    final Set<String> terms = <String>{};
+    for (final RegExpMatch m in RegExp(r'[A-Za-z0-9]{2,}').allMatches(contextText)) {
+      terms.add(m.group(0)!.toLowerCase());
+    }
+    for (final RegExpMatch m in RegExp(r'[\u4e00-\u9fa5]{2,}').allMatches(contextText)) {
+      final String run = m.group(0)!;
+      for (int i = 0; i + 2 <= run.length && i < 60; i += 1) {
+        terms.add(run.substring(i, i + 2));
+      }
+    }
+    final List<int> indices = List<int>.generate(parts.length, (int i) => i);
+    int scoreOf(int idx) {
+      final String lower = parts[idx].toLowerCase();
+      int score = 0;
+      for (final String t in terms) {
+        if (lower.contains(t)) score += 1;
+      }
+      return score;
+    }
+
+    indices.sort((int a, int b) {
+      final int byScore = scoreOf(b).compareTo(scoreOf(a));
+      return byScore != 0 ? byScore : a.compareTo(b);
+    });
+    final List<int> coreIdx = indices.take(3).toList()..sort();
+    final List<int> extraIdx = indices.skip(3).toList();
+    final bool hasLeadingStart = rawMesExample.trimLeft().toLowerCase().startsWith('<start>');
+    final String leadingTag = hasLeadingStart ? '<START>\n' : '';
+
+    final List<_StructuredCandidate> out = <_StructuredCandidate>[
+      if (coreIdx.isNotEmpty)
+        make(
+          identifier: 'dialogueExamples',
+          label: label,
+          source: 'card.mesExample',
+          kind: 'character',
+          role: role,
+          text: leadingTag +
+              coreIdx
+                  .map((int i) => cleanMacro(parts[i], ctx, 'mesExample_$i'))
+                  .join('\n<START>\n'),
+          section: ContextSection.worldFacts,
+          budgetPriority: 19,
+          protectedBlock: true,
+          traceNote: 'mes_example top-${coreIdx.length} complete blocks (relevance-ranked)',
+          markerSlotKey: 'dialogueExamples',
+        ),
+      for (int n = 0; n < extraIdx.length; n += 1)
+        make(
+          identifier: 'dialogueExamplesExtra_${extraIdx[n]}',
+          label: '$label #${extraIdx[n] + 1}',
+          source: 'card.mesExample',
+          kind: 'character',
+          role: role,
+          text: cleanMacro(parts[extraIdx[n]], ctx, 'mesExample_${extraIdx[n]}'),
+          section: ContextSection.worldFacts,
+          budgetPriority: 28 + n,
+          protectedBlock: false,
+          trimOnBudget: false,
+          traceNote: 'whole example block; never half-trimmed',
+        ),
+    ];
+    return out;
   }
 
   static bool chatAfterPlanIndex(PresetPromptPlan plan, int pIdx) {

@@ -345,8 +345,43 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
 
     String worldId;
     String? storyTitle;
+    String personaId;
+    final Persona? sourcePersona = decision.existingPersonaId == null
+        ? null
+        : runtime.worlds.personaById(decision.existingPersonaId!);
+
+    Persona writeResolvedPersona(String targetWorldId) {
+      if (sourcePersona != null && sourcePersona.worldId == targetWorldId) {
+        return sourcePersona;
+      }
+      final Persona created = Persona(
+        id: runtime.newId(),
+        worldId: targetWorldId,
+        // Never copy card.description into the player persona by default.
+        name: sourcePersona?.name.trim().isNotEmpty == true
+            ? sourcePersona!.name
+            : (decision.newPersonaName.trim().isNotEmpty
+                ? decision.newPersonaName.trim()
+                : s['importM3.defaultPersonaName']),
+        description:
+            sourcePersona != null ? sourcePersona.description : decision.newPersonaDescription,
+        appearance: sourcePersona?.appearance ?? '',
+        speechStyle: sourcePersona?.speechStyle ?? '',
+        pronouns: sourcePersona?.pronouns ?? '',
+      );
+      runtime.worlds.upsertPersona(created);
+      return created;
+    }
+
     if (decision.worldId != null) {
       worldId = decision.worldId!;
+      personaId = writeResolvedPersona(worldId).id;
+      if (decision.writeScenarioToWorldSetting && card.scenario.trim().isNotEmpty) {
+        final World? targetWorld = runtime.worlds.byId(worldId);
+        if (targetWorld != null) {
+          runtime.worlds.upsert(targetWorld.copyWith(setting: card.scenario.trim()));
+        }
+      }
     } else {
       worldId = runtime.newId();
       runtime.worlds.upsert(
@@ -354,7 +389,7 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
           id: worldId,
           title: name,
           premise: _excerpt(card.description.isNotEmpty ? card.description : card.scenario, 200),
-          setting: _excerpt(card.scenario, 400),
+          setting: decision.writeScenarioToWorldSetting ? _excerpt(card.scenario, 400) : '',
           rules: '',
           tone: '',
           createdAt: now,
@@ -362,26 +397,7 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
           extra: <String, Object?>{'importedFrom': item.fileName},
         ),
       );
-      final String personaId = runtime.newId();
-      runtime.worlds.upsertPersona(
-        Persona(
-          id: personaId,
-          worldId: worldId,
-          name: s['import.personaName'],
-          description: _excerpt(card.description, 120),
-        ),
-      );
-      storyTitle = _createStory(
-        runtime: runtime,
-        worldId: worldId,
-        personaId: personaId,
-        card: card,
-        title: name,
-        useAlternates: decision.useAlternateGreetings,
-        now: now,
-        fileName: item.fileName,
-        promptMode: _promptMode,
-      );
+      personaId = writeResolvedPersona(worldId).id;
     }
 
     final List<Character> cast = runtime.worlds.characters(worldId, includeArchived: true);
@@ -424,11 +440,11 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
         name: name,
         role: asterRole,
         persona: card.description.trim(),
-        speechStyle: asterSpeech.isNotEmpty
-            ? asterSpeech
-            : (card.personality.trim().isEmpty ? '' : _excerpt(card.personality, 240)),
+        // Personality and creator_notes have their own fields now; never stuff
+        // them into speechStyle / background where Aster would inject them.
+        speechStyle: asterSpeech,
         appearance: asterAppearance,
-        background: asterBackground.isNotEmpty ? asterBackground : _excerpt(card.creatorNotes, 400),
+        background: asterBackground,
         goals: asterList('goals'),
         forbidden: asterList('forbidden'),
         avatarPath: avatarPath,
@@ -439,7 +455,9 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
         identityId: asterIdentity.isEmpty ? null : asterIdentity,
         speechExamples:
             asterExamples.isNotEmpty ? asterExamples : splitSpeechExamples(card.messageExample),
+        cardJson: card.raw,
         extra: <String, Object?>{
+          'injectCreatorNotes': decision.injectCreatorNotes,
           if (card.nickname != null) 'nickname': card.nickname,
           if (card.talkativeness != null) 'talkativeness': card.talkativeness,
           if (card.fav) 'fav': true,
@@ -460,7 +478,7 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
           if (card.scenario.trim().isNotEmpty) 'scenario': card.scenario.trim(),
           if (card.description.trim().isNotEmpty) 'cardDescription': card.description.trim(),
           if (card.personality.trim().isNotEmpty) 'cardPersonality': card.personality.trim(),
-          if (card.messageExample.trim().isNotEmpty) 'messageExample': card.messageExample.trim(),
+          if (card.messageExample.isNotEmpty) 'messageExample': card.messageExample,
           if (card.firstMessage.trim().isNotEmpty) 'firstMessage': card.firstMessage.trim(),
           if (card.alternateGreetings.isNotEmpty) 'alternateGreetings': card.alternateGreetings,
           if (card.createDate != null) 'createDate': card.createDate,
@@ -508,7 +526,36 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
             characterId: characterId,
           ).written;
 
+    // Keep existing-world imports character-only (historical wizard contract);
+    // new-world card imports create a story anchored to the imported character.
+    if (decision.worldId == null) {
+      storyTitle = _createStory(
+        runtime: runtime,
+        worldId: worldId,
+        personaId: personaId,
+        card: card,
+        title: name,
+        useAlternates: decision.useAlternateGreetings,
+        now: now,
+        fileName: item.fileName,
+        promptMode: _promptMode,
+        characterId: characterId,
+        cardSystemPromptMode: decision.cardSystemPromptMode,
+      );
+    }
+
     return _ImportOutcome(storyTitle: storyTitle, loreCount: lore);
+  }
+
+  /// Runs the exact import write path with an already-decided preview choice
+  /// (used by integration tests without mocking platform FilePicker channels).
+  Future<({String? storyTitle, int loreCount})> applyImportForTesting(
+    ImportedCard item,
+    CardImportDecision decision,
+  ) async {
+    final AppStrings s = ref.read(stringsProvider);
+    final _ImportOutcome out = await _apply(item, decision, s);
+    return (storyTitle: out.storyTitle, loreCount: out.loreCount);
   }
 
   String? _createStory({
@@ -521,6 +568,8 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
     required DateTime now,
     required String fileName,
     required PromptMode promptMode,
+    required String characterId,
+    required String cardSystemPromptMode,
   }) {
     final List<String> greetings = <String>[];
     void addGreeting(String raw) {
@@ -553,7 +602,12 @@ class _ImportWizardPageState extends ConsumerState<ImportWizardPage> {
         personaId: personaId,
         synopsis: synopsis,
         activeBranchId: branchId,
-        settings: StorySettings(greetings: greetings, promptMode: promptMode),
+        settings: StorySettings(
+          greetings: greetings,
+          promptMode: promptMode,
+          primaryCharacterId: characterId,
+          cardSystemPromptMode: cardSystemPromptMode,
+        ),
         createdAt: now,
         updatedAt: now,
       ),

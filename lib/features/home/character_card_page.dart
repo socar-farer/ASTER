@@ -10,6 +10,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -26,6 +27,7 @@ import '../../core/tavern/character_card_export.dart';
 import '../../l10n/strings.dart';
 import '../art/art.dart';
 import '../play/status_bar.dart' show showStatusBarSheet;
+import 'card_repair_sheet.dart';
 
 class CharacterCardPage extends ConsumerStatefulWidget {
   const CharacterCardPage({
@@ -47,13 +49,17 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
   late final TextEditingController _name;
   late final TextEditingController _role;
   late final TextEditingController _persona;
+  late final TextEditingController _personality;
   late final TextEditingController _speech;
+  late final TextEditingController _mesExample;
   late final TextEditingController _appearance;
   late final TextEditingController _background;
   late final TextEditingController _scenario;
   late final TextEditingController _systemPrompt;
   late final TextEditingController _postHistory;
   late final TextEditingController _creatorNotes;
+  late final TextEditingController _depthPrompt;
+  late final TextEditingController _depthPromptDepth;
   late final TextEditingController _tags;
   late final TextEditingController _creator;
   late final TextEditingController _version;
@@ -61,6 +67,8 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
   late final TextEditingController _aliases;
   late final TextEditingController _newMemory;
   late int _importance;
+  late String _depthPromptRole;
+  late bool _injectCreatorNotes;
 
   bool _memoryExpanded = false;
   bool _saving = false;
@@ -74,15 +82,23 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
     final Map<String, Object?> extra = character?.extra ?? const <String, Object?>{};
     _name = TextEditingController(text: character?.name ?? '');
     _role = TextEditingController(text: character?.role ?? '');
-    _persona = TextEditingController(text: character?.persona ?? '');
+    _persona = TextEditingController(text: character?.cardDescription ?? character?.persona ?? '');
+    _personality = TextEditingController(text: character?.cardPersonality ?? '');
     _speech = TextEditingController(text: character?.speechStyle ?? '');
+    _mesExample = TextEditingController(text: character?.mesExampleRaw ?? '');
     _appearance = TextEditingController(text: character?.appearance ?? '');
     _background = TextEditingController(text: character?.background ?? '');
-    _scenario = TextEditingController(text: extra['scenario']?.toString() ?? '');
-    _systemPrompt = TextEditingController(text: extra['systemPrompt']?.toString() ?? '');
-    _postHistory = TextEditingController(text: extra['postHistoryInstructions']?.toString() ?? '');
-    _creatorNotes = TextEditingController(text: extra['creatorNotes']?.toString() ?? '');
-    _tags = TextEditingController(text: (extra['tags'] as List<Object?>? ?? const <Object?>[]).join(', '));
+    _scenario =
+        TextEditingController(text: character?.cardScenario ?? extra['scenario']?.toString() ?? '');
+    _systemPrompt = TextEditingController(text: character?.cardSystemPrompt ?? '');
+    _postHistory = TextEditingController(text: character?.postHistoryInstructions ?? '');
+    _creatorNotes = TextEditingController(text: character?.creatorNotesText ?? '');
+    _depthPrompt = TextEditingController(text: character?.depthPromptText ?? '');
+    _depthPromptDepth = TextEditingController(text: character?.depthPromptDepth?.toString() ?? '');
+    _depthPromptRole = character?.depthPromptRole ?? 'system';
+    _injectCreatorNotes = character?.injectCreatorNotes ?? false;
+    _tags = TextEditingController(
+        text: (extra['tags'] as List<Object?>? ?? const <Object?>[]).join(', '));
     _creator = TextEditingController(text: extra['creator']?.toString() ?? '');
     _version = TextEditingController(text: extra['characterVersion']?.toString() ?? '');
     _firstMessage = TextEditingController(text: extra['firstMessage']?.toString() ?? '');
@@ -97,13 +113,17 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
       _name,
       _role,
       _persona,
+      _personality,
       _speech,
+      _mesExample,
       _appearance,
       _background,
       _scenario,
       _systemPrompt,
       _postHistory,
       _creatorNotes,
+      _depthPrompt,
+      _depthPromptDepth,
       _tags,
       _creator,
       _version,
@@ -140,7 +160,8 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
           ),
     );
     final Map<String, String> fields = export.previewFields();
-    final List<MemoryRecord> memories = _runtime.memory.shared(ownerCharacterId: character.memoryKey);
+    final List<MemoryRecord> memories =
+        _runtime.memory.shared(ownerCharacterId: character.memoryKey);
     final List<MemoryRecord> conflicts = memories
         .where((MemoryRecord m) => m.status == MemoryStatus.conflict)
         .toList(growable: false);
@@ -174,12 +195,29 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
         title: Text(character.name),
         actions: <Widget>[
           IconButton(
+            tooltip: s['cardRepair.menuTitle'],
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            icon: const Icon(Icons.auto_fix_high_outlined),
+            onPressed: () async {
+              await showCardFieldRepairSheet(
+                context,
+                worldId: widget.worldId,
+                characterId: widget.characterId,
+                storyId: widget.storyId,
+              );
+              if (!mounted) return;
+              invalidateData(ref);
+            },
+          ),
+          IconButton(
             tooltip: s['card.exportJson'],
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
             icon: const Icon(Icons.data_object),
             onPressed: () => _export(context, character, world, asPng: false),
           ),
           IconButton(
             tooltip: s['card.exportPng'],
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
             icon: const Icon(Icons.image_outlined),
             onPressed: () => _export(context, character, world, asPng: true),
           ),
@@ -196,7 +234,8 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
                 child: SizedBox(
                   width: 96,
                   height: 96,
-                  child: ArtBox(path: character.avatarPath, seed: character.id, label: character.name),
+                  child:
+                      ArtBox(path: character.avatarPath, seed: character.id, label: character.name),
                 ),
               ),
               const SizedBox(width: 14),
@@ -253,7 +292,8 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
                 children: <Widget>[
                   Row(
                     children: <Widget>[
-                      Icon(Icons.auto_awesome, size: 16, color: Theme.of(context).colorScheme.primary),
+                      Icon(Icons.auto_awesome,
+                          size: 16, color: Theme.of(context).colorScheme.primary),
                       const SizedBox(width: 6),
                       Text(
                         s['card.aiIntake'],
@@ -274,9 +314,8 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
                     ),
                   Builder(builder: (BuildContext context) {
                     final String sourceStoryId = (aiIntake['sourceStoryId'] ?? '').toString();
-                    final Story? source = sourceStoryId.isEmpty
-                        ? null
-                        : _runtime.stories.byId(sourceStoryId);
+                    final Story? source =
+                        sourceStoryId.isEmpty ? null : _runtime.stories.byId(sourceStoryId);
                     if (source == null) return const SizedBox.shrink();
                     return Padding(
                       padding: const EdgeInsets.only(top: 2),
@@ -308,19 +347,114 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
                     child: Text('$i/5 · ${s['world.importance.$i']}'),
                   ),
               ],
-              onChanged: (int? value) =>
-                  setState(() => _importance = (value ?? 3).clamp(1, 5)),
+              onChanged: (int? value) => setState(() => _importance = (value ?? 3).clamp(1, 5)),
             ),
           ),
-          _field(s['card.description'], _persona, maxLines: 5),
-          _field(s['card.personality'], _speech, maxLines: 3),
-          _field(s['card.scenario'], _scenario, maxLines: 3),
+          _field(
+            s['card.descriptionFull'],
+            _persona,
+            minLines: 3,
+            maxLines: 6,
+            helperText: s['card.descriptionHint'],
+          ),
+          _field(
+            s['card.personalityFull'],
+            _personality,
+            minLines: 3,
+            maxLines: 6,
+            helperText: s['card.personalityHint'],
+          ),
+          _field(
+            s['card.speechStyleSupplement'],
+            _speech,
+            minLines: 2,
+            maxLines: 4,
+            helperText: s['card.speechStyleSupplementHint'],
+          ),
+          _field(s['card.scenario'], _scenario, maxLines: 4),
+          _field(
+            s['card.mesExample'],
+            _mesExample,
+            minLines: 4,
+            maxLines: 12,
+            helperText: s['card.mesExampleHint'],
+          ),
           _field(s['card.appearance'], _appearance, maxLines: 3),
           _field(s['card.background'], _background, maxLines: 3),
           _field(s['card.firstMessage'], _firstMessage, maxLines: 3),
-          _field(s['card.systemPrompt'], _systemPrompt, maxLines: 3),
-          _field(s['card.postHistory'], _postHistory, maxLines: 3),
-          _field(s['card.creatorNotes'], _creatorNotes, maxLines: 3),
+          _field(s['card.systemPromptFull'], _systemPrompt, maxLines: 4),
+          _field(s['card.postHistoryInstructions'], _postHistory, maxLines: 4),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Card(
+              margin: EdgeInsets.zero,
+              child: ExpansionTile(
+                title: Text(s['card.creatorNotes']),
+                subtitle: Text(
+                  s['card.creatorNotesHint'],
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                children: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        _field(
+                          s['card.creatorNotes'],
+                          _creatorNotes,
+                          maxLines: 5,
+                          helperText: s['card.creatorNotesHint'],
+                        ),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(s['card.injectCreatorNotes']),
+                          subtitle: Text(s['card.injectCreatorNotesHint']),
+                          value: _injectCreatorNotes,
+                          onChanged: (bool value) => setState(() => _injectCreatorNotes = value),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          _field(
+            s['card.depthPrompt'],
+            _depthPrompt,
+            minLines: 2,
+            maxLines: 5,
+            helperText: s['card.depthPromptHint'],
+          ),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Expanded(
+                  child: TextField(
+                    controller: _depthPromptDepth,
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(labelText: s['card.depthPromptDepth']),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    initialValue: _depthPromptRole,
+                    decoration: InputDecoration(labelText: s['card.depthPromptRole']),
+                    items: <DropdownMenuItem<String>>[
+                      for (final String role in <String>['system', 'user', 'assistant'])
+                        DropdownMenuItem<String>(value: role, child: Text(role)),
+                    ],
+                    onChanged: (String? value) =>
+                        setState(() => _depthPromptRole = value ?? 'system'),
+                  ),
+                ),
+              ],
+            ),
+          ),
           _field(s['card.tags'], _tags),
           Row(
             children: <Widget>[
@@ -381,8 +515,8 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
               Text(s['statusBar.empty'], style: Theme.of(context).textTheme.bodySmall),
             for (final StatusBarItem item in boundItems)
               Builder(builder: (BuildContext context) {
-                final String path =
-                    CharacterStateResolver.resolveTemplatePath(statusState ?? StoryState.empty(), item.path, character);
+                final String path = CharacterStateResolver.resolveTemplatePath(
+                    statusState ?? StoryState.empty(), item.path, character);
                 final Object? value = statusState?.read(path);
                 return ListTile(
                   dense: true,
@@ -439,10 +573,9 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
                   <String>[
                     _layerLabel(s, memory.layer),
                     _statusLabel(s, memory.status),
-                    memory.sourceStoryId == null
-                        ? s['card.sourceGone']
-                        : s['card.fromStory'],
-                    s.t('card.usedBy', <String, Object?>{'n': _runtime.memory.storiesUsingShared(memory).length}),
+                    memory.sourceStoryId == null ? s['card.sourceGone'] : s['card.fromStory'],
+                    s.t('card.usedBy',
+                        <String, Object?>{'n': _runtime.memory.storiesUsingShared(memory).length}),
                   ].join(' · '),
                   style: Theme.of(context).textTheme.labelSmall,
                 ),
@@ -493,12 +626,20 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
     );
   }
 
-  Widget _field(String label, TextEditingController controller, {int maxLines = 1}) => Padding(
+  Widget _field(
+    String label,
+    TextEditingController controller, {
+    int? minLines,
+    int maxLines = 1,
+    String? helperText,
+  }) =>
+      Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: TextField(
           controller: controller,
+          minLines: minLines,
           maxLines: maxLines,
-          decoration: InputDecoration(labelText: label),
+          decoration: InputDecoration(labelText: label, helperText: helperText),
         ),
       );
 
@@ -513,32 +654,54 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
         MemoryStatus.active => s['card.status.active'],
         MemoryStatus.pending => s['card.status.pending'],
         MemoryStatus.conflict => s['card.status.conflict'],
-        MemoryStatus.superseded => '已取代',
+        MemoryStatus.superseded => s['card.status.superseded'],
       };
 
   Future<void> _save(Character character) async {
     setState(() => _saving = true);
     final AppStrings s = ref.read(stringsProvider);
     try {
+      final int? depthValue = int.tryParse(_depthPromptDepth.text.trim());
+      final bool includeDepthPrompt = _depthPrompt.text.trim().isNotEmpty ||
+          _depthPromptDepth.text.trim().isNotEmpty ||
+          character.extra['depthPrompt'] != null;
+      final Map<String, Object?> depthPromptMap = <String, Object?>{
+        'prompt': _depthPrompt.text,
+        if (depthValue != null) 'depth': depthValue,
+        'role': _depthPromptRole,
+      };
+      Character updated = character.withTavernCardFields(
+        description: _persona.text,
+        personality: _personality.text,
+        scenario: _scenario.text,
+        mesExample: _mesExample.text,
+        systemPrompt: _systemPrompt.text,
+        postHistoryInstructions: _postHistory.text,
+        creatorNotes: _creatorNotes.text,
+        injectCreatorNotes: _injectCreatorNotes,
+        depthPrompt: includeDepthPrompt ? depthPromptMap : null,
+      );
+      final List<String> tags = _tags.text
+          .split(RegExp(r'[,，]'))
+          .map((String e) => e.trim())
+          .where((String e) => e.isNotEmpty)
+          .toList(growable: false);
       final Map<String, Object?> extra = <String, Object?>{
-        ...character.extra,
-        'scenario': _scenario.text.trim(),
-        'systemPrompt': _systemPrompt.text.trim(),
-        'postHistoryInstructions': _postHistory.text.trim(),
-        'creatorNotes': _creatorNotes.text.trim(),
+        ...updated.extra,
         'firstMessage': _firstMessage.text.trim(),
-        'tags': _tags.text
-            .split(RegExp(r'[,，]'))
-            .map((String e) => e.trim())
-            .where((String e) => e.isNotEmpty)
-            .toList(growable: false),
+        'tags': tags,
         'creator': _creator.text.trim(),
         'characterVersion': _version.text.trim(),
       };
-      _runtime.worlds.upsertCharacter(character.copyWith(
+      extra['cardRaw'] = _syncCardMeta(
+        extra['cardRaw'] is Map ? _copyMap(extra['cardRaw']! as Map) : <String, Object?>{},
+        tags: tags,
+      );
+      final Map<String, Object?> nextCardJson = _syncCardMeta(updated.cardJson, tags: tags);
+
+      updated = updated.copyWith(
         name: _name.text.trim().isEmpty ? character.name : _name.text.trim(),
         role: _role.text.trim(),
-        persona: _persona.text,
         speechStyle: _speech.text,
         appearance: _appearance.text,
         background: _background.text,
@@ -550,14 +713,52 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
             .toSet()
             .toList(growable: false),
         extra: extra,
-      ));
-      ref.read(dataRevisionProvider.notifier).state++;
+        cardJson: nextCardJson,
+      );
+      _runtime.worlds.upsertCharacter(updated);
+      invalidateData(ref);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s['card.saved'])));
       }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+
+  Map<String, Object?> _syncCardMeta(
+    Map<String, Object?> source, {
+    required List<String> tags,
+  }) {
+    final Map<String, Object?> copy = _copyMap(source);
+    Map<String, Object?> target = copy;
+    final Object? inner = copy['data'];
+    if (inner is Map) {
+      target = _copyMap(inner);
+      copy['data'] = target;
+    }
+    target['first_mes'] = _firstMessage.text.trim();
+    target['tags'] = List<String>.of(tags);
+    target['creator'] = _creator.text.trim();
+    target['character_version'] = _version.text.trim();
+    if (inner is Map) {
+      for (final String key in <String>['first_mes', 'tags', 'creator', 'character_version']) {
+        if (copy.containsKey(key)) copy[key] = target[key];
+      }
+    }
+    return copy;
+  }
+
+  static Map<String, Object?> _copyMap(Map<Object?, Object?> source) => <String, Object?>{
+        for (final MapEntry<Object?, Object?> e in source.entries)
+          e.key.toString(): _copyValue(e.value),
+      };
+
+  static Object? _copyValue(Object? value) {
+    if (value is Map) return _copyMap(value);
+    if (value is List) {
+      return <Object?>[for (final Object? e in value) _copyValue(e)];
+    }
+    return value;
   }
 
   Future<void> _addMemory(Character character) async {
@@ -575,7 +776,10 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
     ref.read(dataRevisionProvider.notifier).state++;
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(record.status == MemoryStatus.conflict ? s['card.conflictCreated'] : s['card.memorySaved'])),
+        SnackBar(
+            content: Text(record.status == MemoryStatus.conflict
+                ? s['card.conflictCreated']
+                : s['card.memorySaved'])),
       );
     }
   }
@@ -614,8 +818,7 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
   }
 
   Future<void> _resolveConflicts(BuildContext context, MemoryRecord memory, AppStrings s) async {
-    final List<MemoryRecord> conflicts =
-        _runtime.memory.conflicts(memory.ownerCharacterId ?? '');
+    final List<MemoryRecord> conflicts = _runtime.memory.conflicts(memory.ownerCharacterId ?? '');
     if (conflicts.length < 2) return;
     final MemoryRecord? keep = await showDialog<MemoryRecord>(
       context: context,
@@ -675,16 +878,13 @@ class _CharacterCardPageState extends ConsumerState<CharacterCardPage> {
     );
     if (target == null) return;
     final String identity = character.identityId ?? character.id;
-    _runtime.worlds.linkIdentity(<String>[character.id, target.id], identity, _runtime.clock.nowUtc());
+    _runtime.worlds
+        .linkIdentity(<String>[character.id, target.id], identity, _runtime.clock.nowUtc());
     ref.read(dataRevisionProvider.notifier).state++;
   }
 
-  Future<void> _export(
-    BuildContext context,
-    Character character,
-    World? world,
-    {required bool asPng}
-  ) async {
+  Future<void> _export(BuildContext context, Character character, World? world,
+      {required bool asPng}) async {
     final AppStrings s = ref.read(stringsProvider);
     if (world == null) return;
     final List<LoreEntry> lore = _runtime.worlds

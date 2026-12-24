@@ -54,6 +54,9 @@ class TavernLoreEntry {
     this.caseSensitive = false,
     this.matchWholeWords = false,
     this.worldview = false,
+    this.useRegex = false,
+    this.injectionRole = 'system',
+    this.budgetProtected = false,
   });
 
   /// Primary trigger keywords.
@@ -72,8 +75,17 @@ class TavernLoreEntry {
   /// Always injected, regardless of keywords.
   final bool constant;
 
+  /// SillyTavern `order` (world info) / `insertion_order` (character book).
+  /// Both keys parse into this field; export writes both `'order'` and
+  /// `'insertion_order'` with this value. Lower values inject earlier within a
+  /// slot in structured compilation.
   final int insertionOrder;
 
+  /// Aster extension column `lore_entries.priority` (ST world info has no
+  /// standard `priority` field). Read from `priority` when present (default 10),
+  /// exported as `'priority'`. `writeLoreEntries` persists `insertionOrder` to
+  /// `insertion_order` and `priority` to `priority`. In the lore editor both
+  /// are kept in sync from the single "insertion order / priority" input.
   final int priority;
 
   /// 0..100; the entry fires only that often (SillyTavern's `prob`).
@@ -102,6 +114,18 @@ class TavernLoreEntry {
   /// round-trips through `extensions.aster_worldview` without affecting other
   /// consumers of SillyTavern world info.
   final bool worldview;
+
+  /// Explicit regex-keys flag (`use_regex` / `useRegex` / `regex`). Keys written
+  /// in `/pattern/i` form are also matched as regex by the scanner even when
+  /// this flag is false, and are preserved verbatim so `/.../` flags survive.
+  final bool useRegex;
+
+  /// Injection message role (`system`, `user` or `assistant`) from
+  /// `injection_role` / `injectionRole` / `role` (top-level or `extensions`).
+  final String injectionRole;
+
+  /// Aster extension: exempt this entry from lore budget trimming.
+  final bool budgetProtected;
 }
 
 /// A parsed world info file: an optional display name plus its entries.
@@ -172,8 +196,7 @@ TavernLoreEntry? parseLoreEntry(Object? raw, {List<String>? warnings}) {
   final int rawProbability =
       (_intOf(pick(<String>['probability', 'prob'])) ?? 100).clamp(0, 100).toInt();
   final int probability = useProbability == false ? 100 : rawProbability;
-  final bool? excludeRecursion =
-      _boolOf(pick(<String>['exclude_recursion', 'excludeRecursion']));
+  final bool? excludeRecursion = _boolOf(pick(<String>['exclude_recursion', 'excludeRecursion']));
   final bool? explicitRecursive = _boolOf(pick(<String>['recursive']));
 
   return TavernLoreEntry(
@@ -185,8 +208,12 @@ TavernLoreEntry? parseLoreEntry(Object? raw, {List<String>? warnings}) {
     name: _stringOf(pick(<String>['comment', 'name'])),
     enabled: enabledFlag ?? !disabled,
     constant: _boolOf(pick(<String>['constant'])) ?? false,
-    insertionOrder:
-        _intOf(pick(<String>['order', 'insertion_order', 'insertionOrder'])) ?? 100,
+    insertionOrder: _firstInt(
+      raw,
+      ext,
+      <String>['order', 'insertion_order', 'insertionOrder'],
+      100,
+    ),
     priority: _intOf(pick(<String>['priority'])) ?? 10,
     probability: probability,
     position: _positionOf(pick(<String>['position'])),
@@ -195,9 +222,11 @@ TavernLoreEntry? parseLoreEntry(Object? raw, {List<String>? warnings}) {
     selective: _boolOf(pick(<String>['selective'])) ?? true,
     selectiveLogic: _selectiveLogicOf(pick(<String>['selectiveLogic', 'selective_logic'])),
     caseSensitive: _boolOf(pick(<String>['caseSensitive', 'case_sensitive'])) ?? false,
-    matchWholeWords:
-        _boolOf(pick(<String>['matchWholeWords', 'match_whole_words'])) ?? false,
+    matchWholeWords: _boolOf(pick(<String>['matchWholeWords', 'match_whole_words'])) ?? false,
     worldview: _boolOf(pick(<String>['aster_worldview', 'worldview'])) ?? false,
+    useRegex: _boolOf(pick(<String>['use_regex', 'useRegex', 'regex'])) ?? false,
+    injectionRole: _roleOf(pick(<String>['injection_role', 'injectionRole', 'role'])),
+    budgetProtected: _boolOf(pick(<String>['budget_protected', 'budgetProtected'])) ?? false,
   );
 }
 
@@ -244,7 +273,11 @@ String exportWorldInfoJson(TavernWorldInfo info) {
       'selective': entry.selective,
       'selectiveLogic': entry.selectiveLogic,
       'order': entry.insertionOrder,
+      'insertion_order': entry.insertionOrder,
       'priority': entry.priority,
+      'use_regex': entry.useRegex,
+      'injection_role': entry.injectionRole,
+      'budget_protected': entry.budgetProtected,
       'prob': entry.probability,
       'probability': entry.probability,
       'useProbability': entry.probability < 100,
@@ -253,8 +286,7 @@ String exportWorldInfoJson(TavernWorldInfo info) {
       'exclude_recursion': !entry.recursive,
       'caseSensitive': entry.caseSensitive,
       'matchWholeWords': entry.matchWholeWords,
-      if (entry.worldview)
-        'extensions': <String, Object?>{'aster_worldview': true},
+      if (entry.worldview) 'extensions': <String, Object?>{'aster_worldview': true},
     };
   }
   return const JsonEncoder.withIndent('  ').convert(<String, Object?>{
@@ -267,13 +299,41 @@ int _selectiveLogicOf(Object? value) {
   if (value is num) return value.toInt().clamp(0, 3);
   if (value is String) {
     final String text = value.trim().toLowerCase().replaceAll(RegExp(r'[\s-]+'), '_');
-    if (text.contains('and_all') || text == '3') return 3;
-    if (text.contains('not_any') || text == '2') return 2;
-    if (text.contains('not_all') || text == '1') return 1;
+    // Accept ST constant names ('AND_ANY', 'NOT_ALL', 'NOT_ANY', 'AND_ALL') in
+    // any case/separator spelling, plus numeric strings.
+    if (text == 'and_all' || text == 'andall' || text == '3') return 3;
+    if (text == 'not_any' || text == 'notany' || text == '2') return 2;
+    if (text == 'not_all' || text == 'notall' || text == '1') return 1;
+    if (text == 'and_any' || text == 'andany' || text == '0') return 0;
     final int? parsed = int.tryParse(text);
     if (parsed != null) return parsed.clamp(0, 3);
   }
   return 0;
+}
+
+int _firstInt(
+  Map<String, Object?> raw,
+  Map<String, Object?> ext,
+  List<String> keys,
+  int fallback,
+) {
+  for (final String key in keys) {
+    if (raw[key] == null) continue;
+    final int? v = _intOf(raw[key]);
+    if (v != null) return v;
+  }
+  for (final String key in keys) {
+    if (ext[key] == null) continue;
+    final int? v = _intOf(ext[key]);
+    if (v != null) return v;
+  }
+  return fallback;
+}
+
+String _roleOf(Object? value) {
+  final String text = (value is String ? value : '').trim().toLowerCase();
+  if (text == 'user' || text == 'assistant') return text;
+  return 'system';
 }
 
 int _compareEntryKeys(String a, String b) {

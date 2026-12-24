@@ -1,0 +1,72 @@
+[
+  {
+    "id": "m3-st-1-greeting",
+    "scriptName": "用户输入问候捕获",
+    "findRegex": "/Hello ([A-Za-z]+)/gi",
+    "replaceString": "Hi $1",
+    "placement": [1],
+    "disabled": false,
+    "markdownOnly": false,
+    "promptOnly": true,
+    "runOnEdit": false,
+    "substituteRegex": 0,
+    "minDepth": null,
+    "maxDepth": null
+  },
+  {
+    "id": "m3-st-2-moonsecret",
+    "scriptName": "AI输出月光密语替换",
+    "findRegex": "/moonsecret/gi",
+    "replaceString": "sunshine",
+    "placement": [2],
+    "disabled": false,
+    "markdownOnly": false,
+    "promptOnly": true,
+    "runOnEdit": false,
+    "substituteRegex": 1,
+    "minDepth": null,
+    "maxDepth": null
+  },
+  {
+    "id": "m3-st-3-depth-mask",
+    "scriptName": "近层括号秘密遮蔽",
+    "findRegex": "/BRACKET_SECRET/g",
+    "replaceString": "MASKED",
+    "placement": [2],
+    "disabled": false,
+    "markdownOnly": false,
+    "promptOnly": true,
+    "runOnEdit": false,
+    "substituteRegex": 0,
+    "minDepth": 1,
+    "maxDepth": 3
+  },
+  {
+    "id": "m3-st-4-display-token",
+    "scriptName": "仅显示层去除标记",
+    "findRegex": "/DISPLAY_ONLY_TOKEN/g",
+    "replaceString": "",
+    "placement": [2],
+    "disabled": false,
+    "markdownOnly": true,
+    "promptOnly": false,
+    "runOnEdit": false,
+    "substituteRegex": 0,
+    "minDepth": null,
+    "maxDepth": null
+  },
+  {
+    "id": "m3-st-5-slash-cmd",
+    "scriptName": "斜杠命令仅保存示例",
+    "findRegex": "/cmd\\s+(.*)/g",
+    "replaceString": "$1",
+    "placement": [3],
+    "disabled": false,
+    "markdownOnly": false,
+    "promptOnly": false,
+    "runOnEdit": false,
+    "substituteRegex": 0,
+    "minDepth": null,
+    "maxDepth": null
+  }
+]

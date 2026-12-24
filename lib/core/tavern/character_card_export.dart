@@ -30,11 +30,24 @@ class CharacterCardExport {
   final bool includeEmbeddedBook;
 
   Json get _raw => character.extra['cardRaw'] is Map
-      ? (character.extra['cardRaw']! as Map).map((Object? k, Object? v) => MapEntry(k.toString(), v))
+      ? (character.extra['cardRaw']! as Map)
+          .map((Object? k, Object? v) => MapEntry(k.toString(), v))
       : <String, Object?>{};
 
+  /// Inner `data` map of a full V2/V3 `cardRaw`, or `cardRaw` itself when it is
+  /// already a bare card data map. Never spreads a wrapper's `data` key into
+  /// exported `data`.
+  Json get _rawData {
+    final Json raw = _raw;
+    final Object? inner = raw['data'];
+    if (inner is Map) {
+      return (inner).map((Object? k, Object? v) => MapEntry(k.toString(), v));
+    }
+    return raw;
+  }
+
   String _rawString(String key) {
-    final Object? value = _raw[key];
+    final Object? value = _rawData[key];
     return value is String ? value.trim() : '';
   }
 
@@ -53,38 +66,60 @@ class CharacterCardExport {
         .toList(growable: false);
   }
 
-  List<String> get _greetings {
+  String get _firstMes {
     final List<String> list = settings?.greetings ?? const <String>[];
-    if (list.isNotEmpty) return list;
-    final Object? raw = character.extra['alternateGreetings'];
-    final List<String> alternates = raw is List ? raw.whereType<String>().toList() : <String>[];
+    if (list.isNotEmpty && list.first.trim().isNotEmpty) return list.first;
     final String first = _extraString('firstMessage');
-    return <String>[if (first.isNotEmpty) first, ...alternates];
+    if (first.isNotEmpty) return first;
+    return _rawString('first_mes');
   }
 
-  List<String> get _examples => character.speechExamples.isNotEmpty
-      ? character.speechExamples
-      : <String>[
-          if (_extraString('messageExample').isNotEmpty) _extraString('messageExample'),
-        ];
+  /// Preserves every card alternate greeting even when [settings] only carries
+  /// a single chosen first greeting, merging `settings.greetings.skip(1)` and
+  /// [Character.allAlternateGreetings] without dropping either.
+  List<String> get _alternateGreetings {
+    final List<String> out = <String>[];
+    final String first = _firstMes.trim();
+    void add(String value) {
+      final String text = value.trim();
+      if (text.isEmpty || text == first || out.contains(text)) return;
+      out.add(text);
+    }
+
+    for (final String g in (settings?.greetings ?? const <String>[]).skip(1)) {
+      add(g);
+    }
+    for (final String g in character.allAlternateGreetings) {
+      add(g);
+    }
+    return out;
+  }
 
   List<String> get _tags {
     final Object? value = character.extra['tags'];
     if (value is List) return value.whereType<String>().toList(growable: false);
-    final Object? rawTags = _raw['tags'];
+    final Object? rawTags = _rawData['tags'];
     return rawTags is List ? rawTags.whereType<String>().toList(growable: false) : const <String>[];
   }
 
   Json buildData() {
-    final List<String> greetings = _greetings;
-    final List<String> examples = _examples;
+    final String firstMes = _firstMes;
+    final List<String> alternateGreetings = _alternateGreetings;
+    final String mesExample = character.mesExampleRaw.trim().isNotEmpty
+        ? character.mesExampleRaw
+        : (character.speechExamples.isNotEmpty ? character.speechExamples.join('\n<START>\n') : '');
+    final Object? depthPrompt = character.extra['depthPrompt'];
     final Map<String, Object?> extensions = <String, Object?>{
-      if (_raw['extensions'] is Map)
-        ...(_raw['extensions']! as Map).map((Object? k, Object? v) => MapEntry(k.toString(), v)),
+      if (_rawData['extensions'] is Map)
+        ...(_rawData['extensions']! as Map)
+            .map((Object? k, Object? v) => MapEntry(k.toString(), v)),
       if (character.extra['tavern'] is Map)
-        ...(character.extra['tavern']! as Map).map((Object? k, Object? v) => MapEntry(k.toString(), v)),
-      if (character.extra['depthPrompt'] is Map)
-        'depth_prompt': character.extra['depthPrompt'],
+        ...(character.extra['tavern']! as Map)
+            .map((Object? k, Object? v) => MapEntry(k.toString(), v)),
+      if (depthPrompt is Map)
+        'depth_prompt': depthPrompt
+      else if (depthPrompt is String && depthPrompt.isNotEmpty)
+        'depth_prompt': <String, Object?>{'prompt': depthPrompt},
       if (character.aliases.isNotEmpty) 'aliases': character.aliases,
       // Explicit namespace: everything the app knows but the card spec does not.
       'aster': <String, Object?>{
@@ -108,31 +143,21 @@ class CharacterCardExport {
     };
 
     final Json data = <String, Object?>{
-      ..._raw,
+      ..._rawData,
       'name': character.name,
-      'description': character.persona.trim().isNotEmpty
-          ? character.persona.trim()
-          : (_extraString('cardDescription').isNotEmpty
-              ? _extraString('cardDescription')
-              : _rawString('description')),
-      'personality': _extraString('cardPersonality').isNotEmpty
-          ? _extraString('cardPersonality')
-          : (_rawString('personality').isNotEmpty ? _rawString('personality') : character.speechStyle),
-      'scenario': _extraString('scenario').isNotEmpty
-          ? _extraString('scenario')
-          : (_rawString('scenario').isNotEmpty ? _rawString('scenario') : world.setting),
-      'first_mes': greetings.isNotEmpty ? greetings.first : _rawString('first_mes'),
-      'mes_example': examples.isNotEmpty ? examples.join('\n<START>\n') : _rawString('mes_example'),
-      'creator_notes': _extraString('creatorNotes').isNotEmpty
-          ? _extraString('creatorNotes')
-          : (_rawString('creator_notes').isNotEmpty ? _rawString('creator_notes') : character.background),
-      'system_prompt': _extraString('systemPrompt').isNotEmpty
-          ? _extraString('systemPrompt')
-          : _rawString('system_prompt'),
-      'post_history_instructions': _extraString('postHistoryInstructions').isNotEmpty
-          ? _extraString('postHistoryInstructions')
-          : _rawString('post_history_instructions'),
-      'alternate_greetings': greetings.length > 1 ? greetings.sublist(1) : <String>[],
+      // Legacy rows written before `cardDescription` existed kept the edited
+      // description only in `persona` while `cardRaw` held the original card.
+      'description': _extraString('cardDescription').isNotEmpty
+          ? character.cardDescription
+          : (character.persona.trim().isNotEmpty ? character.persona : character.cardDescription),
+      'personality': character.cardPersonality,
+      'scenario': character.cardScenario,
+      'first_mes': firstMes,
+      'mes_example': mesExample,
+      'creator_notes': character.creatorNotesText,
+      'system_prompt': character.cardSystemPrompt,
+      'post_history_instructions': character.postHistoryInstructions,
+      'alternate_greetings': alternateGreetings,
       if (_extraString('nickname').isNotEmpty || character.aliases.isNotEmpty)
         'nickname': _extraString('nickname').isNotEmpty
             ? _extraString('nickname')
@@ -144,7 +169,8 @@ class CharacterCardExport {
         'talkativeness': character.extra['talkativeness'],
       if (character.extra['fav'] is bool) 'fav': character.extra['fav'],
       'tags': _tags,
-      'creator': _extraString('creator').isNotEmpty ? _extraString('creator') : _rawString('creator'),
+      'creator':
+          _extraString('creator').isNotEmpty ? _extraString('creator') : _rawString('creator'),
       'character_version': _extraString('characterVersion').isNotEmpty
           ? _extraString('characterVersion')
           : _rawString('character_version'),
@@ -175,9 +201,8 @@ class CharacterCardExport {
   };
 
   Json _book() => <String, Object?>{
-        'name': _extraString('worldBookName').isNotEmpty
-            ? _extraString('worldBookName')
-            : world.title,
+        'name':
+            _extraString('worldBookName').isNotEmpty ? _extraString('worldBookName') : world.title,
         'entries': <Object?>[
           for (final LoreEntry entry in lore)
             <String, Object?>{
@@ -199,6 +224,9 @@ class CharacterCardExport {
               'depth': entry.depth,
               'case_sensitive': entry.caseSensitive,
               'match_whole_words': entry.matchWholeWords,
+              'use_regex': entry.useRegex,
+              'injection_role': entry.injectionRole,
+              'budget_protected': entry.budgetProtected,
               'exclude_recursion': !entry.recursive,
               'recursive': entry.recursive,
               'extensions': <String, Object?>{
@@ -225,6 +253,7 @@ class CharacterCardExport {
     data['spec_version'] = '3.0';
     return <String, Object?>{'spec': 'chara_card_v3', 'spec_version': '3.0', 'data': data};
   }
+
   Json buildV2() => <String, Object?>{
         'spec': 'chara_card_v2',
         'spec_version': '2.0',

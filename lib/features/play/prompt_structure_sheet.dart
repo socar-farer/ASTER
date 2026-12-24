@@ -89,6 +89,7 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
         widget.session ?? StorySession(runtime, story: story ?? (throw StateError('story missing')))
           ..load();
     _tempDisabled = Set<String>.of(_session.temporaryDisabledPresetIds);
+    _ignoredLoreIds = Set<String>.of(_session.temporaryIgnoreLoreProbabilityIds);
     _recompute();
   }
 
@@ -165,21 +166,46 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
     ];
   }
 
-  Set<String> _unknownMacros(List<CompiledPromptItem> rows) {
-    final Set<String> found = <String>{};
+  List<String> _unknownMacros(CompiledPrompt prompt) {
+    final List<String> ordered = <String>[];
+    final Set<String> seen = <String>{};
+    final snapshot = prompt.macroSnapshot;
+    if (snapshot != null) {
+      for (final item in snapshot.unknownMacros) {
+        if (!_ignoredMacros.contains(item.token) && seen.add(item.token)) {
+          ordered.add(item.token);
+        }
+      }
+    }
+    // Fallback scan also catches unknown macros in legacy rows.
     final RegExp pattern = RegExp(r'\{\{\s*([^{}]+?)\s*\}\}');
-    for (final CompiledPromptItem row in rows) {
+    for (final CompiledPromptItem row in prompt.items) {
       if (row.decision != BlockDecision.kept && row.decision != BlockDecision.trimmed) {
         continue;
       }
       for (final RegExpMatch m in pattern.allMatches(row.text)) {
+        final String token = m.group(0)!;
         final String inner = (m.group(1) ?? '').trim();
         final String base = inner.split(':').first.trim().toLowerCase();
         if (<String>{'char', 'user', 'world', 'persona', 'time', 'date'}.contains(base)) continue;
-        if (!_ignoredMacros.contains(inner)) found.add('{{$inner}}');
+        if (!_ignoredMacros.contains(token) && seen.add(token)) ordered.add(token);
       }
     }
-    return found;
+    return ordered;
+  }
+
+  Set<String> _ignoredLoreIds = <String>{};
+
+  void _toggleLoreProbabilityIgnore(String loreId) {
+    final Set<String> next = Set<String>.of(_session.temporaryIgnoreLoreProbabilityIds);
+    if (next.contains(loreId)) {
+      next.remove(loreId);
+    } else {
+      next.add(loreId);
+    }
+    _session.setTemporaryIgnoreLoreProbabilityIds(next);
+    setState(() => _ignoredLoreIds = next);
+    _recompute();
   }
 
   String? _rawPresetContent(AppRuntime runtime, CompiledPromptItem row) {
@@ -297,7 +323,7 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
     final StorySettings settings = story?.settings ?? _session.story.settings;
     final CompiledPrompt prompt = bundle.prompt;
     final List<CompiledPromptItem> rows = _rows(prompt);
-    final Set<String> unknownMacros = _unknownMacros(rows);
+    final List<String> unknownMacros = _unknownMacros(prompt);
     final Preset? preset = runtime.presets.defaultFor(
       widget.storyId,
       activePresetId: settings.activePresetId,
@@ -379,6 +405,20 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
                             s['promptPanel.ignoredSampling'],
                             ignoredLabels.join(' / '),
                           ),
+                        if (prompt.trace.loreTargetBudget > 0 || prompt.trace.loreUsedTokens > 0)
+                          _kv(
+                            s['promptPanel.loreBudgetLabel'],
+                            s.t('promptPanel.loreBudgetValue', <String, Object?>{
+                              'target': '${prompt.trace.loreTargetBudget}',
+                              'used': '${prompt.trace.loreUsedTokens}',
+                              'protected': '${prompt.trace.loreProtectedTokens}',
+                            }),
+                          ),
+                        if (prompt.macroSnapshot != null)
+                          _kv(
+                            s['promptPanel.macroSeedLabel'],
+                            '${prompt.macroSnapshot!.seed}',
+                          ),
                         const SizedBox(height: 6),
                         Text(s['promptPanel.extraBodyLabel'], style: theme.textTheme.labelMedium),
                         const SizedBox(height: 4),
@@ -406,6 +446,17 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
                               onPressed: () => unawaited(_openStorySettings()),
                               icon: const Icon(Icons.tune, size: 18),
                               label: Text(s['promptPanel.budgetSettings']),
+                            ),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                minimumSize: const Size(44, 44),
+                              ),
+                              onPressed: () {
+                                _session.rerollMacroSeed();
+                                _recompute();
+                              },
+                              icon: const Icon(Icons.casino_outlined, size: 18),
+                              label: Text(s['promptPanel.rerollMacroSeed']),
                             ),
                           ],
                         ),
@@ -465,9 +516,10 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
                           children: <Widget>[
                             for (final String macro in unknownMacros)
                               ActionChip(
-                                label: Text(s['promptPanel.ignoreMacro']),
+                                tooltip: macro,
+                                label: Text('${s['promptPanel.ignoreMacro']}: $macro'),
                                 onPressed: () => setState(() {
-                                  _ignoredMacros.add(macro.substring(2, macro.length - 2));
+                                  _ignoredMacros.add(macro);
                                 }),
                               ),
                           ],
@@ -565,7 +617,13 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
     final bool showRawSwitch =
         expanded && rawPreset != null && rawPreset.trim().isNotEmpty && rawPreset != row.text;
     final bool showRaw = expanded && showRawSwitch && _rawSelected.contains(rowKey);
-    final String displayText = showRaw ? rawPreset : row.text;
+    final bool hasRegexBefore = expanded && row.beforeText != null && row.beforeText != row.text;
+    final bool showRegexBefore = hasRegexBefore && _regexBeforeSelected.contains(rowKey);
+    final String displayText = showRegexBefore ? row.beforeText! : (showRaw ? rawPreset : row.text);
+    final bool loreProbabilityMissed = row.reason == 'probability_miss';
+    final bool loreProbabilityIgnored = row.loreEntryId != null &&
+        (_ignoredLoreIds.contains(row.loreEntryId) ||
+            _session.temporaryIgnoreLoreProbabilityIds.contains(row.loreEntryId));
 
     return Card(
       margin: const EdgeInsets.only(bottom: 6),
@@ -614,17 +672,62 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
                                 ?.copyWith(color: scheme.onSurfaceVariant),
                           ),
                           const SizedBox(height: 4),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              border: Border.all(color: statusColor.withValues(alpha: 0.7)),
-                              borderRadius: BorderRadius.circular(5),
-                            ),
-                            child: Text(
-                              statusLabel,
-                              style: theme.textTheme.labelSmall?.copyWith(color: statusColor),
-                            ),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: <Widget>[
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  border: Border.all(color: statusColor.withValues(alpha: 0.7)),
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: Text(
+                                  statusLabel,
+                                  style: theme.textTheme.labelSmall?.copyWith(color: statusColor),
+                                ),
+                              ),
+                              if (row.regexRuleCount > 0)
+                                Text(
+                                  s.t('promptPanel.regexAppliedBadge', <String, Object?>{
+                                    'rules': '${row.regexRuleCount}',
+                                    'hits': '${row.regexHitCount}',
+                                  }),
+                                  style:
+                                      theme.textTheme.labelSmall?.copyWith(color: scheme.primary),
+                                ),
+                            ],
                           ),
+                          if (row.reasonDetail != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 3),
+                              child: Text(
+                                row.reasonDetail!,
+                                style: theme.textTheme.labelSmall
+                                    ?.copyWith(color: scheme.onSurfaceVariant),
+                              ),
+                            ),
+                          if (loreProbabilityMissed || loreProbabilityIgnored)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: TextButton.icon(
+                                  style: TextButton.styleFrom(minimumSize: const Size(44, 36)),
+                                  onPressed: row.loreEntryId == null
+                                      ? null
+                                      : () => _toggleLoreProbabilityIgnore(row.loreEntryId!),
+                                  icon: Icon(
+                                      loreProbabilityIgnored
+                                          ? Icons.refresh_outlined
+                                          : Icons.casino_outlined,
+                                      size: 15),
+                                  label: Text(loreProbabilityIgnored
+                                      ? s['promptPanel.restoreLoreProbability']
+                                      : s['promptPanel.ignoreLoreProbability']),
+                                ),
+                              ),
+                            ),
                         ],
                       ),
                     ),
@@ -651,16 +754,30 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  Row(
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
                     children: <Widget>[
-                      Expanded(
-                        child: Text(
-                          row.name != null && row.name!.isNotEmpty
-                              ? 'name: ${row.name}'
-                              : s['promptPanel.fullTextLabel'],
-                          style: theme.textTheme.labelSmall,
-                        ),
+                      Text(
+                        row.name != null && row.name!.isNotEmpty
+                            ? 'name: ${row.name}'
+                            : s['promptPanel.fullTextLabel'],
+                        style: theme.textTheme.labelSmall,
                       ),
+                      if (hasRegexBefore)
+                        TextButton(
+                          style: TextButton.styleFrom(minimumSize: const Size(44, 40)),
+                          onPressed: () => setState(() {
+                            if (_regexBeforeSelected.contains(rowKey)) {
+                              _regexBeforeSelected.remove(rowKey);
+                            } else {
+                              _regexBeforeSelected.add(rowKey);
+                            }
+                          }),
+                          child: Text(showRegexBefore
+                              ? s['promptPanel.regexAfter']
+                              : s['promptPanel.regexBefore']),
+                        ),
                       if (showRawSwitch)
                         TextButton(
                           style: TextButton.styleFrom(minimumSize: const Size(44, 40)),
@@ -690,6 +807,7 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
   }
 
   final Set<String> _rawSelected = <String>{};
+  final Set<String> _regexBeforeSelected = <String>{};
 
   TextSpan _highlightMacros(String text) {
     final List<InlineSpan> children = <InlineSpan>[];
@@ -720,11 +838,34 @@ class _PromptStructureSheetState extends ConsumerState<PromptStructureSheet> {
       case BlockDecision.trimmed:
         return s['promptPanel.status.trimmed'];
       case BlockDecision.dropped:
-        if (row.reason == 'disabled') return s['promptPanel.status.disabled'];
-        return s.t('promptPanel.status.droppedReason', <String, Object?>{
-          'reason': row.reason ?? 'budget',
-        });
+        final String r = row.reason ?? 'budget';
+        if (r == 'disabled') return s['promptPanel.status.disabled'];
+        final String reasonText = _dropReasonLabel(s, r);
+        if (r.startsWith('budget') || r.startsWith('category_cap')) {
+          return s.t('promptPanel.status.droppedReason', <String, Object?>{
+            'reason': reasonText,
+          });
+        }
+        return reasonText;
     }
+  }
+
+  String _dropReasonLabel(AppStrings s, String reason) {
+    if (reason.startsWith('category_cap:')) {
+      final String cat = reason.substring('category_cap:'.length);
+      return s.t('promptPanel.reason.categoryCap', <String, Object?>{'group': cat});
+    }
+    return switch (reason) {
+      'budget' => s['promptPanel.reason.budget'],
+      'probability_miss' => s['promptPanel.reason.probabilityMiss'],
+      'secondary_logic_miss' => s['promptPanel.reason.secondaryLogicMiss'],
+      'keyword_miss' => s['promptPanel.reason.keywordMiss'],
+      'invalid_regex' => s['promptPanel.reason.invalidRegex'],
+      'not_in_prompt_order' => s['promptPanel.reason.notInOrder'],
+      'state_off' => s['promptPanel.reason.stateOff'],
+      'empty' => s['promptPanel.reason.empty'],
+      _ => reason,
+    };
   }
 
   Color _statusColor(ColorScheme scheme, CompiledPromptItem row, bool isSent) {

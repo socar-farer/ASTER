@@ -1774,7 +1774,7 @@ class PlayController extends StateNotifier<PlayState> {
     if (session == null || state.busy || trimmed.isEmpty) return;
     state = state.copyWith(busy: true, clearError: true);
     try {
-      await session.appendOpening(trimmed);
+      await session.selectOpeningGreeting(trimmed);
       state = state.copyWith(messages: session.recent(limit: 120), hasOlder: false);
     } on AppException catch (e) {
       state = state.copyWith(error: e);

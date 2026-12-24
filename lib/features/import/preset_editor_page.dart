@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../app/providers.dart';
+import '../../core/context/macros.dart';
 import '../../core/domain/preset.dart';
 import '../../core/domain/story.dart';
 import '../../core/logger.dart' show redact;
@@ -884,6 +885,7 @@ class _PresetDetailPageState extends ConsumerState<PresetDetailPage> {
   late final TextEditingController _prefill;
   late final TextEditingController _authorsNote;
   late final TextEditingController _authorsNoteDepth;
+  final Set<String> _ignoredPreviewMacros = <String>{};
   late bool _storyScoped;
   late final int _baseRevision;
   String? _detailError;
@@ -1000,6 +1002,16 @@ class _PresetDetailPageState extends ConsumerState<PresetDetailPage> {
             keyboardType: TextInputType.number,
             decoration: InputDecoration(labelText: s['preset.authorsNoteDepthLabel']),
           ),
+          ExpansionTile(
+            key: const Key('presetMacroPreviewExpansion'),
+            tilePadding: EdgeInsets.zero,
+            onExpansionChanged: (_) => setState(() {}),
+            title: Text(s['preset.macroPreviewTitle']),
+            subtitle: Text(s['preset.macroPreviewHint'], style: theme.textTheme.labelSmall),
+            children: <Widget>[
+              _buildMacroPreviewBody(context, s),
+            ],
+          ),
           if (groupKeys.isNotEmpty && activeGroupKey != null) ...<Widget>[
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
@@ -1115,6 +1127,86 @@ class _PresetDetailPageState extends ConsumerState<PresetDetailPage> {
             onPressed: _save,
             icon: const Icon(Icons.save_outlined),
             label: Text(s['common.save']),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMacroPreviewBody(BuildContext context, AppStrings s) {
+    final ThemeData theme = Theme.of(context);
+    final MacroRuntimeState simState = MacroRuntimeState(
+      seed: 42,
+      now: DateTime(2026, 1, 5, 20, 0),
+    );
+    final MacroContext ctx = MacroContext(
+      char: s['preset.previewSampleChar'],
+      user: s['preset.previewSampleUser'],
+      world: 'Demo',
+      persona: s['preset.previewSampleUser'],
+      time: '20:00',
+      date: '2026-01-05',
+      weekday: 'Monday',
+      seed: 42,
+      state: simState,
+    );
+    final List<String> expandedParts = <String>[];
+    final Set<String> unknownTokens = <String>{};
+    void expandOne(String raw, String label) {
+      if (raw.trim().isEmpty) return;
+      final MacroExpansionResult r = applyMacrosDetailed(raw, ctx, block: label);
+      expandedParts.add(r.text);
+      for (final UnknownMacroOccurrence u in r.unknownMacros) {
+        if (!_ignoredPreviewMacros.contains(u.token)) unknownTokens.add(u.token);
+      }
+    }
+
+    for (final PresetBlock b in orderedListedBlocks(_draft)) {
+      if (!b.enabled || b.isMarker) continue;
+      expandOne(b.content, b.name.isEmpty ? b.identifier : b.name);
+    }
+    expandOne(_prefill.text, 'prefill');
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (unknownTokens.isNotEmpty) ...<Widget>[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(8),
+              color: theme.colorScheme.tertiaryContainer.withValues(alpha: 0.55),
+              child: Text(
+                s.t('preset.macroPreviewUnknownWarning',
+                    <String, Object?>{'macros': unknownTokens.join('、')}),
+                style: TextStyle(color: theme.colorScheme.onTertiaryContainer),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: <Widget>[
+                for (final String token in unknownTokens)
+                  ActionChip(
+                    label: Text(s.t('preset.macroIgnoreToken', <String, Object?>{'token': token})),
+                    onPressed: () => setState(() => _ignoredPreviewMacros.add(token)),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ],
+          SelectableText(
+            expandedParts.isEmpty ? '—' : expandedParts.join('\n\n'),
+            style: theme.textTheme.bodySmall,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            s.t('preset.macroPreviewSampleVars', <String, Object?>{
+              'vars': jsonEncode(simState.variables),
+            }),
+            style: theme.textTheme.labelSmall,
           ),
         ],
       ),
